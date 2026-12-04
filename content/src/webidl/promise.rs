@@ -109,9 +109,6 @@ pub(crate) fn rejected_promise_from_error(
 }
 
 /// <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>
-///
-/// Chains a promise to return `undefined` when settled.  Implements the pattern:
-/// "React to promise with a fulfillment step that returns undefined."
 pub(crate) fn transform_promise_to_undefined(
     promise_object: &JsObject,
     ec: &mut dyn ExecutionContext<Types>,
@@ -121,7 +118,9 @@ pub(crate) fn transform_promise_to_undefined(
     let name_key = ec.property_key_from_str("");
     let on_fulfilled = create_builtin_fn_static(ec, resolve_to_undefined_impl, 1, name_key);
 
-    // Step 7 of react: "PerformPromiseThen(promise, onFulfilled, ...)."
+    // Step 7 of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>:
+    // "Perform PerformPromiseThen(promise.[[Promise]], onFulfilled, onRejected,
+    // newCapability)."
     // Note: We pass None for result_capability because our trait impl
     // ignores it (calls promise.then() which creates its own).  The
     // returned promise resolves to undefined when promise_object settles.
@@ -129,7 +128,8 @@ pub(crate) fn transform_promise_to_undefined(
         <Types as JsTypes>::object_as_promise(promise_object).ok_or(not_promise_err)?;
     let result = ec.perform_promise_then(js_promise, Some(on_fulfilled), None, None)?;
 
-    // Step 8 of react: "Return newCapability."
+    // Step 8 of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>:
+    // "Return newCapability."
     Ok(<Types as JsTypes>::value_as_object(&result).unwrap_or_else(|| ec.realm_global_object()))
 }
 
@@ -150,14 +150,7 @@ pub(crate) fn mark_promise_as_handled(
     Ok(())
 }
 
-/// <https://webidl.spec.whatwg.org/#react>
-///
-/// Reacts to a promise with optional fulfillment and rejection steps.
-/// Wraps NewPromiseCapability + PerformPromiseThen into a single call.
-/// Returns the new promise capability's promise.
-///
-/// `on_fulfilled` and `on_rejected` are already-created JS functions
-/// (e.g. from `create_builtin_fn_static` or `create_builtin_fn_with_traced_captures`).
+/// <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>
 pub(crate) fn upon_settlement(
     promise: JsObject,
     on_fulfilled: Option<<Types as JsTypes>::Function>,
@@ -168,20 +161,25 @@ pub(crate) fn upon_settlement(
     let global = ec.realm_global_object();
     let not_promise_err = ec.new_type_error("upon_settlement: value is not a Promise");
 
-    // Step 5 of react: Let constructor be %Promise%.
+    // Step 5 of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>:
+    // "Let constructor be promise.[[Promise]].[[Realm]].[[Intrinsics]].[[%Promise%]]."
     let intrinsics = ec.realm_intrinsics(&realm);
     let promise_constructor = intrinsics.promise;
 
-    // Step 6 of react: Let newCapability be ? NewPromiseCapability(constructor).
+    // Step 6 of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>:
+    // "Let newCapability be ? NewPromiseCapability(constructor)."
     let capability = ec.new_promise_capability(promise_constructor)?;
     let result_promise = capability.promise.clone();
 
-    // Step 7 of react: PerformPromiseThen(promise, onFulfilled, onRejected, newCapability).
+    // Step 7 of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>:
+    // "Perform PerformPromiseThen(promise.[[Promise]], onFulfilled, onRejected,
+    // newCapability)."
     let js_promise =
         <Types as JsTypes>::object_as_promise(&promise).ok_or_else(|| not_promise_err.clone())?;
     ec.perform_promise_then(js_promise, on_fulfilled, on_rejected, Some(capability))?;
 
-    // Step 8 of react: Return newCapability.
+    // Step 8 of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>:
+    // "Return newCapability."
     Ok(Types::value_as_object(&result_promise).unwrap_or(global))
 }
 

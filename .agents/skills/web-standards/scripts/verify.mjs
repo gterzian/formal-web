@@ -5,6 +5,10 @@ import { findParentSectionEl, findRenderableContainer } from "./render.mjs";
 
 const DOC_ANCHOR_PATTERN = /^\s*\/\/\/\s*<((?:https?):\/\/[^>\s]+)>/;
 const STEP_PATTERN = /^\s*\/\/\s*Step\s+([0-9]+(?:\.[0-9]+)*):\s*(.*)$/;
+// A step comment quoting a step of another algorithm names that algorithm
+// with its anchor URL: `// Step 3 of <https://…#anchor>: …`.
+const FOREIGN_STEP_PATTERN =
+  /^\s*\/\/\s*Step\s+([0-9]+(?:\.[0-9]+)*)\s+of\s+<((?:https?):\/\/[^>\s]+)>:\s*(.*)$/;
 const COMMENT_PATTERN = /^\s*\/\/\s?(.*)$/;
 const DECLARATION_PATTERN =
   /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|impl|union|type|const|static)\b/;
@@ -36,10 +40,14 @@ async function collectRustFiles(path) {
   return files;
 }
 
-/** Parse a Rust file into anchor declarations and their step comments. */
+/**
+ * Parse a Rust file into anchor declarations with their step comments, plus the
+ * step comments that quote another algorithm's steps.
+ */
 function parseAnchors(file, source) {
   const lines = source.split("\n");
   const records = [];
+  const foreignSteps = [];
   let pendingAnchor = null;
   let currentRecord = null;
 
@@ -76,6 +84,20 @@ function parseAnchors(file, source) {
       continue;
     }
 
+    const foreignStepMatch = FOREIGN_STEP_PATTERN.exec(line);
+    if (foreignStepMatch) {
+      const collected = collectStepText(lines, index, foreignStepMatch[3]);
+      foreignSteps.push({
+        file,
+        line: index + 1,
+        url: foreignStepMatch[2],
+        number: foreignStepMatch[1],
+        text: collected.text,
+      });
+      index = collected.lastIndex;
+      continue;
+    }
+
     const stepMatch = STEP_PATTERN.exec(line);
     if (stepMatch && currentRecord) {
       const collected = collectStepText(lines, index, stepMatch[2]);
@@ -88,7 +110,7 @@ function parseAnchors(file, source) {
     }
   }
 
-  return records;
+  return { records, foreignSteps };
 }
 
 function collectStepText(lines, startIndex, firstLine) {
@@ -98,6 +120,7 @@ function collectStepText(lines, startIndex, firstLine) {
     const line = lines[index];
     if (line.trim() === "") break;
     if (STEP_PATTERN.test(line)) break;
+    if (FOREIGN_STEP_PATTERN.test(line)) break;
     const commentMatch = COMMENT_PATTERN.exec(line);
     if (!commentMatch) break;
     const comment = commentMatch[1].trim();
@@ -293,6 +316,38 @@ function collectStepsForAnchor($, anchor) {
   return map;
 }
 
+async function loadDocument(url, documents, options) {
+  let $ = documents.get(url);
+  if ($ !== undefined) return $;
+  try {
+    $ = await getDoc(url, options);
+  } catch {
+    $ = null;
+  }
+  documents.set(url, $);
+  return $;
+}
+
+/** Compare one step comment with the algorithm step the spec renders. */
+function compareStep($, anchor, step) {
+  const stepMap = collectStepsForAnchor($, anchor);
+  // An anchor defined in prose (an IDL attribute or method, a concept) has
+  // no numbered algorithm, so only the anchor itself is checked.
+  if (stepMap.size === 0) return null;
+  const rendered = stepMap.get(step.number);
+  if (rendered === undefined) {
+    return { message: `step ${step.number} not found in the spec algorithm` };
+  }
+  if (!stepTextMatches(step.text, rendered)) {
+    return {
+      message: `step ${step.number} text does not match the spec`,
+      expected: rendered,
+      actual: step.text,
+    };
+  }
+  return null;
+}
+
 export async function verifyPaths(paths, options = {}) {
   const files = [];
   for (const path of paths) {
@@ -300,9 +355,12 @@ export async function verifyPaths(paths, options = {}) {
   }
 
   const records = [];
+  const foreignSteps = [];
   for (const file of files) {
     const source = await readFile(file, "utf-8");
-    records.push(...parseAnchors(file, source));
+    const parsed = parseAnchors(file, source);
+    records.push(...parsed.records);
+    foreignSteps.push(...parsed.foreignSteps);
   }
 
   const issues = [];
@@ -342,34 +400,51 @@ export async function verifyPaths(paths, options = {}) {
     }
 
     checkedAnchors += 1;
-    if (record.steps.length === 0) continue;
-
-    const stepMap = collectStepsForAnchor($, record.anchor);
-    // An anchor defined in prose (an IDL attribute or method, a concept) has
-    // no numbered algorithm; only the anchor itself is checked.
-    if (stepMap.size === 0) continue;
     for (const step of record.steps) {
       checkedSteps += 1;
-      const rendered = stepMap.get(step.number);
-      if (rendered === undefined) {
-        issues.push({
-          file: record.file,
-          line: step.line,
-          anchor: record.anchor,
-          message: `step ${step.number} not found in the spec algorithm`,
-        });
-        continue;
+      const issue = compareStep($, record.anchor, step);
+      if (issue) {
+        issues.push({ file: record.file, line: step.line, anchor: record.anchor, ...issue });
       }
-      if (!stepTextMatches(step.text, rendered)) {
-        issues.push({
-          file: record.file,
-          line: step.line,
-          anchor: record.anchor,
-          message: `step ${step.number} text does not match the spec`,
-          expected: rendered,
-          actual: step.text,
-        });
-      }
+    }
+  }
+
+  for (const step of foreignSteps) {
+    const fragmentIndex = step.url.lastIndexOf("#");
+    if (fragmentIndex === -1 || fragmentIndex === step.url.length - 1) {
+      issues.push({
+        file: step.file,
+        line: step.line,
+        anchor: step.url,
+        message: "step comment's spec URL has no anchor",
+      });
+      continue;
+    }
+    const url = step.url.slice(0, fragmentIndex);
+    const anchor = step.url.slice(fragmentIndex + 1);
+    const $ = await loadDocument(url, documents, options);
+    if ($ === null) {
+      issues.push({
+        file: step.file,
+        line: step.line,
+        anchor,
+        message: `could not fetch ${url}`,
+      });
+      continue;
+    }
+    if (!$(`[id="${anchor}"]`).first().length) {
+      issues.push({
+        file: step.file,
+        line: step.line,
+        anchor,
+        message: `anchor not found in ${url}`,
+      });
+      continue;
+    }
+    checkedSteps += 1;
+    const issue = compareStep($, anchor, step);
+    if (issue) {
+      issues.push({ file: step.file, line: step.line, anchor, ...issue });
     }
   }
 

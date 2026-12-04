@@ -78,6 +78,10 @@ defined in prose (an IDL attribute or method, a concept) have no numbered
 steps; they are only checked for existence. It exits non-zero when it finds a
 mismatch.
 
+A step comment of the form `// Step N of <spec-url#anchor>: …` quotes another
+algorithm's step; `verify` checks it against that anchor instead of the
+enclosing item's.
+
 ```
 node scripts/spec.mjs verify content/src/dom/event.rs
 node scripts/spec.mjs verify content/src --refresh
