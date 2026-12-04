@@ -45,10 +45,7 @@ pub enum CdpEvent {
     /// An event emitted by a domain the embedder registered. The server
     /// forwards it to every attached CDP connection as `method` with
     /// `params`.
-    Custom {
-        method: String,
-        params: Value,
-    },
+    Custom { method: String, params: Value },
 }
 
 /// A CDP domain supplied by the embedder. The automation server routes every
@@ -116,14 +113,10 @@ pub enum AutomationCommand {
     },
     /// A navigation the embedder started has committed. The controller
     /// completes the pending automation navigation, if one matches.
-    NavigationCommitted {
-        url: String,
-    },
+    NavigationCommitted { url: String },
     /// The embedder's active automation target changed. The host remembers
     /// which webview CDP commands operate on.
-    SetWebview {
-        webview_id: WebviewId,
-    },
+    SetWebview { webview_id: WebviewId },
     /// Abort any currently pending navigation.  No-op if none is pending.
     AbortNavigation {
         reply: mpsc::Sender<Result<(), String>>,
@@ -170,13 +163,17 @@ pub trait AutomationHost {
         _text: Option<&str>,
         _modifiers: u32,
     ) -> Result<(), String> {
-        Err(String::from("key events are not supported by this automation host"))
+        Err(String::from(
+            "key events are not supported by this automation host",
+        ))
     }
 
     /// Insert text through the IME commit path, which is what a paste or an
     /// input method produces.
     fn automation_insert_text(&mut self, _text: &str) -> Result<(), String> {
-        Err(String::from("text insertion is not supported by this automation host"))
+        Err(String::from(
+            "text insertion is not supported by this automation host",
+        ))
     }
 }
 

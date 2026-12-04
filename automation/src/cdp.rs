@@ -459,7 +459,9 @@ impl CdpConnectionState {
             "Runtime.enable" => {
                 self.runtime_enabled = true;
                 self.console_enabled = true;
-                let _ = state.runtime.evaluate_script(CONSOLE_INSTALL_SCRIPT.to_owned(), SCRIPT_TIMEOUT);
+                let _ = state
+                    .runtime
+                    .evaluate_script(CONSOLE_INSTALL_SCRIPT.to_owned(), SCRIPT_TIMEOUT);
                 if let Some(event) = self.current_execution_context_created_event(state) {
                     events.push(event);
                 }
@@ -524,7 +526,11 @@ impl CdpConnectionState {
                     .iter()
                     .map(|argument| {
                         if let Some(object) = argument.get("objectId").and_then(Value::as_str) {
-                            format!("globalThis.__formalWebCdpObjects[{}]", serde_json::to_string(object).unwrap_or_else(|_| String::from("undefined")))
+                            format!(
+                                "globalThis.__formalWebCdpObjects[{}]",
+                                serde_json::to_string(object)
+                                    .unwrap_or_else(|_| String::from("undefined"))
+                            )
                         } else {
                             serde_json::to_string(argument.get("value").unwrap_or(&Value::Null))
                                 .unwrap_or_else(|_| String::from("undefined"))
@@ -535,7 +541,11 @@ impl CdpConnectionState {
                 let receiver = if object_id == "globalThis" {
                     String::from("globalThis")
                 } else {
-                    format!("globalThis.__formalWebCdpObjects[{object_id_json}]", object_id_json = serde_json::to_string(object_id).unwrap_or_else(|_| String::from("undefined")))
+                    format!(
+                        "globalThis.__formalWebCdpObjects[{object_id_json}]",
+                        object_id_json = serde_json::to_string(object_id)
+                            .unwrap_or_else(|_| String::from("undefined"))
+                    )
                 };
                 let wrapped = format!(
                     "(() => {{ const __formalWebCdpFunction = ({function}); const __formalWebCdpResult = __formalWebCdpFunction.call({receiver}, {arguments_js}); const __formalWebCdpObjects = (globalThis.__formalWebCdpObjects || (globalThis.__formalWebCdpObjects = {{}})); const __formalWebCdpId = 'fwobj-' + (++globalThis.__formalWebCdpObjectCounter); __formalWebCdpObjects[__formalWebCdpId] = __formalWebCdpResult; return {{ __formalWebCdpValue: __formalWebCdpResult, __formalWebCdpObjectId: __formalWebCdpId }}; }})()"
@@ -812,12 +822,20 @@ impl CdpConnectionState {
                 let domain = method.split('.').next().unwrap_or_default();
                 if matches!(
                     domain,
-                    "Browser" | "Target" | "Page" | "Runtime" | "Input" | "DOM"
-                        | "Accessibility" | "Log"
+                    "Browser"
+                        | "Target"
+                        | "Page"
+                        | "Runtime"
+                        | "Input"
+                        | "DOM"
+                        | "Accessibility"
+                        | "Log"
                 ) {
                     Ok(json!({}))
                 } else {
-                    state.runtime.handle_cdp_domain_call(method, request.params.clone())
+                    state
+                        .runtime
+                        .handle_cdp_domain_call(method, request.params.clone())
                 }
             }
             _ => Ok(json!({})),
@@ -952,11 +970,9 @@ impl CdpConnectionState {
                 }
                 outgoing
             }
-            CdpEvent::Custom { method, params } => vec![event_message(
-                &method,
-                params,
-                self.event_session_id(),
-            )],
+            CdpEvent::Custom { method, params } => {
+                vec![event_message(&method, params, self.event_session_id())]
+            }
         }
     }
 
@@ -1735,7 +1751,11 @@ fn dom_box_model(state: &CdpState, locator: &CdpNodeLocator) -> Result<Value, St
         .ok_or_else(|| String::from("element rectangle did not evaluate to an object"))?;
     let quad = |key: &str| -> Vec<f64> {
         let rect = object.get(key).and_then(Value::as_object);
-        let number = |name: &str| rect.and_then(|r| r.get(name)).and_then(Value::as_f64).unwrap_or(0.0);
+        let number = |name: &str| {
+            rect.and_then(|r| r.get(name))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
         let (x, y, w, h) = (number("x"), number("y"), number("width"), number("height"));
         vec![x, y, x + w, y, x + w, y + h, x, y + h]
     };
@@ -1754,7 +1774,12 @@ fn dom_box_model(state: &CdpState, locator: &CdpNodeLocator) -> Result<Value, St
 fn dom_content_quads(state: &CdpState, locator: &CdpNodeLocator) -> Result<Vec<Vec<f64>>, String> {
     let value = evaluate_cdp_script(state, dom_rect_script(locator))?;
     let content = value.pointer("/content").and_then(Value::as_object);
-    let number = |name: &str| content.and_then(|r| r.get(name)).and_then(Value::as_f64).unwrap_or(0.0);
+    let number = |name: &str| {
+        content
+            .and_then(|r| r.get(name))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
     let (x, y, w, h) = (number("x"), number("y"), number("width"), number("height"));
     Ok(vec![vec![x, y, x + w, y, x + w, y + h, x, y + h]])
 }

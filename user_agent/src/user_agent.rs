@@ -15,8 +15,7 @@ use ipc_messages::content::{
     FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse,
     FinalizeNavigation as ContentFinalizeNavigation, FrameId, HostMessageRequested,
     LoadedDocumentResponse, NavigableId, NavigateRequest, NavigationFetchId, NavigationId,
-    NewTraversableInfo, UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner,
-    iframe_target_name,
+    UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner, iframe_target_name,
 };
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
@@ -2319,7 +2318,80 @@ impl UserAgentWorker {
     }
 }
 
+/// The browsing context and about:blank document a new top-level traversable
+/// starts with: the pair returned by step 2 of
+/// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-traversable>,
+/// plus the event loop of the agent that runs the document.
+struct CreatedBrowsingContextAndDocument {
+    browsing_context_id: BrowsingContextId,
+    document_id: DocumentId,
+    event_loop_id: EventLoopId,
+}
+
+/// What a content process already created for a new top-level traversable
+/// before it sent the `NavigateRequest`: the about:blank document it built
+/// while running `window.open`, and the event loop (the opener's) that hosts
+/// it.  Its presence is the non-null `opener` of step 3 of
+/// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-traversable>.
+struct ContentCreatedTopLevelTraversable {
+    document_id: DocumentId,
+    event_loop_id: EventLoopId,
+}
+
+/// The document state a navigable is initialized with: this codebase's
+/// reference to the document, plus the identifiers that belong on the navigable
+/// the document is installed in.
+struct NavigableDocumentState {
+    document_id: DocumentId,
+    target_name: String,
+    browsing_context_id: BrowsingContextId,
+    event_loop_id: EventLoopId,
+    frame_id: Option<FrameId>,
+}
+
 impl UserAgentWorker {
+    /// <https://html.spec.whatwg.org/multipage/#initialize-the-navigable>
+    fn initialize_the_navigable(
+        navigable_id: NavigableId,
+        document_state: NavigableDocumentState,
+        parent_navigable_id: Option<NavigableId>,
+    ) -> Navigable {
+        // Step 1: Assert: documentState's document is non-null.
+        // Step 2: Let entry be a new session history entry, with URL
+        //         documentState's document's URL and document state
+        //         documentState.
+        // Step 3: Set navigable's current session history entry to entry.
+        // Step 4: Set navigable's active session history entry to entry.
+        // Note: The codebase keeps one session history entries list plus the
+        // current step index, so steps 3-4 are the single entry this record
+        // holds at step 0, which `current_session_history_step` names.
+        // Step 5: Set navigable's parent to parent.
+        // Step 6: Set the initial visibility state of documentState's document
+        //         to navigable's traversable navigable's system visibility
+        //         state.
+        // Note: Step 6 is not implemented: the user agent holds no system
+        // visibility state.
+        Navigable {
+            id: navigable_id,
+            parent_navigable_id,
+            active_document_id: Some(document_state.document_id),
+            is_active: false,
+            target_name: document_state.target_name,
+            active_browsing_context_id: Some(document_state.browsing_context_id),
+            event_loop_id: Some(document_state.event_loop_id),
+            handle: Some(document_state.event_loop_id),
+            ongoing_navigation_id: None,
+            has_deferred_update_the_rendering: false,
+            frame_id: document_state.frame_id,
+            current_session_history_step: 0,
+            session_history_entries: vec![SessionHistoryEntry {
+                step: 0,
+                document_id: document_state.document_id,
+                url: String::from("about:blank"),
+            }],
+        }
+    }
+
     /// Sending one command directly to a content process's event loop.
     fn send_event_loop_command(
         &self,
@@ -2523,38 +2595,29 @@ impl UserAgentWorker {
         Ok(event_loop_id)
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-traversable>
-    fn create_new_top_level_traversable(
+    /// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-browsing-context>
+    fn create_a_new_top_level_browsing_context(
         &mut self,
         traversable_id: NavigableId,
-        target_name: String,
-    ) -> Result<NavigableId, String> {
-        let iframe_parent_traversable_id = None;
-        let frame_id = None;
+    ) -> Result<CreatedBrowsingContextAndDocument, String> {
+        // Step 1: Let group and document be the result of creating a new
+        //         browsing context group and document.
+        let created = self.create_a_new_browsing_context_group_and_document(traversable_id)?;
+        // Step 2: Return group's browsing context set[0] and document.
+        // Note: The group is created empty, so the browsing context created by
+        // step 1 is its first and only member.
+        Ok(created)
+    }
 
-        // Step 1: Let document be null.
-        // Step 2: If opener is null, then set document to the second return
-        // value of creating a new top-level browsing context and document.
-        // Note: Null-opener branch.  The UA-side of "creating a new top-level
-        // browsing context and document" runs below and in
-        // `create_a_new_browsing_context` (the browsing context's group
-        // membership and the active-document mapping, steps 1, 9, 23 of
-        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>);
-        // the document-owning steps (10, 13, 15, 22) run in the content
-        // process via the CreateEmptyDocument IPC below, and step 24
-        // ("completely finish loading") runs there too.
+    /// <https://html.spec.whatwg.org/multipage/#creating-a-new-browsing-context-group-and-document>
+    fn create_a_new_browsing_context_group_and_document(
+        &mut self,
+        traversable_id: NavigableId,
+    ) -> Result<CreatedBrowsingContextAndDocument, String> {
+        // Step 1: Let group be a new browsing context group.
         let browsing_context_group_id = self.state.browsing_context_group_set.next_group_id();
-        let browsing_context_id = BrowsingContextId::new();
-        let document_id = DocumentId::new();
-        // Step 9 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>:
-        // Let agent be the result of obtaining a similar-origin window agent
-        // given origin, group, and false.
-        // Note: The fresh browsing context group is created empty below; it
-        // has no agent cluster for the about:blank site key, so obtaining
-        // the agent creates the cluster — spawning the content process — and
-        // creates the window agent inside it, recording the cluster in the
-        // group's agent cluster map (see
-        // `obtain_similar_origin_window_agent`).
+        // Step 2: Append group to the user agent's browsing context group set.
+
         self.state.browsing_context_group_set.members.insert(
             browsing_context_group_id,
             BrowsingContextGroup {
@@ -2565,32 +2628,35 @@ impl UserAgentWorker {
                 cross_origin_isolation_mode: CrossOriginIsolationMode::None,
             },
         );
-        let agent_event_loop_id = self.obtain_similar_origin_window_agent(
+
+        // Step 3: Let browsingContext and document be the result of creating a
+        //         new browsing context and document with null, null, and group.
+        // Note: The group holds an empty agent cluster map, so obtaining the
+        // about:blank site's similar-origin window agent (step 9 of
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>)
+        // creates the group's agent cluster, spawns the content process from it,
+        // and creates the window agent inside it.  The document-owning steps
+        // (10, 13, 15, 22) run in that process when it handles
+        // `CreateEmptyDocument` below; the remaining user-agent-side steps run
+        // in `create_a_new_browsing_context_and_document`.
+        let browsing_context_id = BrowsingContextId::new();
+        let document_id = DocumentId::new();
+        let event_loop_id = self.obtain_similar_origin_window_agent(
             "about:blank",
             browsing_context_group_id,
             String::from("about:blank"),
         )?;
-        let command_sender = window_agent(&self.state, agent_event_loop_id)
+        let command_sender = window_agent(&self.state, event_loop_id)
             .expect("obtained window agent missing from state")
             .event_loop
             .command_sender
             .clone();
-
         if startup_debug_enabled() {
             trace!(
-                "[startup-debug][user-agent] create_new_top_level_traversable sending CreateEmptyDocument traversable={} document={} event_loop={}",
-                traversable_id, document_id, agent_event_loop_id
+                "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document sending CreateEmptyDocument traversable={} document={} event_loop={}",
+                traversable_id, document_id, event_loop_id
             );
         }
-
-        // Step 3: Let documentState be a new document state, with document,
-        // initiator origin, origin, navigable target name, and about base URL.
-        // Note: The Rust model splits document-state fields across the
-        // traversable maps, `DocumentState`, and `traversable_target_names`;
-        // the fields that live in content (document reference, origin) are
-        // created by the content process when it handles CreateEmptyDocument.
-        // Step 4: Let traversable be a new traversable navigable.
-        // Step 5: Initialize the navigable traversable given documentState.
         self.send_event_loop_command(
             &command_sender,
             ContentCommand::CreateEmptyDocument {
@@ -2602,110 +2668,127 @@ impl UserAgentWorker {
                 user_scripts: self.user_scripts_for_navigable(traversable_id),
             },
         )?;
-
         if startup_debug_enabled() {
             trace!(
-                "[startup-debug][user-agent] create_new_top_level_traversable CreateEmptyDocument queued traversable={} document={} event_loop={}",
-                traversable_id, document_id, agent_event_loop_id
+                "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document CreateEmptyDocument queued traversable={} document={} event_loop={}",
+                traversable_id, document_id, event_loop_id
             );
         }
 
-        window_agent_mut(&mut self.state, agent_event_loop_id)
-            .expect("agent disappeared during top-level creation")
-            .traversable_ids
-            .insert(traversable_id);
-        self.state
-            .traversable_handles
-            .insert(traversable_id, agent_event_loop_id);
-        self.state
-            .traversable_target_names
-            .insert(traversable_id, target_name.clone());
+        // Step 4: Append browsingContext to group.
+        // Note: `create_a_new_browsing_context_and_document` inserts the
+        // browsing context into the group; it is also indexed by its group,
+        // which is how the group is found again from a top-level browsing
+        // context id.
         self.state
             .top_level_browsing_context_group_ids
             .insert(browsing_context_id, browsing_context_group_id);
-        self.create_a_new_browsing_context(
+        self.create_a_new_browsing_context_and_document(
             traversable_id,
             document_id,
-            agent_event_loop_id,
+            event_loop_id,
             browsing_context_group_id,
             browsing_context_id,
             false,
         )?;
-        // Step 6: Let initialHistoryEntry be traversable's active session history entry.
-        // Note: The initial session history entry is materialized directly in the literal below
-        // instead of through a separate temporary binding.
-        // Step 7: Set initialHistoryEntry's step to 0.
-        // Note: The same literal below stores step `0` directly on the inserted entry.
-        // Step 8: Append initialHistoryEntry to traversable's session history entries.
-        // Note: The `session_history_entries` vector below performs the initial append.
-        // Step 9: If opener is non-null, then legacy-clone a traversable storage shed given
-        // opener's top-level traversable and traversable.
-        // Note: This helper models the null-opener branch only, so it intentionally skips storage
-        // shed cloning.
-        // Step 10: Append traversable to the user agent's top-level traversable set.
-        self.state.navigables.insert(
-            traversable_id,
-            Navigable {
-                id: traversable_id,
-                parent_navigable_id: iframe_parent_traversable_id,
-                active_document_id: Some(document_id),
-                is_active: false,
-                target_name: target_name.clone(),
-                active_browsing_context_id: Some(browsing_context_id),
-                event_loop_id: Some(agent_event_loop_id),
-                handle: Some(agent_event_loop_id),
-                ongoing_navigation_id: None,
-                has_deferred_update_the_rendering: false,
-                frame_id,
-                current_session_history_step: 0,
-                session_history_entries: vec![SessionHistoryEntry {
-                    step: 0,
-                    document_id,
-                    url: String::from("about:blank"),
-                }],
+
+        // Step 5: Return group and document.
+        Ok(CreatedBrowsingContextAndDocument {
+            browsing_context_id,
+            document_id,
+            event_loop_id,
+        })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#creating-a-new-auxiliary-browsing-context>
+    fn create_a_new_auxiliary_browsing_context_and_document(
+        &mut self,
+        traversable_id: NavigableId,
+        content_created: ContentCreatedTopLevelTraversable,
+    ) -> Result<CreatedBrowsingContextAndDocument, String> {
+        // Step 1: Let openerTopLevelBrowsingContext be opener's top-level
+        //         traversable's active browsing context.
+        // Step 2: Let group be openerTopLevelBrowsingContext's group.
+        // Step 3: Assert: group is non-null, as navigating invokes this
+        //         directly.
+        // Note: Steps 1-3 are not run: the auxiliary browsing context is
+        // registered in a group of its own rather than in the opener's group,
+        // so the two traversables share no agent cluster map.  The agent the
+        // new document runs on is the window agent of the content process that
+        // created it (the opener's process), recorded below as the new group's
+        // about:blank agent cluster.
+        let browsing_context_group_id = self.state.browsing_context_group_set.next_group_id();
+        let browsing_context_id = BrowsingContextId::new();
+        let event_loop_id = content_created.event_loop_id;
+        let agent_id = window_agent(&self.state, event_loop_id)
+            .map(|agent| agent.id)
+            .ok_or_else(|| format!("missing window agent for event loop {event_loop_id}"))?;
+
+        // Step 4: Let browsingContext and document be the result of creating a
+        //         new browsing context and document with opener's active
+        //         document, null, and group.
+        // Note: The content process created the document while it ran
+        // `window.open`, because the new traversable's realm has to be
+        // reachable from the opener's realm; it hands the document over on the
+        // `NavigateRequest`.  Its agent is the opener's, so step 9 of
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
+        // resolves the existing window agent instead of creating one.
+        // Step 5: Set browsingContext's is auxiliary to true.
+        // Step 6: Append browsingContext to group.
+        // Note: `create_a_new_browsing_context_and_document` inserts the
+        // browsing context into the group with the is-auxiliary flag set.
+        self.state.browsing_context_group_set.members.insert(
+            browsing_context_group_id,
+            BrowsingContextGroup {
+                id: browsing_context_group_id,
+                browsing_context_set: HashMap::new(),
+                agent_cluster_map: HashMap::from([(
+                    AgentClusterKey::Site(String::from("about:blank")),
+                    AgentCluster {
+                        id: AgentClusterId::new(),
+                        cross_origin_isolation_mode: CrossOriginIsolationMode::None,
+                        is_origin_keyed: false,
+                        similar_origin_window_agent: agent_id,
+                    },
+                )]),
+                historical_agent_cluster_key_map: HashMap::new(),
+                cross_origin_isolation_mode: CrossOriginIsolationMode::None,
             },
         );
-        verification::tla_log!(self.tla_tracer, "CreateNavigable", traversable_id);
-        // The frame is the graphics-side effect of the navigable's creation;
-        // traced for the RenderingOpportunity spec too so the model's frame
-        // set can grow from the trace alone (top-level frame: no parent).
-        verification::tla_log!(
-            self.tla_tracer,
-            -> "RenderingOpportunity",
-            "CreateFrame",
-            traversable_id
-        );
-        if target_name_keeps_browser_ui_focus(&target_name) {
-            self.state.set_active_top_level_traversable(traversable_id);
-        }
+        self.state
+            .top_level_browsing_context_group_ids
+            .insert(browsing_context_id, browsing_context_group_id);
+        self.create_a_new_browsing_context_and_document(
+            traversable_id,
+            content_created.document_id,
+            event_loop_id,
+            browsing_context_group_id,
+            browsing_context_id,
+            true,
+        )?;
 
-        // Step 11: Invoke WebDriver BiDi navigable created with traversable and
-        // openerNavigableForWebDriver.
-        // The embedder notification is the model's observable hook for a new top-level
-        // traversable.
-        if startup_debug_enabled() {
-            trace!(
-                "[startup-debug][user-agent] create_new_top_level_traversable traversable={} target_name={}",
-                traversable_id, target_name
-            );
-        }
-        self.host
-            .new_webview(WebviewId(traversable_id), target_name.clone())?;
-        // Register the webview with the graphics process.
-        if let Some(graphics_sender) = &self.graphics_extension_sender
-            && let Err(error) =
-                graphics_sender.send(ipc_messages::graphics::GraphicsCommand::RegisterWebview {
-                    webview_id: WebviewId(traversable_id),
-                })
-        {
-            error!("failed to register webview with graphics process: {error}");
-        }
-        // Step 12: Return traversable.
-        Ok(traversable_id)
+        // Step 7: Set browsingContext's opener browsing context to opener.
+        // Note: The opener is set after this returns, by
+        // `setup_opener_for_window_open` (step 15.3 of
+        // <https://html.spec.whatwg.org/multipage/#window-open-steps>), which is
+        // the step that decides a window-open traversable keeps its opener.
+        // Step 8: Set browsingContext's virtual browsing context group ID to
+        //         openerTopLevelBrowsingContext's virtual browsing context
+        //         group ID.
+        // Step 9: Set browsingContext's opener origin at creation to opener's
+        //         active document's origin.
+        // Note: Steps 8-9 are not implemented: virtual browsing context group
+        // ids and opener origins at creation are not tracked.
+        // Step 10: Return browsingContext and document.
+        Ok(CreatedBrowsingContextAndDocument {
+            browsing_context_id,
+            document_id: content_created.document_id,
+            event_loop_id,
+        })
     }
 
     /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
-    fn create_a_new_browsing_context(
+    fn create_a_new_browsing_context_and_document(
         &mut self,
         navigable_id: NavigableId,
         document_id: DocumentId,
@@ -2902,11 +2985,10 @@ impl UserAgentWorker {
         // Note: User-agent portion of this step: the browsing context's group
         // membership, document state and active-document mapping (steps 1, 9,
         // 23 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>)
-        // run in `create_a_new_browsing_context` below; the document-owning
-        // steps (10, 13, 15, 22) already ran in content via
-        // `create_a_new_browsing_context_and_document`.  Child navigables
-        // reuse the parent's event loop ("obtaining a similar-origin window
-        // agent", step 9) until a cross-origin navigation moves them via
+        // run in `create_a_new_browsing_context_and_document` below; the
+        // document-owning steps (10, 13, 15, 22) already ran in content.  Child
+        // navigables reuse the parent's event loop ("obtaining a similar-origin
+        // window agent", step 9) until a cross-origin navigation moves them via
         // `initialise_the_document_object`.
         let group_id = self
             .state
@@ -2922,15 +3004,16 @@ impl UserAgentWorker {
         // Step 6: Let documentState be a new document state, with document,
         //         initiator origin, origin, navigable target name, and about base
         //         URL.
+        // Note: The document reference and origin live in content; the about
+        // base URL is not tracked.
         // Step 7: Let navigable be a new navigable.
         // Step 8: Initialize the navigable navigable given documentState and
         //         parentNavigable.
-        // <https://html.spec.whatwg.org/#initialize-the-navigable>
-        // Note: The document reference and origin live in content; the
-        // navigable-target-name and about-base-URL fields are not tracked.  The
-        // navigable's parent, active document, current/active session history
-        // entry, event loop and target name (steps 7-8) are set up below; the
-        // navigable id `content_navigable_id` was allocated by content.
+        // Note: `initialize_the_navigable` builds the navigable record for this
+        // step; the navigable id `content_navigable_id` was allocated by
+        // content.  The two inserts below are this codebase's record of which
+        // window agent runs the navigable and its document state's navigable
+        // target name.
         // Step 9: Set element's content navigable to navigable.
         // Note: Ran in content: the element's content navigable was set when
         // the CreateChildNavigable IPC was prepared.
@@ -2940,7 +3023,7 @@ impl UserAgentWorker {
         self.state
             .traversable_target_names
             .insert(traversable_id, target_name.clone());
-        self.create_a_new_browsing_context(
+        self.create_a_new_browsing_context_and_document(
             traversable_id,
             document_id,
             parent_event_loop_id,
@@ -2951,25 +3034,17 @@ impl UserAgentWorker {
 
         self.state.navigables.insert(
             traversable_id,
-            Navigable {
-                id: traversable_id,
-                parent_navigable_id: Some(parent_navigable_id),
-                active_document_id: Some(document_id),
-                is_active: false,
-                target_name: target_name.clone(),
-                active_browsing_context_id: Some(browsing_context_id),
-                event_loop_id: Some(parent_event_loop_id),
-                handle: Some(parent_event_loop_id),
-                ongoing_navigation_id: None,
-                has_deferred_update_the_rendering: false,
-                frame_id: Some(content_frame_id),
-                current_session_history_step: 0,
-                session_history_entries: vec![SessionHistoryEntry {
-                    step: 0,
+            Self::initialize_the_navigable(
+                traversable_id,
+                NavigableDocumentState {
                     document_id,
-                    url: String::from("about:blank"),
-                }],
-            },
+                    target_name: target_name.clone(),
+                    browsing_context_id,
+                    event_loop_id: parent_event_loop_id,
+                    frame_id: Some(content_frame_id),
+                },
+                Some(parent_navigable_id),
+            ),
         );
         // Step 10: Let historyEntry be navigable's active session history entry.
         // Step 11: Let traversable be parentNavigable's traversable navigable.
@@ -3008,7 +3083,7 @@ impl UserAgentWorker {
         // Note: Not performed for child navigables: the embedder notification
         // (`new_webview`) and the graphics registration below are the
         // observable creation hooks; the WebDriver notification exists only
-        // for top-level traversables (`create_new_top_level_traversable`).
+        // for top-level traversables (`create_a_new_top_level_traversable`).
         // Register the child navigable with the graphics process.
         if let Some(graphics_sender) = &self.graphics_extension_sender {
             if let Err(error) = graphics_sender.send(
@@ -3238,14 +3313,6 @@ impl UserAgentWorker {
         Ok(())
     }
 
-    /// Handle a top-level traversable that was created by the content process during
-    /// `window.open`. The content process has already created the document and JS context;
-    /// the user agent needs to create its own navigable state, browsing context group, agent,
-    /// and event-loop registration, then notify the embedder about the new webview.
-    ///
-    /// This is the inverse of `create_new_top_level_traversable`: instead of the UA creating
-    /// the document and sending CreateEmptyDocument to content, content creates the document
-    /// and sends this event to the UA.
     /// <https://html.spec.whatwg.org/multipage/#navigate>
     /// Note: Steps 1–18 that require access to the source document or the navigable's active
     /// window (sandboxing, fragment navigation, historyHandling auto-resolution,
@@ -3430,10 +3497,16 @@ impl UserAgentWorker {
         }
 
         // Step 8: "If chosen is null, then a new top-level traversable is being requested."
-        // A traversable a script opened carries the default user scripts:
-        // the embedder never named this one, so it has none of its own.
-        let new_traversable_id = self
-            .create_new_top_level_traversable(NavigableId::new(), normalized_target_name.clone())?;
+        // Note: This path creates the null-opener branch.  A `window.open` call
+        // with an opener builds its document in the content process and reaches
+        // `handle_navigate` through `NavigateRequest::new_traversable_info`
+        // instead, so whichever of the two branches runs is decided by which
+        // process creates the document.
+        let new_traversable_id = self.create_a_new_top_level_traversable(
+            NavigableId::new(),
+            normalized_target_name.clone(),
+            None,
+        )?;
 
         // Step 8 sub-step: "If noopener is true, then set windowType to 'new with no opener'.
         //                   Otherwise, set windowType to 'new and unrestricted'."
@@ -3659,17 +3732,13 @@ impl UserAgentWorker {
         let result: Result<(), String> = (|| {
             // Step 1: Let traversable be the result of creating a new top-level traversable given
             // null and the empty string.
-            // Note: `create_new_top_level_traversable` implements the UA-side of "creating a
-            // new top-level traversable": the new browsing context group, browsing context and
-            // traversable state, plus the CreateEmptyDocument IPC that runs the document-owning
-            // steps in the content process.
-            // The scripts are recorded against the traversable before it
+            // Note: The scripts are recorded against the traversable before it
             // exists, so its first document — created inside the call below —
-            // already runs them.
+            // already runs them; a failed creation drops them.
             let traversable_id = NavigableId::new();
             self.state.user_scripts.insert(traversable_id, user_scripts);
             let traversable_id = self
-                .create_new_top_level_traversable(traversable_id, String::new())
+                .create_a_new_top_level_traversable(traversable_id, String::new(), None)
                 .inspect_err(|_| {
                     self.state.user_scripts.remove(&traversable_id);
                 })?;
@@ -3729,185 +3798,126 @@ impl UserAgentWorker {
     }
 
     /// <https://html.spec.whatwg.org/#creating-a-new-top-level-traversable>
-    fn creating_a_new_top_level_traversable(
+    fn create_a_new_top_level_traversable(
         &mut self,
         traversable_id: NavigableId,
-        event_loop_id: EventLoopId,
-        info: &NewTraversableInfo,
-    ) -> Result<(), String> {
-        let document_id = info.document_id;
-        let target_name = &info.target_name;
-
+        target_name: String,
+        opener_document: Option<ContentCreatedTopLevelTraversable>,
+    ) -> Result<NavigableId, String> {
         // Step 1: Let document be null.
-        // Note: The document is the content-created about:blank document
-        // (`document_id`); the opener branch of step 2 fills the document.
-        // Step 2: Otherwise, set document to the second return value of
-        // creating a new auxiliary browsing context and document given opener.
-        // Note: Opener branch (window.open without noopener).  The UA-side of
-        // "creating a new auxiliary browsing context and document" runs below
-        // and in `create_a_new_browsing_context`: a new browsing context in a
-        // browsing context group (step 6 of that algorithm appends it to the
-        // group), the is-auxiliary flag (step 5), and the opener relationship
-        // (step 7, set afterwards by `setup_opener_for_window_open`).  The
-        // document-owning steps (10, 13, 15, 22 of "creating a new browsing
-        // context and document") already ran in content before the
-        // NavigateRequest was sent.
-        // Note: The spec appends the auxiliary browsing context to the
-        // opener's browsing context group; here a fresh browsing context
-        // group is created instead, because the opener's group is not
-        // threaded through the `new_traversable_info` on NavigateRequest.
-        let browsing_context_group_id = self.state.browsing_context_group_set.next_group_id();
-        let browsing_context_id = BrowsingContextId::new();
-        let agent_cluster_id = AgentClusterId::new();
+        // Step 2: If opener is null, then set document to the second return
+        //         value of creating a new top-level browsing context and
+        //         document.
+        // Step 3: Otherwise, set document to the second return value of
+        //         creating a new auxiliary browsing context and document given
+        //         opener.
+        // Note: `opener_document` carries the document the content process
+        // already created for a non-null opener, because a `window.open`
+        // document's realm has to be reachable from the opener's realm; with a
+        // null opener the user agent creates the browsing context and document
+        // itself, which spawns the content process that runs them.
+        let created = match opener_document {
+            None => self.create_a_new_top_level_browsing_context(traversable_id)?,
+            Some(content_created) => self.create_a_new_auxiliary_browsing_context_and_document(
+                traversable_id,
+                content_created,
+            )?,
+        };
 
-        // Step 9: Let agent be the result of obtaining a similar-origin window
-        // agent given origin, group, and false.
-        // Note: The new traversable runs on the opener's event loop — the
-        // content process that created its document — so obtaining the agent
-        // resolves the existing window agent of that event loop (it is not
-        // re-created); the fresh browsing context group's cluster records
-        // that agent's signifier below.
-        let agent_id = window_agent(&self.state, event_loop_id)
-            .map(|agent| agent.id)
-            .ok_or_else(|| format!("missing window agent for event loop {event_loop_id}"))?;
-
-        // Step 3: Let documentState be a new document state, with document,
-        // initiator origin, origin, navigable target name, and about base URL.
-        // Step 4: Let traversable be a new traversable navigable.
-        // Step 5: Initialize the navigable traversable given documentState.
-        // Note: The traversable's UA-side state (event loop registration,
-        // traversable maps) is set up below; the document-state fields that
-        // live in content (document reference, origin) were created by the
-        // content process.
-        if let Some(agent) = window_agent_mut(&mut self.state, event_loop_id) {
-            agent.traversable_ids.insert(traversable_id);
-        }
-        self.state
-            .traversable_handles
-            .insert(traversable_id, event_loop_id);
+        // Step 4: Let documentState be a new document state, with document,
+        //         initiator origin, origin, navigable target name, and about
+        //         base URL.
+        // Note: The document reference, the initiator origin, the origin and the
+        // about base URL live in the document the content process holds; only
+        // the navigable target name is user-agent state.
         self.state
             .traversable_target_names
             .insert(traversable_id, target_name.clone());
-        self.state
-            .top_level_browsing_context_group_ids
-            .insert(browsing_context_id, browsing_context_group_id);
-        self.state.browsing_context_group_set.members.insert(
-            browsing_context_group_id,
-            BrowsingContextGroup {
-                id: browsing_context_group_id,
-                browsing_context_set: HashMap::new(),
-                agent_cluster_map: HashMap::from([(
-                    AgentClusterKey::Site(String::from("about:blank")),
-                    AgentCluster {
-                        id: agent_cluster_id,
-                        cross_origin_isolation_mode: CrossOriginIsolationMode::None,
-                        is_origin_keyed: false,
-                        similar_origin_window_agent: agent_id,
-                    },
-                )]),
-                historical_agent_cluster_key_map: HashMap::new(),
-                cross_origin_isolation_mode: CrossOriginIsolationMode::None,
-            },
-        );
-        self.create_a_new_browsing_context(
-            traversable_id,
-            document_id,
-            event_loop_id,
-            browsing_context_group_id,
-            browsing_context_id,
-            true,
-        )?;
 
-        // Step 6: Let initialHistoryEntry be traversable's active session history entry.
-        // Step 7: Set initialHistoryEntry's step to 0.
-        // Step 8: Append initialHistoryEntry to traversable's session history entries.
-        // Note: The initial session history entry is materialized directly in
-        // the literal below (step 0).
-        // Step 9: If opener is non-null, then legacy-clone a traversable
-        // storage shed given opener's top-level traversable and traversable.
+        // Step 5: Let traversable be a new traversable navigable.
+        // Step 6: Initialize the navigable traversable given documentState.
+        // Note: `initialize_the_navigable` builds the record and runs that
+        // algorithm against it; the two inserts below are this codebase's
+        // record of which window agent runs the navigable and which content
+        // process owns its document.
+        window_agent_mut(&mut self.state, created.event_loop_id)
+            .ok_or_else(|| {
+                format!(
+                    "missing window agent for event loop {}",
+                    created.event_loop_id
+                )
+            })?
+            .traversable_ids
+            .insert(traversable_id);
+        self.state
+            .traversable_handles
+            .insert(traversable_id, created.event_loop_id);
+
+        // Step 7: Let initialHistoryEntry be traversable's active session
+        //         history entry.
+        // Step 8: Set initialHistoryEntry's step to 0.
+        // Step 9: Append initialHistoryEntry to traversable's session history
+        //         entries.
+        // Note: The entry is the one `initialize_the_navigable` created at
+        // step 6, stored with its step already set to 0 as the only member of
+        // the session history entries list.
+        // Step 10: If opener is non-null, then legacy-clone a traversable
+        //          storage shed given opener's top-level traversable and
+        //          traversable.
         // Note: Not implemented: storage sheds are not modeled.
-        // Step 10: Append traversable to the user agent's top-level traversable set.
+        // Step 11: Append traversable to the user agent's top-level traversable
+        //          set.
         self.state.navigables.insert(
             traversable_id,
-            Navigable {
-                id: traversable_id,
-                parent_navigable_id: None,
-                active_document_id: Some(document_id),
-                is_active: false,
-                target_name: target_name.clone(),
-                active_browsing_context_id: Some(browsing_context_id),
-                event_loop_id: Some(event_loop_id),
-                handle: Some(event_loop_id),
-                ongoing_navigation_id: None,
-                has_deferred_update_the_rendering: false,
-                frame_id: None,
-                current_session_history_step: 0,
-                session_history_entries: vec![SessionHistoryEntry {
-                    step: 0,
-                    document_id,
-                    url: String::from("about:blank"),
-                }],
-            },
+            Self::initialize_the_navigable(
+                traversable_id,
+                NavigableDocumentState {
+                    document_id: created.document_id,
+                    target_name: target_name.clone(),
+                    browsing_context_id: created.browsing_context_id,
+                    event_loop_id: created.event_loop_id,
+                    frame_id: None,
+                },
+                None,
+            ),
         );
-
         verification::tla_log!(self.tla_tracer, "CreateNavigable", traversable_id);
         // The frame is the graphics-side effect of the navigable's creation;
-        // traced for the RenderingOpportunity spec too (top-level frame: no
-        // parent).
+        // traced for the RenderingOpportunity spec too so the model's frame
+        // set can grow from the trace alone (top-level frame: no parent).
         verification::tla_log!(
             self.tla_tracer,
             -> "RenderingOpportunity",
             "CreateFrame",
             traversable_id
         );
-
-        if target_name_keeps_browser_ui_focus(target_name) {
+        if target_name_keeps_browser_ui_focus(&target_name) {
             self.state.set_active_top_level_traversable(traversable_id);
         }
-        // Step 11: Invoke WebDriver BiDi navigable created with traversable
-        // and openerNavigableForWebDriver.
-        // Note: The embedder notification (`new_webview`) is invoked by the
-        // caller — `handle_navigate` calls
-        // `create_webview_for_new_top_level_traversable` after this returns.
-        // Step 12: Return traversable.
-        Ok(())
-    }
 
-    /// After [`choose_navigable`] creates a new top-level traversable (step 8 of
-    /// <https://html.spec.whatwg.org/multipage/#the-rules-for-choosing-a-navigable>),
-    /// request the embedder to create a new webview for it. This is the path where
-    /// a script-initiated navigation targets `_blank` or a named target that does not
-    /// exist yet. The other creation path,
-    /// [`create_a_fresh_top_level_traversable`], starts after the embedder already
-    /// has a webview, so this is the only place a new webview is needed.
-    fn create_webview_for_new_top_level_traversable(
-        &mut self,
-        navigable_id: NavigableId,
-        window_type: &str,
-    ) -> Result<(), String> {
-        let navigable = self
-            .state
-            .navigables
-            .get(&navigable_id)
-            .ok_or_else(|| format!("navigate: navigable {navigable_id} not found"))?;
-        let is_new_top_level = navigable.parent_navigable_id.is_none()
-            && navigable.event_loop_id.is_some()
-            && window_type != "existing or none";
-        if is_new_top_level {
-            self.host
-                .new_webview(WebviewId(navigable_id), navigable.target_name.clone())?;
-
-            // Register the webview with the graphics process.
-            if let Some(graphics_sender) = &self.graphics_extension_sender
-                && let Err(error) =
-                    graphics_sender.send(ipc_messages::graphics::GraphicsCommand::RegisterWebview {
-                        webview_id: WebviewId(navigable_id),
-                    })
-            {
-                error!("failed to register webview with graphics process: {error}");
-            }
+        // Step 12: Invoke WebDriver BiDi navigable created with traversable and
+        //          openerNavigableForWebDriver.
+        // Note: Not implemented: the embedder notification below is the model's
+        // observable hook for a new top-level traversable.
+        if startup_debug_enabled() {
+            trace!(
+                "[startup-debug][user-agent] create_a_new_top_level_traversable traversable={} target_name={}",
+                traversable_id, target_name
+            );
         }
-        Ok(())
+        self.host
+            .new_webview(WebviewId(traversable_id), target_name.clone())?;
+        // Register the webview with the graphics process.
+        if let Some(graphics_sender) = &self.graphics_extension_sender
+            && let Err(error) =
+                graphics_sender.send(ipc_messages::graphics::GraphicsCommand::RegisterWebview {
+                    webview_id: WebviewId(traversable_id),
+                })
+        {
+            error!("failed to register webview with graphics process: {error}");
+        }
+        // Step 13: Return traversable.
+        Ok(traversable_id)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#window-open-steps>
@@ -3988,14 +3998,15 @@ impl UserAgentWorker {
             // traversable" are separate spec steps that run on the HTML event
             // loop (the content process) before the navigate step; in this
             // architecture their navigable-owning steps run here, in the user
-            // agent, ahead of the navigation that follows.  The content
-            // process already created the document, realm, Window and
-            // environment settings object (steps 10, 13, 15, 22 of "creating a
-            // new browsing context and document"), and the methods below catch
-            // up the browsing context, group membership, document state and
-            // session history — internally via the UA-side
-            // `create_a_new_browsing_context` — so that by the time
-            // `self.navigate` runs below, the navigable and its browsing
+            // agent, ahead of the navigation that follows.  For a navigable the
+            // content process created itself, it already built the document,
+            // realm, Window and environment settings object (steps 10, 13, 15,
+            // 22 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>)
+            // and the
+            // methods below catch up the browsing context, group membership,
+            // document state and session history — internally via the UA-side
+            // `create_a_new_browsing_context_and_document` — so that by the
+            // time `self.navigate` runs below, the navigable and its browsing
             // context fully exist.
             let (navigable_id, window_type) =
                 // ---- Child navigable creation (iframe) ----
@@ -4022,7 +4033,14 @@ impl UserAgentWorker {
                             "new_traversable_info requires event_loop_id (window.open)",
                         )
                     })?;
-                    self.creating_a_new_top_level_traversable(traversable_id, event_loop_id, new_info)?;
+                    self.create_a_new_top_level_traversable(
+                        traversable_id,
+                        new_info.target_name.clone(),
+                        Some(ContentCreatedTopLevelTraversable {
+                            document_id: new_info.document_id,
+                            event_loop_id,
+                        }),
+                    )?;
                     (traversable_id, String::from("new and unrestricted"))
                 } else {
                     match request.chosen_navigable_id {
@@ -4036,8 +4054,6 @@ impl UserAgentWorker {
                         )?,
                     }
                 };
-
-            self.create_webview_for_new_top_level_traversable(navigable_id, &window_type)?;
 
             if is_window_open {
                 self.setup_opener_for_window_open(
@@ -6066,10 +6082,12 @@ impl UserAgentWorker {
                 self.state
                     .child_frame_to_webview
                     .insert(*webview_id, child_frame_to_webview.clone());
-                if let Err(e) =
-                    self.host
-                        .new_web_content_layers(*webview_id, layer_frames, *animating, *composition_kind)
-                {
+                if let Err(e) = self.host.new_web_content_layers(
+                    *webview_id,
+                    layer_frames,
+                    *animating,
+                    *composition_kind,
+                ) {
                     error!("[graphics] forward layers: {e}");
                 }
 

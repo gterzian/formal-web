@@ -6,7 +6,8 @@ use automation::AutomationCommand;
 use log::error;
 use std::sync::{Arc, LazyLock, Mutex};
 use webview::{
-    ColorScheme, CompositionKind, Embedder, EmbedderSchemeRequest, LayerFrame, NavigationCompleted, WebviewId,
+    ColorScheme, CompositionKind, Embedder, EmbedderSchemeRequest, LayerFrame, NavigationCompleted,
+    WebviewId,
 };
 use winit::event_loop::EventLoopProxy;
 
