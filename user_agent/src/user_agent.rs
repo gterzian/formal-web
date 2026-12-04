@@ -2538,15 +2538,15 @@ impl UserAgentWorker {
         // browsing context and document" runs below and in
         // `create_a_new_browsing_context` (the browsing context's group
         // membership and the active-document mapping, steps 1, 9, 23 of
-        // "creating a new browsing context and document"); the
-        // document-owning steps (10, 13, 15, 22) run in the content process
-        // via the CreateEmptyDocument IPC below, and step 24 ("completely
-        // finish loading") runs there too.
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>);
+        // the document-owning steps (10, 13, 15, 22) run in the content
+        // process via the CreateEmptyDocument IPC below, and step 24
+        // ("completely finish loading") runs there too.
         let browsing_context_group_id = self.state.browsing_context_group_set.next_group_id();
         let browsing_context_id = BrowsingContextId::new();
         let document_id = DocumentId::new();
-        // Step 9 (of "creating a new browsing context and document"): Let
-        // agent be the result of obtaining a similar-origin window agent
+        // Step 9 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>:
+        // Let agent be the result of obtaining a similar-origin window agent
         // given origin, group, and false.
         // Note: The fresh browsing context group is created empty below; it
         // has no agent cluster for the about:blank site key, so obtaining
@@ -2737,10 +2737,10 @@ impl UserAgentWorker {
         // sandboxing and permissions policy are not tracked.
         // Step 9: Let agent be the result of obtaining a similar-origin window
         //         agent given origin, group, and false.
-        // Note: The caller resolved the agent: a new agent and event loop for a
-        // fresh top-level traversable, the content process's event loop for a
-        // content-initiated traversable, or the parent's event loop for a child
-        // navigable.
+        // Note: The caller resolved the agent's event loop: a new agent cluster
+        // and agent for a fresh top-level traversable (via
+        // `obtain_similar_origin_window_agent`), the parent's event loop for a
+        // child navigable, the opener's for an auxiliary traversable.
         // Step 10: Let realm execution context be the result of creating a new
         // realm given agent and the following customizations: for the global
         // object, create a new Window object; for the global this binding, use
@@ -2761,9 +2761,13 @@ impl UserAgentWorker {
         // content/src/html.rs (via the CreateEmptyDocument IPC for the
         // UA-initiated path, before the NavigateRequest was sent for the
         // content-initiated paths).
-        // Step 11: Let topLevelCreationURL be about:blank if embedder is null;
-        //         otherwise embedder's relevant settings object's top-level
-        //         creation URL.
+        // Step 11: Let topLevelCreationURL be the return value of running these
+        //         steps:
+        // Step 11.1: If embedder is non-null, then return embedder's relevant
+        //            settings object's top-level creation URL.
+        // Step 11.2: If creator is non-null, then return creator's relevant
+        //            settings object's top-level creation URL.
+        // Step 11.3: Return about:blank.
         // Step 12: Let topLevelOrigin be origin if embedder is null; otherwise
         //         embedder's relevant settings object's top-level origin.
         // Step 14: Let loadTimingInfo be a new document load timing info with
@@ -2896,9 +2900,9 @@ impl UserAgentWorker {
         // element, and group.
         // Note: User-agent portion of this step: the browsing context's group
         // membership, document state and active-document mapping (steps 1, 9,
-        // 23 of "creating a new browsing context and document") run in
-        // `create_a_new_browsing_context` below; the document-owning steps
-        // (10, 13, 15, 22) already ran in content via
+        // 23 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>)
+        // run in `create_a_new_browsing_context` below; the document-owning
+        // steps (10, 13, 15, 22) already ran in content via
         // `create_a_new_browsing_context_and_document`.  Child navigables
         // reuse the parent's event loop ("obtaining a similar-origin window
         // agent", step 9) until a cross-origin navigation moves them via

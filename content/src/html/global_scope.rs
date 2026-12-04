@@ -1486,9 +1486,9 @@ impl GlobalScope {
         let event_sender = self
             .event_sender()
             .ok_or_else(|| String::from("GlobalScope has no event sender"))?;
-        // Step 7 of "creating a new browsing context and document": "Let origin be the
-        // result of determining the origin given about:blank, sandboxFlags, and
-        // creatorOrigin."
+        // Step 7 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>:
+        // "Let origin be the result of determining the origin given about:blank,
+        // sandboxFlags, and creatorOrigin."
         // Note: The about:blank document inherits the opener's origin (the creator
         // origin of this window.open), so the initial about:blank Window can be reused for
         // a later same-origin navigation (step 6 of `initialise-the-document-object`).
@@ -1505,11 +1505,12 @@ impl GlobalScope {
         // Note: Content-process portion of this step: the document, realm,
         // Window and environment settings object are created by
         // `create_a_new_browsing_context_and_document` (steps 10, 13, 15, 22 of
-        // "creating a new browsing context and document").  The browsing
-        // context, group membership and agent are allocated by the user agent
-        // when it handles the `new_traversable_info` on NavigateRequest, and
-        // the opener relationship is set by `setup_opener_for_window_open`
-        // (see `UserAgent::creating_a_new_top_level_traversable`).
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>).  The
+        // browsing context, group membership and agent are allocated by the user
+        // agent when it handles the `new_traversable_info` on NavigateRequest,
+        // and the opener relationship is set by
+        // `setup_opener_for_window_open` (see
+        // `UserAgent::creating_a_new_top_level_traversable`).
         create_a_new_browsing_context_and_document(
             parent_engine,
             creator_origin,

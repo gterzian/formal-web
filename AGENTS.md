@@ -206,6 +206,13 @@ for the definitive spec-annotation reference with examples and common mistakes.
    comments.  A step that ran entirely on the other side still gets its
    `// Step N:` comment and a note saying so, so the two halves read as
    mirrors of each other.
+   **Another algorithm's step carries that algorithm's anchor URL.**  A step
+   comment that quotes a step of an algorithm other than the one the enclosing
+   item implements writes the link inline — `// Step 9 of
+   <https://html.spec.whatwg.org/#creating-a-new-browsing-context>: Let agent
+   be the result of …` — never a prose name, and a note that names such a
+   step cites the same link.  That is what tells `spec.mjs verify` which
+   algorithm to check the step against.
 2. **Anchor URLs** — Every function, struct, associated constant, and
    constant definition top doc comment has **only** the correct spec anchor
    URL (`<https://html.spec.whatwg.org/#...>`).  No description, no step

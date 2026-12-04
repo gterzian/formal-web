@@ -817,8 +817,8 @@ impl DedicatedWorkerAgentState {
             )),
         };
         steps?;
-        // Step 2.8 of the event loop processing model: "Perform a microtask
-        // checkpoint."
+        // Step 2.8 of <https://html.spec.whatwg.org/#event-loop-processing-model>:
+        // "Perform a microtask checkpoint."
         // Note: `run_window_timer` performs its own checkpoint, so timer
         // tasks checkpoint twice; the extra checkpoint after an empty
         // microtask queue is a no-op.
@@ -1148,9 +1148,9 @@ fn run_worker_event_loop(
     net_command_rx: &crossbeam_channel::Receiver<ipc::IpcIncoming<Command>>,
     ua_command_rx: &crossbeam_channel::Receiver<ipc::IpcIncoming<Command>>,
 ) -> Result<(), String> {
-    // Step 12.18 of run a worker: the responsible event loop specified by
-    // inside settings, running until it is destroyed (the closing flag is
-    // set).  The loop waits here for the next input: the oldest task on the
+    // Step 12.18 of <https://html.spec.whatwg.org/#run-a-worker>: "Event loop:
+    // Run the responsible event loop specified by inside settings until it is
+    // destroyed."  The loop waits here for the next input: the oldest task on the
     // worker's task queue, a command from the user agent (over the agent's
     // own direct UA channel), a net command (the script fetch completion), a
     // message the owner posted over the worker's inbound channel, an event

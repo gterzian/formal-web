@@ -326,9 +326,9 @@ fn create_a_new_child_navigable(
     // Note: Content-process portion of this step: the document, realm, Window
     // and environment settings object are created below via
     // `create_a_new_browsing_context_and_document` (steps 10, 13, 15, 22 of
-    // "creating a new browsing context and document"); the browsing-context
-    // allocation, group membership, agent and session-history steps run in the
-    // user agent when it handles the CreateChildNavigable IPC
+    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>); the
+    // browsing-context allocation, group membership, agent and session-history
+    // steps run in the user agent when it handles the CreateChildNavigable IPC
     // (`UserAgent::create_a_new_child_navigable`), before navigation.
     let content_navigable = process.allocate_navigable_id()?;
     let new_document_id = DocumentId::new();

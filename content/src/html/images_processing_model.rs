@@ -322,10 +322,10 @@ pub(crate) fn obtain_images(document: &DocumentProviders, node_id: NodeId, eleme
     if was_available != is_available_now {
         document.request_redraw();
     }
-    // Step 8 of "update the image data" queues a microtask; this runs without
-    // an execution context, so it hands the continuation to the realm's queue,
-    // which keeps it in the same order relative to the microtasks the current
-    // task queues next.
+    // Step 8 of <https://html.spec.whatwg.org/#update-the-image-data> queues a
+    // microtask; this runs without an execution context, so it hands the
+    // continuation to the realm's queue, which keeps it in the same order
+    // relative to the microtasks the current task queues next.
     if let Some(update) = update {
         let job: RealmJob = Box::new(move |ec| {
             if let Err(error) = with_global_scope(ec, |global_scope, ec| {

@@ -477,10 +477,14 @@ fn setup_worker_realm(
     };
     use js_engine::ExecutionContext as _;
 
-    // Step 5 of run a worker: "For the global object, if is shared is true,
-    // create a new SharedWorkerGlobalScope object. Otherwise, create a new
-    // DedicatedWorkerGlobalScope object."  Step 6: "Let worker global scope
-    // be the global object of realm execution context's Realm component."
+    // Step 5 of <https://html.spec.whatwg.org/#run-a-worker>: "Let realm
+    // execution context be the result of creating a new realm given agent and
+    // the following customizations: For the global object, if is shared is
+    // true, create a new SharedWorkerGlobalScope object. Otherwise, create a
+    // new DedicatedWorkerGlobalScope object."
+    // Step 6 of <https://html.spec.whatwg.org/#run-a-worker>: "Let worker global
+    // scope be the global object of realm execution context's Realm
+    // component."
     // The Boa backend constructs the platform object through its host hooks
     // during realm creation, so it only returns the realm's global object
     // here; V8 creates the worker global scope and associates it with the

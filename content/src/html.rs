@@ -191,8 +191,10 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // Step 9: Let agent be the result of obtaining a similar-origin window
     //         agent given origin, group, and false.
     // Note: Runs in the user agent: `UserAgent::create_a_new_browsing_context`
-    // allocates the agent and agent cluster; child navigables reuse the
-    // parent's event loop.
+    // takes the event loop its caller resolved — a new agent cluster and agent
+    // for a top-level traversable (via
+    // `UserAgent::obtain_similar_origin_window_agent`), the parent's event loop
+    // for a child navigable, the opener's for an auxiliary traversable.
     //
     // Step 15: Let document be a new Document, with: type "html"; content type
     // "text/html"; mode "quirks"; origin origin; browsing context
@@ -222,8 +224,13 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // realm execution context, null, topLevelCreationURL, and topLevelOrigin.
     // Note: Steps 10 and 13 run together in `create_a_new_realm`, which returns
     // the settings object whose realm execution context backs the new realm.
-    // Step 11: Let topLevelCreationURL be about:blank if embedder is null;
-    // otherwise embedder's relevant settings object's top-level creation URL.
+    // Step 11: Let topLevelCreationURL be the return value of running these
+    // steps:
+    // Step 11.1: If embedder is non-null, then return embedder's relevant
+    // settings object's top-level creation URL.
+    // Step 11.2: If creator is non-null, then return creator's relevant
+    // settings object's top-level creation URL.
+    // Step 11.3: Return about:blank.
     // Step 12: Let topLevelOrigin be origin if embedder is null; otherwise
     // embedder's relevant settings object's top-level origin.
     // Step 14: Let loadTimingInfo be a new document load timing info with its
@@ -286,15 +293,16 @@ pub(crate) fn create_a_new_realm(
 ) -> Result<(JsObject, Window, EnvironmentSettingsObject), String> {
     // Step 1: Perform InitializeHostDefinedRealm() with the provided
     // customizations for creating the global object and the global this binding.
-    // Note: The customizations come from step 10 of "create a new browsing
-    // context and document": for the global object, create a new Window object
-    // (created by the realm setup and extracted below); for the global this
-    // binding, use the browsing context's WindowProxy object (approximated —
-    // the global this binding is the realm's global object; WindowProxy
-    // platform objects are created lazily for cross-realm access).  The realm
-    // is built by `EnvironmentSettingsObject::new_in_realm` via
-    // build_realm/build_context, which also creates the Document platform
-    // object for `document` (step 15 of the parent algorithm).
+    // Note: The customizations come from step 10 of
+    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>: for the
+    // global object, create a new Window object (created by the realm setup and
+    // extracted below); for the global this binding, use the browsing context's
+    // WindowProxy object (approximated — the global this binding is the realm's
+    // global object; WindowProxy platform objects are created lazily for
+    // cross-realm access).  The realm is built by
+    // `EnvironmentSettingsObject::new_in_realm` via build_realm/build_context,
+    // which also creates the Document platform object for `document` (step 15
+    // of that algorithm).
     // Steps 2-4: Let realm execution context be the running JavaScript
     // execution context.  Remove realm execution context from the JavaScript
     // execution context stack.  Let realm be realm execution context's Realm
@@ -311,10 +319,11 @@ pub(crate) fn create_a_new_realm(
     // mode of the browsing context groups this browser creates is "none" (see
     // `CrossOriginIsolationMode` in the user agent).
     // Step 6: Return realm execution context.
-    // Note: Step 13 of the parent algorithm (set up a window environment
-    // settings object) is performed by the same call, which is why this
-    // function returns the settings object rather than a bare realm execution
-    // context.
+    // Note: Step 13 of
+    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> (set up a
+    // window environment settings object) is performed by the same call, which
+    // is why this function returns the settings object rather than a bare realm
+    // execution context.
     let settings = EnvironmentSettingsObject::new_in_realm(
         parent_engine,
         document,
