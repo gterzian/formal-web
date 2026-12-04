@@ -67,6 +67,18 @@ What follows from the binding being a cache:
 - The destination process booted with fallback viewport state, so the move
   re-sends the traversable's recorded viewport to it.
 
+## One implementation per spec algorithm
+
+A spec algorithm the user agent and the content process both take part in gets
+one function per side, never one per caller: when a second caller needs a
+different setup, generalize the function's inputs instead of copying it.
+`create_a_new_top_level_traversable` covers both of its algorithm's branches,
+and which branch runs is decided by who created the traversable's first
+`about:blank` document — the user agent with a null opener, the content process
+for a `window.open` with an opener, because that new realm has to be reachable
+from the opener's realm.  A caller that already holds the document passes it
+(`ContentCreatedTopLevelTraversable`); it does not get an algorithm of its own.
+
 ## Document destruction
 
 The user agent decides when a document dies: content removes a document from its

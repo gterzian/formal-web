@@ -566,7 +566,7 @@ Remaining gaps:
 - `content/src/webidl/README.md` — Web IDL bindings infrastructure, platform object pattern
 - `content/src/js/README.md` — JS integration layer conventions (bindings, exotic objects)
 - `content/README.md` — Content-crate overview
-- `user_agent/src/user_agent.rs` — `create_new_top_level_traversable_from_content`, `create_new_top_level_traversable`, `the_rules_for_choosing_a_navigable` (UA side), `setup_opener_for_window_open`, and the agent model (`AgentCluster`, `AgentClusterKey`, `similar_origin_window_agent`)
+- `user_agent/src/user_agent.rs` — `create_a_new_top_level_traversable`, `create_a_new_top_level_browsing_context`, `the_rules_for_choosing_a_navigable` (UA side), `setup_opener_for_window_open`, and the agent model (`AgentCluster`, `AgentClusterKey`, `similar_origin_window_agent`)
 - `ipc_messages/src/content.rs` — `NewTraversableInfo`, `CreateEmptyDocument`, `NavigateRequest`
 - `content/src/html.rs` — `the_rules_for_choosing_a_navigable` (content side), `navigate`, `ChosenNavigable`
 - `content/src/html/window.rs` — `Window::open`, `window_open_steps`

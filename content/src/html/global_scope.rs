@@ -1510,7 +1510,7 @@ impl GlobalScope {
         // agent when it handles the `new_traversable_info` on NavigateRequest,
         // and the opener relationship is set by
         // `setup_opener_for_window_open` (see
-        // `UserAgent::creating_a_new_top_level_traversable`).
+        // `UserAgent::create_a_new_top_level_traversable`).
         create_a_new_browsing_context_and_document(
             parent_engine,
             creator_origin,

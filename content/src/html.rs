@@ -170,7 +170,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // Step 5.3: Set browsingContext's virtual browsing context group ID to
     //           creator's browsing context's top-level browsing context's
     //           virtual browsing context group ID.
-    // Note: Step 1 runs in the user agent: `UserAgent::create_a_new_browsing_context`
+    // Note: Step 1 runs in the user agent: `UserAgent::create_a_new_browsing_context_and_document`
     // allocates the browsing context and registers it in the browsing context
     // group (`traversable_id` is its navigable id).  Steps 2-5 are not
     // implemented: creation time and creator state are not tracked.
@@ -190,7 +190,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // Note: Not implemented.
     // Step 9: Let agent be the result of obtaining a similar-origin window
     //         agent given origin, group, and false.
-    // Note: Runs in the user agent: `UserAgent::create_a_new_browsing_context`
+    // Note: Runs in the user agent: `UserAgent::create_a_new_browsing_context_and_document`
     // takes the event loop its caller resolved — a new agent cluster and agent
     // for a top-level traversable (via
     // `UserAgent::obtain_similar_origin_window_agent`), the parent's event loop
@@ -269,9 +269,9 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     parse_html_into_document(&mut document.borrow_mut(), crate::EMPTY_HTML_DOCUMENT);
 
     // Step 23: Make active document.
-    // Note: The user agent's `create_a_new_browsing_context` records the
-    // active document; the caller of this function also records the document
-    // in `active_documents_by_traversable`.
+    // Note: The user agent's `create_a_new_browsing_context_and_document`
+    // records the active document; the caller of this function also records the
+    // document in `active_documents_by_traversable`.
     // Step 24: Completely finish loading document.
     // Note: Not run here: the user-agent-initiated path executes
     // parser-discovered scripts of the initial about:blank document in
