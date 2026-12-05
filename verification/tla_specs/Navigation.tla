@@ -11,6 +11,7 @@ Symmetry == Permutations(NavIDs) \cup Permutations(NkIDs)
 BeforeUnloadState  == {"Queued", "Approved", "Aborted"}
 NavigationStatus   == {"started", "finalized", "aborted"}
 NavigableNavStatus == {"WaitingForUnload", "Finalized", "InitiallyFinalized"}
+NavigableCreation  == {"content", "user-agent", "created"}
 
 VARIABLES
     navigables,
@@ -35,6 +36,7 @@ Descendants(nID) ==
 TypeOK ==
     /\ \A n \in ActiveNavigables :
         /\ navigables[n].parent \in (ActiveNavigables \cup {NONE})
+        /\ navigables[n].creation \in NavigableCreation
         /\ navigables[n].doc_status \in {"loaded", "unloaded"}
         /\ navigables[n].before_unload_status \subseteq (BeforeUnloadState \X NkIDs)
         /\ navigables[n].nav_status \in NavigableNavStatus
@@ -55,12 +57,13 @@ Init ==
     /\ freeNkIDs   = NkIDs
     /\ navigationStartQueue = <<>>
 
-CreateNavigable ==
+ContentCreateChildBrowsingContext(parentID) ==
     /\ freeNavIDs # {}
     /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
        IN
        /\ navigables' = navigables @@
-              (nID :> [ parent               |-> NONE
+              (nID :> [ parent               |-> parentID
+                      , creation             |-> "content"
                       , doc_status           |-> "loaded"
                       , before_unload_status |-> {}
                       , nav_status           |-> "InitiallyFinalized"
@@ -68,18 +71,45 @@ CreateNavigable ==
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
 
-CreateChildNavigable(parentID) ==
+ContentCreateTopLevelBrowsingContext ==
     /\ freeNavIDs # {}
     /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
        IN
        /\ navigables' = navigables @@
-              (nID :> [ parent               |-> parentID
+              (nID :> [ parent               |-> NONE
+                      , creation             |-> "content"
                       , doc_status           |-> "loaded"
                       , before_unload_status |-> {}
                       , nav_status           |-> "InitiallyFinalized"
                       , ongoing_nav_id       |-> NONE ])
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
+
+CreateBrowsingContext(nID) ==
+    /\ nID \in ActiveNavigables
+    /\ navigables[nID].creation = "content"
+    /\ navigables' = [navigables EXCEPT ![nID].creation = "created"]
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
+
+StartBrowsingContextCreation ==
+    /\ freeNavIDs # {}
+    /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
+       IN
+       /\ navigables' = navigables @@
+              (nID :> [ parent               |-> NONE
+                      , creation             |-> "user-agent"
+                      , doc_status           |-> "loaded"
+                      , before_unload_status |-> {}
+                      , nav_status           |-> "InitiallyFinalized"
+                      , ongoing_nav_id       |-> NONE ])
+       /\ freeNavIDs' = freeNavIDs \ {nID}
+    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
+
+CreateBrowsingContextDocument(nID) ==
+    /\ nID \in ActiveNavigables
+    /\ navigables[nID].creation = "user-agent"
+    /\ navigables' = [navigables EXCEPT ![nID].creation = "created"]
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
 
 \* A child navigable is destroyed (destroy a child navigable): it and its
 \* descendants leave the user agent's navigable set, so they are no longer part
@@ -97,6 +127,8 @@ RemoveNavigable(nID) ==
 
 CreateNavigation(navableID) ==
     /\ freeNkIDs # {}
+    /\ navableID \in ActiveNavigables
+    /\ navigables[navableID].creation \in {"user-agent", "created"}
     /\ LET nk == CHOOSE x \in freeNkIDs : TRUE
        IN
        /\ navigations' = navigations @@
@@ -180,15 +212,18 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ CreateNavigable
-    \/ \E parentID  \in ActiveNavigables              : CreateChildNavigable(parentID)
-    \/ \E navableID \in ActiveNavigables              : CreateNavigation(navableID)
-    \/ \E nID       \in ActiveNavigables              : RemoveNavigable(nID)
-    \/ \E nk        \in ActiveNavigations             : StartNavigating(nk)
+    \/ \E parentID  \in ActiveNavigables : ContentCreateChildBrowsingContext(parentID)
+    \/ ContentCreateTopLevelBrowsingContext
+    \/ \E nID       \in ActiveNavigables             : CreateBrowsingContext(nID)
+    \/ StartBrowsingContextCreation
+    \/ \E nID       \in ActiveNavigables             : CreateBrowsingContextDocument(nID)
+    \/ \E navableID \in ActiveNavigables             : CreateNavigation(navableID)
+    \/ \E nID       \in ActiveNavigables             : RemoveNavigable(nID)
+    \/ \E nk        \in ActiveNavigations            : StartNavigating(nk)
     \/ \E navableID \in ActiveNavigables,
           nk        \in NkIDs,
-          outcome   \in {"Approved", "Aborted"}       : RunBeforeUnload(navableID, nk, outcome)
-    \/ \E nk        \in ActiveNavigations             : ContinueNavigation(nk)
+          outcome   \in {"Approved", "Aborted"}      : RunBeforeUnload(navableID, nk, outcome)
+    \/ \E nk        \in ActiveNavigations            : ContinueNavigation(nk)
     \/ Done
 
 Spec == Init /\ [][Next]_vars

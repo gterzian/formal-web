@@ -431,12 +431,12 @@ fn create_a_new_child_navigable(
     // origin, navigable target name, and about base URL."
     // Note: The document state fields that live in content (document reference, origin) are
     // already satisfied by the document created above. The UA-side document state (navigable
-    // tree registration, session history) is set up in the CreateChildNavigable handler.
+    // tree registration, session history) is set up in the creation request's handler.
     // Step 7: "Let navigable be a new navigable."
     // Note: The navigable id was allocated above as `content_navigable`.
 
     // Step 8: "Initialize the navigable navigable given documentState and parentNavigable."
-    // Note: The UA initializes its navigable state upon receiving CreateChildNavigable.
+    // Note: The UA initializes its navigable state upon receiving the creation request.
     // The content side already has the document created and registered.
     // Step 9: "Set element's content navigable to navigable."
     if let Some(content_document) = process.documents.get_mut(&parent_document_id) {
@@ -483,8 +483,7 @@ fn create_a_new_child_navigable(
     // active document is the one created above.
     verification::tla_log!(
         process.tla_tracer,
-        -> "BrowsingContextCreation",
-        "ContentCreateBrowsingContext",
+        "ContentCreateChildBrowsingContext",
         content_navigable,
         parent_navigable
     );

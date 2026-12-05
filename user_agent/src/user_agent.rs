@@ -2657,7 +2657,6 @@ impl UserAgentWorker {
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
         verification::tla_log!(
             self.tla_tracer,
-            -> "BrowsingContextCreation",
             "StartBrowsingContextCreation",
             traversable_id
         );
@@ -3072,12 +3071,6 @@ impl UserAgentWorker {
         // Note: Partial: the initial session history entry (step 0, above)
         // stands in for the appended traversal steps; nested histories and
         // "update for navigable creation/destruction" are not modeled.
-        verification::tla_log!(
-            self.tla_tracer,
-            "CreateChildNavigable",
-            traversable_id,
-            parent_navigable_id
-        );
         // The child frame is the graphics-side effect of the child
         // navigable's creation; traced for the RenderingOpportunity spec
         // too (child frame with its parent) so the model's frame set can
@@ -3130,12 +3123,7 @@ impl UserAgentWorker {
         // asked for the creation; the user agent's half of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
         // above.
-        verification::tla_log!(
-            self.tla_tracer,
-            -> "BrowsingContextCreation",
-            "CreateBrowsingContext",
-            traversable_id
-        );
+        verification::tla_log!(self.tla_tracer, "CreateBrowsingContext", traversable_id);
         Ok(traversable_id)
     }
 
@@ -3355,13 +3343,6 @@ impl UserAgentWorker {
         let traversable_id = self.traversable_id_for_navigable(navigable_id)?;
         verification::tla_log!(
             self.tla_tracer,
-            "CreateNavigation",
-            navigation_id,
-            navigable_id
-        );
-        verification::tla_log!(
-            self.tla_tracer,
-            -> "BrowsingContextCreation",
             "CreateNavigation",
             navigation_id,
             navigable_id
@@ -3995,7 +3976,6 @@ impl UserAgentWorker {
                 None,
             ),
         );
-        verification::tla_log!(self.tla_tracer, "CreateNavigable", traversable_id);
         // The frame is the graphics-side effect of the navigable's creation;
         // traced for the RenderingOpportunity spec too so the model's frame
         // set can grow from the trace alone (top-level frame: no parent).
@@ -4013,12 +3993,7 @@ impl UserAgentWorker {
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
         // above.
         if content_created_document {
-            verification::tla_log!(
-                self.tla_tracer,
-                -> "BrowsingContextCreation",
-                "CreateBrowsingContext",
-                traversable_id
-            );
+            verification::tla_log!(self.tla_tracer, "CreateBrowsingContext", traversable_id);
         }
 
         // Step 12: Invoke WebDriver BiDi navigable created with traversable and

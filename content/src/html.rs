@@ -555,15 +555,14 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
             }
             if let Some(trace_sender) = global_scope.trace_sender() {
                 let mut tracer = verification::TLATracer::new(
-                    "BrowsingContextCreation",
+                    "Navigation",
                     "formal-web:content",
                     Some(trace_sender),
                 );
                 verification::tla_log!(
                     tracer,
-                    "ContentCreateBrowsingContext",
-                    new_traversable_id,
-                    source_navigable_id
+                    "ContentCreateTopLevelBrowsingContext",
+                    new_traversable_id
                 );
             }
             let request = BrowsingContextCreationRequest {

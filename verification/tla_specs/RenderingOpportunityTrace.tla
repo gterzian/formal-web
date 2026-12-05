@@ -51,9 +51,9 @@ Init ==
     /\ Base!Init
     /\ trace_index = 1
 
-\* A navigable was born (CreateNavigable / CreateChildNavigable in the
-\* navigation path, traced here too since the frame is the graphics-side
-\* effect of navigation): a top-level frame carries one argument, a child
+\* A navigable was born (the browsing context creation events in the
+\* Navigation model, traced here too since the frame is the graphics-side
+\* effect of creation): a top-level frame carries one argument, a child
 \* frame carries (child, parent).
 CreateFrameTrace ==
     /\ trace_index \in 1..TraceLength

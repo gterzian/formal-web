@@ -1433,7 +1433,6 @@ impl ContentProcess {
         // document-owning half of the creation ran.
         verification::tla_log!(
             self.tla_tracer,
-            -> "BrowsingContextCreation",
             "CreateBrowsingContextDocument",
             traversable_id
         );

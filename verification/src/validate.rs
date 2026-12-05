@@ -689,54 +689,10 @@ fn collect_trace_ids_for_spec(
 ) -> BTreeMap<String, BTreeSet<String>> {
     match spec_name {
         "Navigation" => collect_navigation_trace_ids(trace_events),
-        "BrowsingContextCreation" => collect_browsing_context_creation_trace_ids(trace_events),
         "RenderingOpportunity" => collect_rendering_opportunity_trace_ids(trace_events),
         "MessagePort" => collect_message_port_trace_ids(trace_events),
         _ => BTreeMap::new(),
     }
-}
-
-/// The id universes of the BrowsingContextCreation model: every navigable id
-/// and navigation id the creation and navigation actions reference.
-fn collect_browsing_context_creation_trace_ids(
-    trace_events: &[TraceEvent],
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut nav_ids = BTreeSet::new();
-    let mut nk_ids = BTreeSet::new();
-
-    for event in trace_events {
-        match event.event.as_str() {
-            "ContentCreateBrowsingContext" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
-                if let Some(parent_id) = event.event_args.get(1) {
-                    nav_ids.insert(parent_id.clone());
-                }
-            }
-            "CreateBrowsingContext"
-            | "StartBrowsingContextCreation"
-            | "CreateBrowsingContextDocument" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
-            }
-            "CreateNavigation" => {
-                if let Some(navigation_id) = event.event_args.first() {
-                    nk_ids.insert(navigation_id.clone());
-                }
-                if let Some(navigable_id) = event.event_args.get(1) {
-                    nav_ids.insert(navigable_id.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut sets = BTreeMap::new();
-    sets.insert(String::from("TraceNavIDs"), nav_ids);
-    sets.insert(String::from("TraceNkIDs"), nk_ids);
-    sets
 }
 
 /// The id universes of the MessagePortExtraFG model derived from the
@@ -837,17 +793,20 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
 
     for event in trace_events {
         match event.event.as_str() {
-            "CreateNavigable" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
-            }
-            "CreateChildNavigable" => {
+            "ContentCreateChildBrowsingContext" => {
                 if let Some(navigable_id) = event.event_args.first() {
                     nav_ids.insert(navigable_id.clone());
                 }
                 if let Some(parent_id) = event.event_args.get(1) {
                     nav_ids.insert(parent_id.clone());
+                }
+            }
+            "ContentCreateTopLevelBrowsingContext"
+            | "CreateBrowsingContext"
+            | "StartBrowsingContextCreation"
+            | "CreateBrowsingContextDocument" => {
+                if let Some(navigable_id) = event.event_args.first() {
+                    nav_ids.insert(navigable_id.clone());
                 }
             }
             "CreateNavigation" => {
@@ -947,9 +906,7 @@ fn render_trace_data_module_for_spec(
     };
 
     match spec_name {
-        "Navigation" | "BrowsingContextCreation" => {
-            render_navigable_trace_module(module_name, &trace_entries, named_sets)
-        }
+        "Navigation" => render_navigation_trace_module(module_name, &trace_entries, named_sets),
         "RenderingOpportunity" => {
             render_rendering_opportunity_trace_module(module_name, &trace_entries, named_sets)
         }
@@ -968,7 +925,7 @@ fn render_trace_data_module_for_spec(
     }
 }
 
-fn render_navigable_trace_module(
+fn render_navigation_trace_module(
     module_name: &str,
     trace_entries: &str,
     named_sets: &BTreeMap<String, BTreeSet<String>>,
@@ -1273,18 +1230,24 @@ fn event_failure_context(event: &str) -> &'static str {
 optional parent. The frame id must be new (not yet created), and the \
 parent must be an existing frame or NoParent for a top-level traversable. \
 This event is the navigation path's graphics-side effect, traced for \
-the RenderingOpportunity spec from CreateNavigable (one argument) and \
-CreateChildNavigable (child, parent). "
+the RenderingOpportunity spec from the browsing context creation paths. "
         }
-        "CreateNavigable" => {
-            "The model tried to create a new navigable but no free IDs were available. "
+        "ContentCreateChildBrowsingContext" | "ContentCreateTopLevelBrowsingContext" => {
+            "The model tried to create a navigable record for a content-initiated \
+browsing context creation but no free IDs were available, or the parent \
+navigable does not exist. "
         }
-        "CreateChildNavigable" => {
-            "The model tried to create a child navigable but no free IDs were available. "
+        "StartBrowsingContextCreation" => {
+            "The model tried to create a navigable record for a user-agent-initiated \
+browsing context creation but no free IDs were available. "
+        }
+        "CreateBrowsingContext" | "CreateBrowsingContextDocument" => {
+            "The model tried to complete a browsing context creation whose first \
+step has not run, or whose navigable does not exist. "
         }
         "CreateNavigation" => {
             "The model tried to create a new navigation but no free navigation IDs were \
-available. This is unlikely to be the root cause \u{2014} a preceding event probably failed first, leaving the model stuck before reaching this entry. "
+available, or the navigable's user-agent creation has not run. This is unlikely to be the root cause \u{2014} a preceding event probably failed first, leaving the model stuck before reaching this entry. "
         }
         "StartNavigating" => {
             "The model tried to start a navigation by queueing beforeunload for all \
