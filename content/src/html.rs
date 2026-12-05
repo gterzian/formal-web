@@ -363,7 +363,8 @@ pub(crate) fn create_a_new_realm(
     Ok((global_object, window, settings))
 }
 
-/// <https://html.spec.whatwg.org/#navigate>
+/// Forward a navigation request to the user agent, which runs
+/// <https://html.spec.whatwg.org/#navigate> for the target navigable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn navigate(
     event_sender: &IpcSender<ContentEvent>,

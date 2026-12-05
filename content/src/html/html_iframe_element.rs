@@ -16,12 +16,19 @@ use js_engine::{ExecutionContext, gc_struct};
 use url::Url;
 
 use crate::{
-    ContentDocument, ContentProcess, NavigableContainerState, dom::event::EventTargetAccess,
-    dom::fire_event, html::HTMLElement, html::SandboxingFlagSet,
-    html::create_a_new_browsing_context_and_document, html::document_providers::PaintDirty,
-    html::environment_settings_object::RealmWiring, html::navigate,
-    html::sandboxing::parse_a_sandboxing_directive, js::Types,
-    js::platform_objects::with_global_scope, webidl::Callback,
+    ContentDocument, ContentProcess, NavigableContainerState,
+    dom::event::EventTargetAccess,
+    dom::fire_event,
+    html::HTMLElement,
+    html::SandboxingFlagSet,
+    html::create_a_new_browsing_context_and_document,
+    html::document_providers::PaintDirty,
+    html::environment_settings_object::RealmWiring,
+    html::navigate,
+    html::sandboxing::{determine_the_creation_sandboxing_flags, parse_a_sandboxing_directive},
+    js::Types,
+    js::platform_objects::with_global_scope,
+    webidl::Callback,
 };
 
 /// <https://html.spec.whatwg.org/#htmliframeelement>
@@ -696,7 +703,10 @@ pub(crate) fn run_iframe_post_connection_steps(
             } else {
                 SandboxingFlagSet::default()
             };
-            iframe_flags.union(&content_document.settings.active_sandboxing_flag_set)
+            determine_the_creation_sandboxing_flags(
+                iframe_flags,
+                &content_document.settings.active_sandboxing_flag_set,
+            )
         } else {
             SandboxingFlagSet::default()
         };
@@ -823,7 +833,10 @@ pub(crate) fn process_iframe_attributes(
             .and_then(|element| element.attr(local_name!("sandbox")))
             .map(parse_a_sandboxing_directive)
             .unwrap_or_default();
-        iframe_flags.union(&content_document.settings.active_sandboxing_flag_set)
+        determine_the_creation_sandboxing_flags(
+            iframe_flags,
+            &content_document.settings.active_sandboxing_flag_set,
+        )
     };
     if let Some(content_document) = process.documents.get_mut(&parent_document_id)
         && let Some(state) = content_document

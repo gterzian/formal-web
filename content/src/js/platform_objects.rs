@@ -255,6 +255,9 @@ fn sync_event_handler_content_attributes(
     object: &JsObject,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<(), crate::js::Types> {
+    // Note: The sandboxed scripts browsing context flag blocks script
+    // execution, so an event handler content attribute is never compiled.
+    // <https://html.spec.whatwg.org/#sandboxed-scripts-browsing-context-flag>
     let scripts_allowed = with_global_scope(ec, |global_scope, _ec| {
         Ok(global_scope.active_sandboxing_flag_set().allows_scripts())
     })?;

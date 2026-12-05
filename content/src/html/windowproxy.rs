@@ -177,6 +177,7 @@ fn is_platform_object_same_origin(
     current.same_origin(origin)
 }
 
+/// Whether `P` is one of the keys [CrossOriginPropertyFallback](https://html.spec.whatwg.org/#crossoriginpropertyfallback-(-p-)) answers with a descriptor instead of a "SecurityError" DOMException.
 fn is_cross_origin_property_fallback_key(
     key: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
@@ -193,6 +194,12 @@ fn is_cross_origin_property_fallback_key(
         })
 }
 
+/// Whether `P` is a named [cross-origin accessible window property name](https://html.spec.whatwg.org/#cross-origin-accessible-window-property-name).
+///
+/// Array index property names are also cross-origin accessible by that
+/// definition; they are not treated as such here because document-tree child
+/// navigables are not tracked (see step 2 of
+/// <https://html.spec.whatwg.org/#windowproxy-getownproperty>).
 fn is_cross_origin_window_property(key: &JsValue) -> bool {
     key.as_string().is_some_and(|name| {
         [
@@ -215,6 +222,7 @@ fn is_cross_origin_window_property(key: &JsValue) -> bool {
     })
 }
 
+/// Whether `P`'s [CrossOriginProperties](https://html.spec.whatwg.org/#crossoriginproperties-(-o-)) entry has neither `[[NeedsGetter]]` nor `[[NeedsSetter]]`.
 fn is_cross_origin_operation_property(key: &JsValue) -> bool {
     key.as_string().is_some_and(|name| {
         ["close", "focus", "blur", "postMessage"]
@@ -232,20 +240,31 @@ fn cross_origin_get_own_property_helper(
 ) -> Completion<Option<JsValue>, Types> {
     // Step 1: "Let crossOriginKey be a tuple consisting of the current
     //           settings object, O's relevant settings object, and P."
-    // Note: The tuple and descriptor cache are not tracked; the proxy target
-    // is per-realm and per-navigable, so the returned descriptor is rebuilt
-    // from that receiver's exact cross-origin member.
+    // Note: The tuple is not tracked.
     // Step 2: "For each e of CrossOriginProperties(O):"
-    // Note: Only the Window cross-origin member set is installed on proxy
-    // targets.
+    // Step 2.1: "If SameValue(e.[[Property]], P) is true:"
+    // Note: Only the Window member set is installed on proxy targets, and the
+    // membership test is the name dispatch below.
     if !is_cross_origin_window_property(key) {
+        // Step 3: "Return undefined."
         return Ok(None);
     }
 
+    // Step 2.1.1: "If the value of the [[CrossOriginPropertyDescriptorMap]]
+    //             internal slot of O contains an entry whose key equals
+    //             crossOriginKey, then return that entry's value."
+    // Note: Not implemented: the descriptor is rebuilt on every access.
+    // Step 2.1.2: "Let originalDesc be OrdinaryGetOwnProperty(O, P)."
+    // Note: The members are IDL attributes and operations on the Window
+    // interface prototype, so the descriptor is read from the proxy target's
+    // prototype rather than from the target object itself.
     let prop_key = ec.to_property_key(key.clone())?;
+    // Step 2.1.3: "Let crossOriginDesc be undefined."
     let descriptor = ec.create_plain_object(None);
     let receiver = receiver.unwrap_or_else(|| proxy_target.clone());
     if is_cross_origin_operation_property(key) {
+        // Step 2.1.4: "If e.[[NeedsGetter]] and e.[[NeedsSetter]] are absent:"
+        // Step 2.1.4.1: "Let value be originalDesc.[[Value]]."
         let property_value = ec.get_v(
             <Types as JsTypes>::value_from_object(proxy_target.clone()),
             prop_key,
@@ -253,6 +272,10 @@ fn cross_origin_get_own_property_helper(
         if !ec.is_callable(&property_value) {
             return Err(ec.new_type_error("cross-origin operation is not callable"));
         }
+        // Step 2.1.4.2: "If IsCallable(value) is true, then set value to an
+        //               anonymous built-in function, created in the current
+        //               realm, that performs the same steps as the IDL
+        //               operation P on object O."
         let value = if let Some(wrapped) =
             wrap_callable_result(&property_value, proxy_target.clone(), ec)
         {
@@ -260,6 +283,9 @@ fn cross_origin_get_own_property_helper(
         } else {
             property_value
         };
+        // Step 2.1.4.3: "Set crossOriginDesc to PropertyDescriptor {
+        //               [[Value]]: value, [[Enumerable]]: false,
+        //               [[Writable]]: false, [[Configurable]]: true }."
         ec.set(
             descriptor.clone(),
             ec.property_key_from_str("value"),
@@ -278,16 +304,26 @@ fn cross_origin_get_own_property_helper(
                 false,
             )?;
         }
+        // Step 2.1.7: "Return crossOriginDesc."
         return Ok(Some(<Types as JsTypes>::value_from_object(descriptor)));
     }
 
+    // Step 2.1.5: "Otherwise:"
     let Some(prototype) = ec.get_prototype_of(proxy_target.clone())? else {
+        // Step 3: "Return undefined."
         return Ok(None);
     };
     let Some(original) = ec.get_own_property(prototype, prop_key)? else {
+        // Step 3: "Return undefined."
         return Ok(None);
     };
+    // Step 2.1.5.1: "Let crossOriginGetter be undefined."
     if let Some(getter) = original.get {
+        // Step 2.1.5.2: "If e.[[NeedsGetter]] is true, then set
+        //               crossOriginGetter to an anonymous built-in function,
+        //               created in the current realm, that performs the same
+        //               steps as the getter of the IDL attribute P on object
+        //               O."
         let getter_object = <Types as JsTypes>::object_from_function(getter);
         if let Some(wrapped) = wrap_callable_result(
             &<Types as JsTypes>::value_from_object(getter_object),
@@ -302,7 +338,13 @@ fn cross_origin_get_own_property_helper(
             )?;
         }
     }
+    // Step 2.1.5.3: "Let crossOriginSetter be undefined."
     if let Some(setter) = original.set {
+        // Step 2.1.5.4: "If e.[[NeedsSetter]] is true, then set
+        //               crossOriginSetter to an anonymous built-in function,
+        //               created in the current realm, that performs the same
+        //               steps as the setter of the IDL attribute P on object
+        //               O."
         let setter_object = <Types as JsTypes>::object_from_function(setter);
         if let Some(wrapped) = wrap_callable_result(
             &<Types as JsTypes>::value_from_object(setter_object),
@@ -317,6 +359,10 @@ fn cross_origin_get_own_property_helper(
             )?;
         }
     }
+    // Step 2.1.5.5: "Set crossOriginDesc to PropertyDescriptor {
+    //               [[Getter]]: crossOriginGetter, [[Setter]]:
+    //               crossOriginSetter, [[Enumerable]]: false,
+    //               [[Configurable]]: true }."
     for (name, value) in [
         ("enumerable", ec.value_from_bool(false)),
         ("configurable", ec.value_from_bool(true)),
@@ -328,16 +374,46 @@ fn cross_origin_get_own_property_helper(
             false,
         )?;
     }
-    // Step 3: "Return undefined."
+    // Step 2.1.6: "Create an entry in the value of the
+    //             [[CrossOriginPropertyDescriptorMap]] internal slot of O with
+    //             key crossOriginKey and value crossOriginDesc."
+    // Note: Not implemented (see step 2.1.1).
+    // Step 2.1.7: "Return crossOriginDesc."
     Ok(Some(<Types as JsTypes>::value_from_object(descriptor)))
 }
 
-fn cross_origin_get_value(
+/// <https://html.spec.whatwg.org/#crossoriginget-(-o,-p,-receiver-)>
+fn cross_origin_get(
     proxy_target: &JsObject,
     key: &JsValue,
-    receiver: JsObject,
+    receiver: Option<JsObject>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
+    // Step 1: "Let desc be ? O.[[GetOwnProperty]](P)."
+    // Step 2: "Assert: desc is not undefined."
+    // Step 3: "If IsDataDescriptor(desc) is true, then return desc.[[Value]]."
+    // Step 4: "Assert: IsAccessorDescriptor(desc) is true."
+    // Step 5: "Let getter be desc.[[Getter]]."
+    // Step 6: "If getter is undefined, then throw a 'SecurityError'
+    //           DOMException."
+    // Step 7: "Return ? Call(getter, Receiver)."
+    // Note: The descriptor is not materialized.  O.[[GetOwnProperty]] is this
+    // same WindowProxy's own trap: CrossOriginPropertyFallback gives a data
+    // descriptor with an undefined value for `then` and the well-known
+    // symbols, and throws a "SecurityError" DOMException for every other
+    // unlisted key, so an unlisted key returns undefined here without reading
+    // the Window.  Every listed member has either a value or a getter:
+    // operation members are data properties, attribute members are accessors
+    // on the Window prototype, and their getters run with the proxy target as
+    // `this` rather than with Receiver.
+    if !is_cross_origin_window_property(key) {
+        cross_origin_property_fallback(key, ec)?;
+        return Ok(ec.value_undefined());
+    }
+    let receiver = receiver.unwrap_or_else(|| proxy_target.clone());
+    // Note: The self-referencing members return Receiver, the caller's
+    // reference to this WindowProxy, rather than the target navigable's
+    // WindowProxy object.
     if let Some(name) = key.as_string()
         && ["self", "window", "frames", "top", "parent"]
             .into_iter()
@@ -354,25 +430,6 @@ fn cross_origin_get_value(
         return Ok(wrapped);
     }
     Ok(result)
-}
-
-/// <https://html.spec.whatwg.org/#crossoriginget-(-o,-p,-receiver-)>
-fn cross_origin_get(
-    proxy_target: &JsObject,
-    key: &JsValue,
-    receiver: Option<JsObject>,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsValue, Types> {
-    // Step 1: "Let desc be ? O.[[GetOwnProperty]](P)."
-    // Note: The descriptor cache and full descriptor-to-getter split are not
-    // tracked; `cross_origin_get_value` performs the same allowed-member
-    // dispatch without reading arbitrary prototype properties.
-    if !is_cross_origin_window_property(key) {
-        cross_origin_property_fallback(key, ec)?;
-        return Ok(ec.value_undefined());
-    }
-    let receiver = receiver.unwrap_or_else(|| proxy_target.clone());
-    cross_origin_get_value(proxy_target, key, receiver, ec)
 }
 
 /// <https://html.spec.whatwg.org/#crossoriginset-(-o,-p,-v,-receiver-)>
@@ -393,6 +450,9 @@ fn cross_origin_set(
         return Ok(ec.value_from_bool(true));
     }
     // Step 4: "Throw a 'SecurityError' DOMException."
+    // Note: `location` is the only member whose CrossOriginProperties entry
+    // has `[[NeedsSetter]]`; its setter runs with the proxy target as `this`
+    // rather than with Receiver, which the engine interface cannot express.
     Err(security_error_value(ec))
 }
 

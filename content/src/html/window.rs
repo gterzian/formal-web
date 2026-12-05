@@ -632,6 +632,10 @@ pub(crate) fn window_open_steps(
     //             referrerPolicy and exceptionsEnabled set to true."
     let should_navigate = is_new_navigable || url_record.is_some();
     let navigate_url = url_record.unwrap_or_else(|| String::from("about:blank"));
+    // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
+    // Note: The set travels with the navigation request for the user agent's
+    // new traversable; `create_auxiliary_context_document` applies the same
+    // set to the initial about:blank document.
     let sandboxing_flags = result.new_traversable_info.as_ref().map(|_| {
         let flags = global_scope.active_sandboxing_flag_set();
         if flags.propagates_to_auxiliary_contexts() {

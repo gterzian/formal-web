@@ -31,7 +31,7 @@ pub trait JsTypes: Sized + 'static {
 
     // ── Object types by internal slot profile ───────────────────────────
 
-    /// <https://tc39.es/ecma262/#sec-arraybuffer-objects>
+    /// <https://tc39.es/ecma262/#sec-object-type>
     type JsObject: Clone + PartialEq + crate::gc::Trace;
 
     /// <https://tc39.es/ecma262/#sec-arraybuffer-objects>

@@ -633,6 +633,7 @@ impl Location {
         self.relevant_document_origin.is_none()
     }
 
+    /// <https://html.spec.whatwg.org/#same-origin-domain>
     fn ensure_same_origin_domain(
         &self,
         entry_settings_origin: &Origin,

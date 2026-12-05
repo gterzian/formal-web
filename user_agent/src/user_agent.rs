@@ -4080,6 +4080,9 @@ impl UserAgentWorker {
             }
 
             let traversable_id = self.traversable_id_for_navigable(navigable_id)?;
+            // The request carries the flags a document created for this
+            // navigable must be created with; storing them here is what
+            // `CreateLoadedDocument` reads when the load completes.
             if let Some(sandboxing_flags) = requested_sandboxing_flags
                 && let Some(navigable) = self.state.navigables.get_mut(&traversable_id)
             {

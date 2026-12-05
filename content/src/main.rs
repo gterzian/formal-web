@@ -1224,11 +1224,7 @@ impl ContentProcess {
                 .get_mut(&document_id)
                 .ok_or_else(|| format!("unknown document id: {document_id}"))?;
 
-            if content_document
-                .settings
-                .active_sandboxing_flag_set
-                .allows_scripts()
-            {
+            if content_document.settings.scripts_allowed() {
                 for (script_idx, script) in pending_document_load.scripts.iter().enumerate() {
                     match script {
                         DeferredScriptState::Inline { source }
@@ -1424,11 +1420,7 @@ impl ContentProcess {
             .documents
             .get_mut(&document_id)
             .ok_or_else(|| format!("unknown document id: {document_id}"))?;
-        if content_document
-            .settings
-            .active_sandboxing_flag_set
-            .allows_scripts()
-        {
+        if content_document.settings.scripts_allowed() {
             execute_parser_scripts(&mut content_document.settings, parser_scripts)?;
         }
         Ok(())
@@ -1652,6 +1644,11 @@ impl ContentProcess {
         Ok((document, settings, paint_dirty, providers))
     }
 
+    /// The step-10 branch of
+    /// <https://html.spec.whatwg.org/#initialise-the-document-object>: the
+    /// active document's settings object (realm/Window) is returned when the
+    /// active document is the initial `about:blank` and the destination
+    /// origin is same origin with it, so the new document reuses that realm.
     fn take_initial_about_blank_settings(
         &mut self,
         traversable_id: NavigableId,
@@ -1737,7 +1734,7 @@ impl ContentProcess {
         // `continue_document_load` fires the load event and reports the commit
         // (ContentFinalizeNavigation) once resources and deferred scripts are ready.
 
-        let deferred_scripts = if settings.active_sandboxing_flag_set.allows_scripts() {
+        let deferred_scripts = if settings.scripts_allowed() {
             parser_scripts
                 .into_iter()
                 .map(Self::deferred_script_state)
@@ -2336,6 +2333,10 @@ impl ContentProcess {
         //           ASTERISK character (*) and targetWindow's associated
         //           Document's origin is not same origin with targetOrigin,
         //           then return.
+        // Note: targetOrigin crosses the IPC boundary as a serialization, which
+        // loses an opaque origin's identity (every opaque origin serializes as
+        // "null"), so an opaque target is never same origin with it and the
+        // message is dropped.
         let target_document_id = *self
             .active_documents_by_traversable
             .get(&request.target_navigable_id)

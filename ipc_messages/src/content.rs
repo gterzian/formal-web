@@ -282,7 +282,10 @@ pub struct NavigateRequest {
     /// <https://html.spec.whatwg.org/#about:srcdoc>
     #[serde(default)]
     pub srcdoc_html: Option<String>,
-    /// `None` leaves the target navigable's active sandboxing set unchanged.
+    /// The sandboxing flags a document created for this navigable is created
+    /// with
+    /// (<https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>);
+    /// `None` leaves the target navigable's stored set unchanged.
     #[serde(default)]
     pub sandboxing_flags: Option<Vec<String>>,
 }
@@ -1606,7 +1609,7 @@ pub enum Event {
     BeforeUnloadCompleted(BeforeUnloadResult),
     FinalizeNavigation(FinalizeNavigation),
     IframeTraversableRemoved(IframeTraversableRemoval),
-    /// <https://html.spec.whatwg.org/#iframe-sandboxing-flag-set>
+    /// <https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>
     IframeSandboxingFlagsUpdated {
         navigable_id: NavigableId,
         sandboxing_flags: Vec<String>,

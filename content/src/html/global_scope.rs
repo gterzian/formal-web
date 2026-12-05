@@ -1510,6 +1510,11 @@ impl GlobalScope {
         // and the opener relationship is set by
         // `setup_opener_for_window_open` (see
         // `UserAgent::create_a_new_top_level_traversable`).
+        // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
+        // Note: The popup sandboxing flag set is what the initial about:blank
+        // document is created with, and it reaches the user agent with the
+        // navigation request so the new traversable carries it for its later
+        // navigations.
         let active_sandboxing_flag_set = self.active_sandboxing_flag_set();
         let active_sandboxing_flag_set =
             if active_sandboxing_flag_set.propagates_to_auxiliary_contexts() {

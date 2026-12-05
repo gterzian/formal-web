@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+/// One member of a [sandboxing flag set](https://html.spec.whatwg.org/#sandboxing-flag-set).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum SandboxingFlag {
     Navigation,
@@ -53,6 +54,7 @@ impl SandboxingFlag {
     }
 }
 
+/// Every sandboxing flag, in wire order.
 const ALL_FLAGS: [SandboxingFlag; 16] = [
     SandboxingFlag::Navigation,
     SandboxingFlag::AuxiliaryNavigation,
@@ -77,22 +79,27 @@ const ALL_FLAGS: [SandboxingFlag; 16] = [
 pub(crate) struct SandboxingFlagSet(HashSet<SandboxingFlag>);
 
 impl SandboxingFlagSet {
+    /// <https://html.spec.whatwg.org/#sandboxed-origin-browsing-context-flag>
     pub(crate) fn forces_opaque_origin(&self) -> bool {
         self.0.contains(&SandboxingFlag::Origin)
     }
 
+    /// <https://html.spec.whatwg.org/#sandboxed-scripts-browsing-context-flag>
     pub(crate) fn allows_scripts(&self) -> bool {
         !self.0.contains(&SandboxingFlag::Scripts)
     }
 
+    /// <https://html.spec.whatwg.org/#sandbox-propagates-to-auxiliary-browsing-contexts-flag>
     pub(crate) fn propagates_to_auxiliary_contexts(&self) -> bool {
         self.0.contains(&SandboxingFlag::PropagatesToAuxiliary)
     }
 
+    /// The set union of two flag sets.
     pub(crate) fn union(&self, other: &Self) -> Self {
         Self(self.0.union(&other.0).copied().collect())
     }
 
+    /// The wire names of the flags in this set, for transport to the user agent.
     pub(crate) fn wire_names(&self) -> Vec<String> {
         ALL_FLAGS
             .into_iter()
@@ -101,6 +108,8 @@ impl SandboxingFlagSet {
             .collect()
     }
 
+    /// Rebuild a flag set from wire names; an unknown name is an error rather
+    /// than a silently dropped flag.
     pub(crate) fn from_wire_names(names: &[String]) -> Result<Self, String> {
         let mut flags = HashSet::new();
         for name in names {
@@ -110,6 +119,14 @@ impl SandboxingFlagSet {
         }
         Ok(Self(flags))
     }
+}
+
+/// <https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>
+pub(crate) fn determine_the_creation_sandboxing_flags(
+    iframe_flags: SandboxingFlagSet,
+    node_document_flags: &SandboxingFlagSet,
+) -> SandboxingFlagSet {
+    iframe_flags.union(node_document_flags)
 }
 
 /// <https://html.spec.whatwg.org/#parse-a-sandboxing-directive>

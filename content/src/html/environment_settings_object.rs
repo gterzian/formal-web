@@ -44,10 +44,13 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// <https://html.spec.whatwg.org/#concept-origin>
     pub(crate) fn from_url(url: &Url) -> Self {
         Self::from_url_origin(url.origin())
     }
 
+    /// Build a settings-object origin from a URL origin, keeping its identity
+    /// (so two opaque origins stay distinguishable) and its serialization.
     pub(crate) fn from_url_origin(identity: UrlOrigin) -> Self {
         let serialized = identity.unicode_serialization();
         let partition_key = if matches!(identity, UrlOrigin::Opaque(_)) {
@@ -62,18 +65,32 @@ impl Origin {
         }
     }
 
+    /// <https://html.spec.whatwg.org/#concept-origin-opaque>
     pub(crate) fn opaque() -> Self {
         Self::from_url_origin(UrlOrigin::new_opaque())
     }
 
+    /// <https://html.spec.whatwg.org/#same-origin>
     pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        // Step 1: "If A and B are the same opaque origin, then return true."
+        // Step 2: "If A and B are both tuple origins, their schemes and ports
+        //           are identical, and their hosts are equal, then return
+        //           true."
+        // Step 3: "Return false."
+        // Note: `url::Origin`'s equality is this comparison: an opaque origin
+        // equals only itself (its identity), a tuple origin equals a tuple
+        // origin with the same scheme, host, and port.
         self.identity == other.identity
     }
 
+    /// <https://html.spec.whatwg.org/#concept-origin-opaque>
     pub(crate) fn is_opaque(&self) -> bool {
         matches!(self.identity, UrlOrigin::Opaque(_))
     }
 
+    /// The resource partition key: the serialization, except that every opaque
+    /// origin gets its own identifier so opaque-origin documents never share a
+    /// subresource partition.
     pub(crate) fn partition_key(&self) -> &str {
         &self.partition_key
     }
@@ -458,6 +475,11 @@ impl EnvironmentSettingsObject {
             Ok(())
         })
         .map_err(|error| self.error_to_string(error))
+    }
+
+    /// <https://html.spec.whatwg.org/#sandboxed-scripts-browsing-context-flag>
+    pub(crate) fn scripts_allowed(&self) -> bool {
+        self.active_sandboxing_flag_set.allows_scripts()
     }
 
     pub fn evaluate_script(&mut self, source: &str) -> Result<(), String> {
