@@ -72,6 +72,8 @@ fn registry_type_id<Ty: 'static + JsTypes>() -> TypeId {
     TypeId::of::<InterfaceRegistry<Ty>>()
 }
 
+/// Run `f` with the interface registry of `Ty` read out of the execution
+/// context's host-defined data, storing it back afterwards.
 fn with_registry_mut<Ty: JsTypes + JsTypesWithRealm, R>(
     ec: &mut dyn ExecutionContext<Ty>,
     f: impl FnOnce(&mut InterfaceRegistry<Ty>) -> R,

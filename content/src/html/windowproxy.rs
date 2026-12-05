@@ -1,16 +1,4 @@
 //! <https://html.spec.whatwg.org/#the-windowproxy-exotic-object>
-//!
-//! The identity handed to JavaScript is an ECMAScript Proxy whose target is
-//! a [`WindowProxy`] platform object tied to the navigable (one per (realm,
-//! navigable), cached on the realm's GlobalScope).  The proxy's `backing`
-//! field carries the navigable's active Window when it lives in this content
-//! process (same agent cluster): the proxy traps then delegate property
-//! access to that Window — the local behavior.  When the navigable's
-//! document was created in another content process, the backing is
-//! `CrossContentProcess` and the traps resolve the proxy's cross-origin
-//! member set instead, while keeping the proxy's identity.  `event.source
-//! === iframe.contentWindow` holds because the same proxy is reused per
-//! (realm, navigable).
 
 use crate::html::Window;
 use crate::html::environment_settings_object::Origin;
@@ -845,6 +833,12 @@ fn trap_delete_property(
     Err(security_error_value(ec))
 }
 
+/// The WindowProxy's ordinary `[[HasProperty]]` (the spec does not override it
+/// for WindowProxy): it consults the backing Window when the current settings
+/// object is same origin with it, and otherwise answers from the cross-origin
+/// accessible window property names and the keys
+/// [CrossOriginPropertyFallback](https://html.spec.whatwg.org/#crossoriginpropertyfallback-(-p-)) handles.  `length` is
+/// always true because document-tree child navigables are not tracked.
 fn trap_has(
     args: &[JsValue],
     _this: JsValue,
@@ -853,9 +847,6 @@ fn trap_has(
     let (proxy_target, backing) = proxy_target_and_backing(args, ec)?;
     let key = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
 
-    // Note: The WindowProxy spec does not override [[HasProperty]].  This
-    // trap is provided for completeness.  "length" returns true (child
-    // frame count); all other keys delegate to the target's [[HasProperty]].
     if let Some(s) = key.as_string()
         && s == "length"
     {

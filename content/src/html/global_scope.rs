@@ -447,6 +447,9 @@ pub struct GlobalScope {
 }
 
 impl GlobalScope {
+    /// The realm-independent part of a global scope: the document and the
+    /// shared state the realm wiring fills in (document object, creation URL,
+    /// origin, active sandboxing flag set, timers).
     pub fn new(
         kind: GlobalScopeKind,
         document: Rc<RefCell<BaseDocument>>,

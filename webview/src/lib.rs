@@ -93,6 +93,8 @@ impl WebviewProvider {
             .start_top_level_traversable(destination_url, user_scripts)
     }
 
+    /// Navigate a webview to `url`, or the user agent's top-level traversable
+    /// when no webview id is given.
     pub fn navigate(&self, webview_id: Option<WebviewId>, url: &str) -> Result<(), String> {
         match webview_id {
             Some(webview_id) => {

@@ -667,6 +667,10 @@ impl ContentProcess {
         }
     }
 
+    /// Build the realm, its Window and the environment settings object as one
+    /// unit: steps 11.5, 11.6 and 11.10 of
+    /// <https://html.spec.whatwg.org/#initialise-the-document-object>, with the
+    /// creation URL and the document's active sandboxing flag set.
     fn create_environment_settings_object(
         &mut self,
         document: Rc<RefCell<BaseDocument>>,

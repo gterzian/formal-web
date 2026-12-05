@@ -35,8 +35,10 @@ payload for the next operation to consume.
 
 Values in an execution context's host-defined data store are typed-erased.
 `store_host_any` is only for values with no GC edges; values containing JS
-handles must go through `gc::store_host_any_traced`, which preserves the
-backend's traceable type information before erasing the concrete value.
+handles must go through `gc::store_host_any_traced`, which keeps them in the
+backend's reachability graph (Boa stores a `TraceableBox` carrying the
+concrete type's trace and finalize functions; a V8 host-data value is a strong
+root either way).
 
 ### Module layout
 

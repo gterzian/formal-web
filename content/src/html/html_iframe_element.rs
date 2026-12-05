@@ -243,10 +243,6 @@ fn connected_iframe_node_ids(document: &BaseDocument) -> Vec<NodeId> {
 }
 
 /// <https://html.spec.whatwg.org/#navigate-an-iframe-or-frame>
-/// Note: Steps 1–2 (historyHandling determination) and Step 3 (resource-timing bookkeeping)
-/// are delegated to the user agent process. The content process sends a NavigationRequested
-/// message that triggers user-agent-side navigation of the child navigable, which handles
-/// historyHandling and the full navigate algorithm (Step 4 of the spec).
 fn navigate_an_iframe_or_frame(
     process: &ContentProcess,
     content_navigable_id: NavigableId,
@@ -258,7 +254,7 @@ fn navigate_an_iframe_or_frame(
 ) -> Result<(), String> {
     // Step 4: "Navigate element's content navigable to url using element's node document."
     // Note: Navigation is performed by sending a request to the user agent, which executes
-    // the navigate algorithm including historyHandling and referrer policy resolution.
+    // the full navigate algorithm including historyHandling and referrer policy resolution.
     navigate(
         &process.event_sender,
         content_navigable_id,
@@ -816,6 +812,7 @@ pub(crate) fn run_iframe_removing_steps_for_document(
     Ok(())
 }
 
+/// <https://html.spec.whatwg.org/#process-the-iframe-attributes>
 pub(crate) fn process_iframe_attributes(
     process: &mut ContentProcess,
     parent_document_id: DocumentId,

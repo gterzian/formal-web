@@ -44,6 +44,8 @@ enum NavigationHistoryBehavior {
 }
 
 impl Location {
+    /// Create a Location object: its URL, its relevant Document's origin, and
+    /// the navigable and event sender that Location-object navigations go to.
     pub(crate) fn new(
         url: Url,
         relevant_document_origin: Option<Origin>,

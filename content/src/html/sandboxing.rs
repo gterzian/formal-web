@@ -1,3 +1,5 @@
+//! <https://html.spec.whatwg.org/#sandboxing>
+
 use std::collections::HashSet;
 
 /// One member of a [sandboxing flag set](https://html.spec.whatwg.org/#sandboxing-flag-set).
@@ -22,6 +24,8 @@ enum SandboxingFlag {
 }
 
 impl SandboxingFlag {
+    /// The name this flag is carried under between the content process and the
+    /// user agent.
     fn wire_name(self) -> &'static str {
         match self {
             Self::Navigation => "sandboxed-navigation-browsing-context",
@@ -49,6 +53,7 @@ impl SandboxingFlag {
         }
     }
 
+    /// The flag a wire name denotes, if any.
     fn from_wire_name(name: &str) -> Option<Self> {
         ALL_FLAGS.into_iter().find(|flag| flag.wire_name() == name)
     }

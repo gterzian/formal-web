@@ -242,6 +242,8 @@ fn map_location_value<T>(
     result.map_err(|error| location_error_to_js_value(error, ec))
 }
 
+/// The entry settings object the Location bindings run against: the caller
+/// realm's API base URL and its settings-object origin.
 fn entry_settings_object(
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<EntrySettingsObject, crate::js::Types> {

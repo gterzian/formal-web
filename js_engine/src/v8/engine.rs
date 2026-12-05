@@ -1068,6 +1068,9 @@ macro_rules! caught {
     }};
 }
 
+/// The V8 callback for a function created by `create_builtin_fn_with_captures`:
+/// it resolves the callback record from the function's slot pointer, installs
+/// the record's realm as the current one, and runs the record's behaviour.
 fn native_callback(
     scope: &mut v8::PinScope<'_, '_>,
     arguments: v8::FunctionCallbackArguments,
