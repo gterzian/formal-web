@@ -8,7 +8,8 @@ use std::{
 
 use super::windowproxy::{WindowProxy, WindowProxyBacking, same_content_process_backing};
 use super::{
-    ChannelMessaging, SandboxingFlagSet, Window, create_a_new_browsing_context_and_document,
+    BrowsingContextCreation, ChannelMessaging, CreatedBrowsingContextAndDocument,
+    SandboxingFlagSet, Window, create_a_new_browsing_context_and_document,
     environment_settings_object::{EnvironmentSettingsObject, Origin},
 };
 
@@ -31,7 +32,6 @@ use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesGcExt, PromiseResolvers, gc_struct};
 use log::{debug, error};
 
-use super::environment_settings_object::RealmWiring;
 use super::event_loop::{EventLoopTaskSources, Task};
 use crate::dom::event::EventTarget;
 use crate::html::document_providers::{DocumentProviders, PaintDirty};
@@ -1489,8 +1489,8 @@ impl GlobalScope {
         &self,
         parent_engine: Option<&mut Engine>,
         new_traversable_id: NavigableId,
-        new_document_id: DocumentId,
-    ) -> Result<crate::html::NewRealmDocument, String> {
+        target_name: Option<String>,
+    ) -> Result<CreatedBrowsingContextAndDocument, String> {
         let event_sender = self
             .event_sender()
             .ok_or_else(|| String::from("GlobalScope has no event sender"))?;
@@ -1501,16 +1501,14 @@ impl GlobalScope {
         // origin of this window.open), so the initial about:blank Window can be reused for
         // a later same-origin navigation (step 6 of `initialise-the-document-object`).
         let creator_origin = self.origin();
-        // Step 4: Let browsingContext and document be the result of creating a
+        // Step 4: "Let browsingContext and document be the result of creating a
         // new browsing context and document with opener's active document, null,
-        // and group.
-        // Note: Content-process portion of this step: the document, realm,
-        // Window and environment settings object are created by
-        // `create_a_new_browsing_context_and_document` (steps 10, 13, 15, 22 of
-        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>).  The
-        // browsing context, group membership and agent are allocated by the user
-        // agent when it handles the creation request, and the opener
-        // relationship is set by `create_a_new_top_level_traversable`.
+        // and group."
+        // Note: The creator is this realm's document and the embedder is null.
+        // The creation runs in this process because the new browsing context's
+        // agent is the opener's; steps 1, 9 and 23 of
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> run in
+        // the user agent, which the creation request asks for them.
         // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
         // Note: The popup sandboxing flag set is what the initial about:blank
         // document is created with, and it travels with the creation request
@@ -1522,16 +1520,20 @@ impl GlobalScope {
             } else {
                 SandboxingFlagSet::default()
             };
+        let opener_navigable_id = self.source_navigable_id().ok_or_else(|| {
+            String::from("auxiliary browsing context creation without a source navigable")
+        })?;
         create_a_new_browsing_context_and_document(
-            parent_engine,
-            creator_origin,
-            active_sandboxing_flag_set,
-            RealmWiring {
-                source_navigable_id: new_traversable_id,
-                document_id: new_document_id,
-                event_sender,
+            new_traversable_id,
+            BrowsingContextCreation::Auxiliary {
+                opener_navigable_id,
+                target_name,
+                parent_engine,
                 task_sources: self.task_sources()?,
             },
+            creator_origin,
+            active_sandboxing_flag_set,
+            event_sender,
         )
     }
 

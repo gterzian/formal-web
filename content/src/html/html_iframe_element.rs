@@ -1,6 +1,6 @@
 use ipc_messages::content::{
-    BrowsingContextCreationKind, BrowsingContextCreationRequest, DocumentId, Event as ContentEvent,
-    FrameId, IframeTraversableRemoval, NavigableId, UserNavigationInvolvement, iframe_target_name,
+    DocumentId, Event as ContentEvent, FrameId, IframeTraversableRemoval, NavigableId,
+    UserNavigationInvolvement, iframe_target_name,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -19,13 +19,12 @@ use crate::{
     ContentDocument, ContentProcess, NavigableContainerState,
     dom::event::EventTargetAccess,
     dom::fire_event,
+    html::BrowsingContextCreation,
     html::HTMLElement,
     html::SandboxingFlagSet,
     html::create_a_new_browsing_context_and_document,
     html::document_providers::PaintDirty,
-    html::environment_settings_object::RealmWiring,
     html::navigate,
-    html::request_browsing_context_creation,
     html::sandboxing::{determine_the_creation_sandboxing_flags, parse_a_sandboxing_directive},
     js::Types,
     js::platform_objects::with_global_scope,
@@ -337,48 +336,82 @@ fn create_a_new_child_navigable(
     // has no notion of it beyond being the same process. The UA resolves the
     // parent's group when it handles the creation request
     // (`UserAgent::create_a_new_child_navigable`).
+    // Step 4: "Let targetName be null."
+    // Step 5: "If element has a name content attribute, then set targetName to the value
+    // of that attribute."
+    let target_name = if let Some(content_document) = process.documents.get(&parent_document_id) {
+        let document = content_document.document.borrow();
+        if let Some(node) = document.get_node(iframe_node_id)
+            && let Some(element) = node.element_data()
+            && let Some(name_value) = element.attr(local_name!("name"))
+        {
+            Some(name_value.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Step 3: "Let browsingContext and document be the result of creating a new browsing
     // context and document given element's node document, element, and group."
-    // Note: Content-process portion of this step: the document, realm, Window
-    // and environment settings object are created below via
-    // `create_a_new_browsing_context_and_document` (steps 10, 13, 15, 22 of
-    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>); the
-    // browsing-context allocation, group membership, agent and session-history
-    // steps run in the user agent when it handles the creation request
-    // (`UserAgent::create_a_new_child_navigable`).
+    // Note: Runs after steps 4-5 because the creation request carries the
+    // embedder's target name to the user agent, which records it in the
+    // navigable's document state at step 6.  The parent document is the creator
+    // (`parent_origin`) and this iframe element the embedder; the algorithm
+    // creates the realm, Window and document in this process (steps 10, 13, 15
+    // and 22 of
+    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>) and asks
+    // the user agent for the browsing context, group membership, agent and
+    // session-history steps (`UserAgent::create_a_new_child_navigable`).  The
+    // content navigable's id is allocated first because the request and this
+    // process's document state name the same browsing context.
     let content_navigable = process.allocate_navigable_id()?;
-    let new_document_id = DocumentId::new();
+    let content_frame_id = process.allocate_child_frame_id();
     let top_level_traversable_id = process
         .documents
         .get(&parent_document_id)
         .map(|doc| doc.top_level_traversable_id)
         .unwrap_or(parent_navigable);
-
     let parent_origin = process
         .documents
         .get(&parent_document_id)
         .map(|doc| doc.settings.origin.clone());
-    let content_frame_id = process.allocate_child_frame_id();
-    let event_sender = process.event_sender.clone();
+
     let task_sources = process.event_loop_task_sources();
+    let event_sender = process.event_sender.clone();
+    verification::tla_log!(
+        process.tla_tracer,
+        "ContentCreateChildBrowsingContext",
+        content_navigable,
+        parent_navigable
+    );
     let parent_engine = &mut process
         .documents
         .get_mut(&parent_document_id)
         .ok_or_else(|| format!("missing parent document {parent_document_id}"))?
         .settings
         .realm_execution_context;
-    let (global_object, window, settings, new_document) =
-        create_a_new_browsing_context_and_document(
-            Some(parent_engine),
-            parent_origin,
-            sandboxing_flag_set.clone(),
-            RealmWiring {
-                source_navigable_id: content_navigable,
-                document_id: new_document_id,
-                event_sender: event_sender.clone(),
-                task_sources,
-            },
-        )?;
+    let created = create_a_new_browsing_context_and_document(
+        content_navigable,
+        BrowsingContextCreation::Child {
+            parent_traversable_id: parent_navigable,
+            content_frame_id,
+            target_name,
+            parent_engine: Some(parent_engine),
+            task_sources,
+        },
+        parent_origin,
+        sandboxing_flag_set.clone(),
+        event_sender,
+    )?;
+    let Some(created_document) = created.document else {
+        return Err(format!(
+            "child navigable browsing context {content_navigable} was created without a document"
+        ));
+    };
+    let new_document_id = created_document.document_id;
+    let (global_object, window, settings, new_document) = created_document.realm;
 
     // Register the document in ContentProcess immediately. A fresh dirty
     // flag: this child navigable's render is driven by content command
@@ -410,30 +443,13 @@ fn create_a_new_child_navigable(
         .active_documents_by_traversable
         .insert(content_navigable, new_document_id);
 
-    // Step 4: "Let targetName be null."
-    // Step 5: "If element has a name content attribute, then set targetName to the value
-    // of that attribute."
-    let target_name = if let Some(content_document) = process.documents.get(&parent_document_id) {
-        let document = content_document.document.borrow();
-        if let Some(node) = document.get_node(iframe_node_id)
-            && let Some(element) = node.element_data()
-            && let Some(name_value) = element.attr(local_name!("name"))
-        {
-            Some(name_value.to_owned())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     // Step 6: "Let documentState be a new document state, with document, initiator origin,
     // origin, navigable target name, and about base URL."
     // Note: The document state fields that live in content (document reference, origin) are
     // already satisfied by the document created above. The UA-side document state (navigable
     // tree registration, session history) is set up in the creation request's handler.
     // Step 7: "Let navigable be a new navigable."
-    // Note: The navigable id was allocated above as `content_navigable`.
+    // Note: `content_navigable` names it.
 
     // Step 8: "Initialize the navigable navigable given documentState and parentNavigable."
     // Note: The UA initializes its navigable state upon receiving the creation request.
@@ -479,25 +495,9 @@ fn create_a_new_child_navigable(
     // Step 13: "Invoke WebDriver BiDi navigable created with traversable."
     // Note: Steps 10-13 run in the user agent
     // (`UserAgent::create_a_new_child_navigable`), which the creation request
-    // below asks to run them.  No navigation follows: the child navigable's
+    // sent at step 3 asks for.  No navigation follows: the child navigable's
     // active document is the one created above.
-    verification::tla_log!(
-        process.tla_tracer,
-        "ContentCreateChildBrowsingContext",
-        content_navigable,
-        parent_navigable
-    );
-    let request = BrowsingContextCreationRequest {
-        navigable_id: content_navigable,
-        kind: BrowsingContextCreationKind::Child {
-            parent_traversable_id: parent_navigable,
-            content_frame_id,
-            document_id: new_document_id,
-            target_name,
-        },
-        sandboxing_flags: sandboxing_flag_set.wire_names(),
-    };
-    request_browsing_context_creation(&process.event_sender, request)
+    Ok(())
 }
 
 fn navigable_container_for_child_navigable(
