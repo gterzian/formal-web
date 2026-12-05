@@ -313,7 +313,7 @@ demo page's "Animate sources".
   delivery in formal-web's CDP server is unreliable.
 
 - **Document lifecycle commands run outside the task queue.**
-  `CreateEmptyDocument`, `CreateLoadedDocument`, `CompleteDocumentFetch`,
+  `CreateBrowsingContextDocument`, `CreateLoadedDocument`, `CompleteDocumentFetch`,
   `FailDocumentFetch` and `DestroyDocument` parse documents and run script
   (inline scripts, unload handlers) directly in `handle_command`, while the
   spec runs those steps in tasks queued on the networking and

@@ -109,8 +109,6 @@ impl WebviewProvider {
                     noopener: false,
                     referrer_policy: None,
                     features_json: None,
-                    new_traversable_info: None,
-                    new_child_navigable: None,
                     srcdoc_html: None,
                     sandboxing_flags: None,
                 })

@@ -689,10 +689,54 @@ fn collect_trace_ids_for_spec(
 ) -> BTreeMap<String, BTreeSet<String>> {
     match spec_name {
         "Navigation" => collect_navigation_trace_ids(trace_events),
+        "BrowsingContextCreation" => collect_browsing_context_creation_trace_ids(trace_events),
         "RenderingOpportunity" => collect_rendering_opportunity_trace_ids(trace_events),
         "MessagePort" => collect_message_port_trace_ids(trace_events),
         _ => BTreeMap::new(),
     }
+}
+
+/// The id universes of the BrowsingContextCreation model: every navigable id
+/// and navigation id the creation and navigation actions reference.
+fn collect_browsing_context_creation_trace_ids(
+    trace_events: &[TraceEvent],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut nav_ids = BTreeSet::new();
+    let mut nk_ids = BTreeSet::new();
+
+    for event in trace_events {
+        match event.event.as_str() {
+            "ContentCreateBrowsingContext" => {
+                if let Some(navigable_id) = event.event_args.first() {
+                    nav_ids.insert(navigable_id.clone());
+                }
+                if let Some(parent_id) = event.event_args.get(1) {
+                    nav_ids.insert(parent_id.clone());
+                }
+            }
+            "CreateBrowsingContext"
+            | "StartBrowsingContextCreation"
+            | "CreateBrowsingContextDocument" => {
+                if let Some(navigable_id) = event.event_args.first() {
+                    nav_ids.insert(navigable_id.clone());
+                }
+            }
+            "CreateNavigation" => {
+                if let Some(navigation_id) = event.event_args.first() {
+                    nk_ids.insert(navigation_id.clone());
+                }
+                if let Some(navigable_id) = event.event_args.get(1) {
+                    nav_ids.insert(navigable_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut sets = BTreeMap::new();
+    sets.insert(String::from("TraceNavIDs"), nav_ids);
+    sets.insert(String::from("TraceNkIDs"), nk_ids);
+    sets
 }
 
 /// The id universes of the MessagePortExtraFG model derived from the
@@ -903,7 +947,9 @@ fn render_trace_data_module_for_spec(
     };
 
     match spec_name {
-        "Navigation" => render_navigation_trace_module(module_name, &trace_entries, named_sets),
+        "Navigation" | "BrowsingContextCreation" => {
+            render_navigable_trace_module(module_name, &trace_entries, named_sets)
+        }
         "RenderingOpportunity" => {
             render_rendering_opportunity_trace_module(module_name, &trace_entries, named_sets)
         }
@@ -922,7 +968,7 @@ fn render_trace_data_module_for_spec(
     }
 }
 
-fn render_navigation_trace_module(
+fn render_navigable_trace_module(
     module_name: &str,
     trace_entries: &str,
     named_sets: &BTreeMap<String, BTreeSet<String>>,

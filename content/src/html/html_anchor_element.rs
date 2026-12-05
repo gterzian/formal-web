@@ -94,6 +94,7 @@ impl ActivationBehavior for HTMLAnchorElement {
             global_scope,
             window_global,
             parent_engine,
+            event_sender,
         );
 
         navigate(
@@ -105,8 +106,6 @@ impl ActivationBehavior for HTMLAnchorElement {
             user_involvement,
             noopener,
             None,
-            None,
-            result.new_traversable_info,
             None,
             None,
             None,

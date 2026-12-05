@@ -71,7 +71,7 @@ use js_engine::{EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
 use ipc_messages::content::Command::{
-    ClickElement, CompleteDocumentFetch, ContentBootstrap, CreateEmptyDocument,
+    ClickElement, CompleteDocumentFetch, ContentBootstrap, CreateBrowsingContextDocument,
     CreateLoadedDocument, DestroyDocument, DispatchEvent, EvaluateScript, FailDocumentFetch,
     ImageDecoded, RunAnimationFrameCallbacks, RunImageElementTask, RunImageEnvironmentUpdate,
     RunMediaElementTask, SetTraversableViewport, SetViewport, Shutdown, UpdateTheRendering,
@@ -1310,7 +1310,7 @@ impl ContentProcess {
     }
 
     /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
-    fn create_empty_document(
+    fn create_a_new_browsing_context_document(
         &mut self,
         traversable_id: NavigableId,
         document_id: DocumentId,
@@ -1427,6 +1427,16 @@ impl ContentProcess {
         if content_document.settings.scripts_allowed() {
             execute_parser_scripts(&mut content_document.settings, parser_scripts)?;
         }
+        // Step 25: "Return browsingContext and document."
+        // Note: The user agent created the browsing context and the document
+        // id before this command was sent; this event records that the
+        // document-owning half of the creation ran.
+        verification::tla_log!(
+            self.tla_tracer,
+            -> "BrowsingContextCreation",
+            "CreateBrowsingContextDocument",
+            traversable_id
+        );
         Ok(())
     }
 
@@ -5231,7 +5241,7 @@ impl ContentProcess {
                 self.set_traversable_viewport(viewport)?;
                 Ok(true)
             }
-            CreateEmptyDocument {
+            CreateBrowsingContextDocument {
                 traversable_id,
                 document_id,
                 frame_id,
@@ -5239,7 +5249,7 @@ impl ContentProcess {
                 top_level_traversable_id,
                 user_scripts,
             } => {
-                self.create_empty_document(
+                self.create_a_new_browsing_context_document(
                     traversable_id,
                     document_id,
                     frame_id,

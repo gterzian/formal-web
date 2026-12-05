@@ -61,18 +61,22 @@ pitfalls to avoid; see its `README.md`.
 
 ## Iframes
 
-Every iframe's content is a real document in `ContentProcess::documents`,
-created by the ordinary navigation path (`create_loaded_document`), and every
-iframe composes as an `EmbedSite::Frame` (`build_frame_composition_metadata`
+Every iframe's content is a real document in `ContentProcess::documents`: the
+child navigable's creation (`create_a_new_child_navigable`) builds its initial
+`about:blank` document, and a `src`/`srcdoc` navigation replaces it through the
+ordinary navigation path (`create_loaded_document`).  Every iframe composes as
+an `EmbedSite::Frame` (`build_frame_composition_metadata`
 walks every `NavigableContainerState`). A child document is never painted into
 the parent's blitz scene: each iframe is its own document-table entry and its
 own frame.
 
-- `about:blank` and `srcdoc` navigate like any other URL. The content process
+- `srcdoc` navigates like any other URL. The content process
   carries the `srcdoc` body on `NavigateRequest::srcdoc_html`; the user agent
-  answers the `about:srcdoc` navigation with it in place of a fetch. Both URLs
-  inherit the parent document's origin and base URL, so their document lands in
-  the parent's content process.
+  answers the `about:srcdoc` navigation with it in place of a fetch. `srcdoc`
+  inherits the parent document's origin and base URL, so its document lands in
+  the parent's content process.  An initial-insertion `about:blank` is the
+  created document, whose load event `process the iframe attributes` step 2.3.1
+  runs while the attributes are processed.
 - The user agent decides the process from the destination site
   (`user_agent/README.md`, "Content-process placement for navigations"), so a
   same-origin URL child also reuses the parent's event loop. Process placement
@@ -110,8 +114,8 @@ Remaining gaps:
   (`contentWindow` resolves and the iframe `load` event does fire).  Named
   property access to child navigables on the parent Window (`window.myframe`)
   is not implemented either.
-- The iframe load in-progress/mute flags are not modeled (an initial
-  `about:blank` replaced by a `src` navigation can fire an extra `load`).
+- The iframe load in-progress/mute flags are not modeled, so a navigation
+  started before a queued iframe load event runs does not suppress that event.
 - Iframe lazy loading (`loading=lazy`) is not implemented: `process the iframe
   attributes` runs its "navigate" steps immediately.
 
@@ -166,7 +170,8 @@ navigation, `window.open`, and document creation lives in `content/src/html.rs`
 
 The content process does not track opener relationships — those are purely
 UA-side state (`BrowsingContext.opener_browsing_context`, set by
-`setup_opener_for_window_open`). The opener is only used for:
+`create_a_new_top_level_traversable` for a new browsing context and by
+`setup_opener_for_window_open` for a reused one). The opener is only used for:
 - Navigation policy (e.g., `target=_blank` with `rel=opener`)
 - `window.opener` JS property (not yet implemented)
 - Popup blocking
@@ -599,7 +604,7 @@ Remaining gaps:
 - `content/src/js/README.md` — JS integration layer conventions (bindings, exotic objects)
 - `content/README.md` — Content-crate overview
 - `user_agent/src/user_agent.rs` — `create_a_new_top_level_traversable`, `create_a_new_top_level_browsing_context`, `the_rules_for_choosing_a_navigable` (UA side), `setup_opener_for_window_open`, and the agent model (`AgentCluster`, `AgentClusterKey`, `similar_origin_window_agent`)
-- `ipc_messages/src/content.rs` — `NewTraversableInfo`, `CreateEmptyDocument`, `NavigateRequest`
+- `ipc_messages/src/content.rs` — `BrowsingContextCreationRequest`, `CreateBrowsingContextDocument`, `NavigateRequest`
 - `content/src/html.rs` — `the_rules_for_choosing_a_navigable` (content side), `navigate`, `ChosenNavigable`
 - `content/src/html/window.rs` — `Window::open`, `window_open_steps`
 - `content/src/html/global_scope.rs` — `create_auxiliary_context_document`, `set_navigable_hierarchy`

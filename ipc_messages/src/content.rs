@@ -230,19 +230,65 @@ pub enum UserNavigationInvolvement {
     BrowserUi,
 }
 
-/// Information for creating a new child navigable (e.g. iframe).
-/// Carried as part of a `NavigateRequest` to fold creation and navigation
-/// into a single IPC message.
+/// A request to create a browsing context and document, sent by the content
+/// process when it cannot finish
+/// <https://html.spec.whatwg.org/#creating-a-new-browsing-context> alone.
+///
+/// The request is separate from `NavigateRequest`: creation is not a
+/// navigation, and the navigation an algorithm performs after creating a
+/// browsing context travels on its own `NavigationRequested` event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewChildNavigableInfo {
-    pub parent_traversable_id: NavigableId,
-    pub content_navigable_id: NavigableId,
-    pub content_frame_id: FrameId,
-    /// Document ID for the document that the content process created locally.
-    /// No `CreateEmptyDocument` should be sent for this document.
-    pub document_id: DocumentId,
+pub struct BrowsingContextCreationRequest {
+    /// The navigable the new browsing context runs as.  The content process
+    /// allocates it before sending the request, so the creation and any later
+    /// navigation of the same navigable name the same id.
+    pub navigable_id: NavigableId,
+    pub kind: BrowsingContextCreationKind,
+    /// The sandboxing flags the new browsing context's document is created
+    /// with
+    /// (<https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>).
     #[serde(default)]
-    pub target_name: Option<String>,
+    pub sandboxing_flags: Vec<String>,
+}
+
+/// Which creation algorithm a `BrowsingContextCreationRequest` runs, and
+/// therefore which process runs the first step of
+/// <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum BrowsingContextCreationKind {
+    /// <https://html.spec.whatwg.org/#create-a-new-child-navigable>: the
+    /// content process created the document and the user agent creates the
+    /// child navigable's browsing context in the parent's group.
+    Child {
+        parent_traversable_id: NavigableId,
+        content_frame_id: FrameId,
+        /// The document the content process created.  No
+        /// `CreateBrowsingContextDocument` command is sent for it.
+        document_id: DocumentId,
+        #[serde(default)]
+        target_name: Option<String>,
+    },
+    /// <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>:
+    /// a new top-level traversable whose document the content process
+    /// created in the opener's realm.
+    Auxiliary {
+        /// The navigable whose document opened the new one; the user agent
+        /// records it as the new browsing context's opener.
+        opener_navigable_id: NavigableId,
+        document_id: DocumentId,
+        #[serde(default)]
+        target_name: Option<String>,
+    },
+    /// <https://html.spec.whatwg.org/#creating-a-new-top-level-browsing-context>:
+    /// a new top-level traversable whose agent and document the user agent
+    /// creates.  It creates the agent first, then sends
+    /// `Command::CreateBrowsingContextDocument` to that agent's content
+    /// process for the document-owning steps.
+    TopLevel {
+        #[serde(default)]
+        opener_navigable_id: Option<NavigableId>,
+        target_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,19 +309,6 @@ pub struct NavigateRequest {
     /// did not originate from `window.open`. Carried to the user agent for popup detection
     /// and browsing context feature setup.
     pub features_json: Option<String>,
-    /// Information about a new top-level traversable that the content process created
-    /// locally as part of the "rules for choosing a navigable". When `Some`, the user
-    /// agent must set up its navigable, browsing context, and document state without
-    /// sending `CreateEmptyDocument` (content already created the document).
-    #[serde(default)]
-    pub new_traversable_info: Option<NewTraversableInfo>,
-    /// Information about a new child navigable that the content process created
-    /// locally. When `Some`, the user agent must set up its navigable, browsing
-    /// context group membership, and document state. The destination_url carries
-    /// the initial navigation URL for the child (about:blank if no navigation is
-    /// needed).
-    #[serde(default)]
-    pub new_child_navigable: Option<NewChildNavigableInfo>,
     /// The document source of a navigation to the `srcdoc` resource of an
     /// iframe. The user agent answers the navigation with this body instead of
     /// fetching `about:srcdoc`.
@@ -295,12 +328,6 @@ pub struct BeforeUnloadResult {
     pub document_id: DocumentId,
     pub check_id: BeforeUnloadCheckId,
     pub canceled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewTraversableInfo {
-    pub document_id: DocumentId,
-    pub target_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1390,7 +1417,11 @@ pub enum MediaElementEvent {
 pub enum Command {
     SetViewport(ViewportSnapshot),
     SetTraversableViewport(TraversableViewport),
-    CreateEmptyDocument {
+    /// The content-process side of
+    /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context> when the
+    /// user agent created the agent: the agent's content process creates the
+    /// new browsing context's document and finishes loading it.
+    CreateBrowsingContextDocument {
         traversable_id: NavigableId,
         document_id: DocumentId,
         frame_id: Option<FrameId>,
@@ -1606,6 +1637,11 @@ pub enum TransferState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     NavigationRequested(NavigateRequest),
+    /// The content process ran the document-owning steps of
+    /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context> and asks
+    /// the user agent to run the rest, or to start the creation itself when
+    /// the new browsing context's agent does not exist yet.
+    CreateBrowsingContextRequested(BrowsingContextCreationRequest),
     BeforeUnloadCompleted(BeforeUnloadResult),
     FinalizeNavigation(FinalizeNavigation),
     IframeTraversableRemoved(IframeTraversableRemoval),

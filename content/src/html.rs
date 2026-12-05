@@ -43,8 +43,8 @@ pub(crate) mod workers;
 
 use ipc::IpcSender;
 use ipc_messages::content::{
-    DocumentId, Event as ContentEvent, NavigableId, NavigateRequest, NavigationId,
-    NewChildNavigableInfo, NewTraversableInfo, UserNavigationInvolvement,
+    BrowsingContextCreationKind, BrowsingContextCreationRequest, DocumentId, Event as ContentEvent,
+    NavigableId, NavigateRequest, NavigationId, UserNavigationInvolvement,
 };
 
 use environment_settings_object::RealmWiring;
@@ -376,8 +376,6 @@ pub(crate) fn navigate(
     noopener: bool,
     referrer_policy: Option<String>,
     features_json: Option<String>,
-    new_traversable_info: Option<NewTraversableInfo>,
-    new_child_navigable: Option<NewChildNavigableInfo>,
     srcdoc_html: Option<String>,
     sandboxing_flags: Option<Vec<String>>,
 ) -> Result<(), String> {
@@ -391,8 +389,6 @@ pub(crate) fn navigate(
         noopener,
         referrer_policy,
         features_json,
-        new_traversable_info,
-        new_child_navigable,
         srcdoc_html,
         sandboxing_flags,
     };
@@ -401,10 +397,25 @@ pub(crate) fn navigate(
         .map_err(|error| format!("failed to send navigation request: {error}"))
 }
 
+/// Browsing contexts are created outside the navigation algorithm, so the
+/// creation request travels on its own event, not on `NavigateRequest`
+/// (<https://html.spec.whatwg.org/#creating-a-new-browsing-context>).
+pub(crate) fn request_browsing_context_creation(
+    event_sender: &IpcSender<ContentEvent>,
+    request: BrowsingContextCreationRequest,
+) -> Result<(), String> {
+    event_sender
+        .send(ContentEvent::CreateBrowsingContextRequested(request))
+        .map_err(|error| format!("failed to send browsing context creation request: {error}"))
+}
+
 /// <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>
 pub(crate) struct ChosenNavigableResult {
     pub(crate) chosen_navigable_id: Option<NavigableId>,
-    pub(crate) new_traversable_info: Option<NewTraversableInfo>,
+    /// Whether this call created `chosen_navigable_id`'s browsing context
+    /// (step 8), which decides the `windowType` branches of
+    /// <https://html.spec.whatwg.org/#window-open-steps>.
+    pub(crate) new_traversable: bool,
     pub(crate) return_window: Option<(Window, JsObject)>,
 }
 
@@ -419,15 +430,16 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
     global_scope: Option<&GlobalScope>,
     window_global: Option<<crate::js::Types as js_engine::JsTypes>::JsObject>,
     parent_engine: Option<&mut Engine>,
+    event_sender: &IpcSender<ContentEvent>,
 ) -> ChosenNavigableResult {
     // Step 1: Let chosen be null.
     let mut chosen: Option<NavigableId> = None;
 
-    // Note: Step 2 (Let windowType be "existing or none") and Step 3
-    // (sandboxingFlagSet) are not yet implemented.  windowType is
-    // always "existing or none", which is correct for the resolved
-    // cases below; when creating a new traversable windowType should
-    // distinguish "new and unrestricted" vs "new with no opener".
+    // Note: Step 2 (windowType) and Step 3 (sandboxingFlagSet) are not
+    // tracked as spec variables: `new_traversable` in the result is this
+    // implementation's record that step 8 created a browsing context (the
+    // "new and unrestricted"/"new with no opener" window types), and the
+    // creation sandboxing flags are read from the current realm at step 8.
 
     // Step 4: If name is the empty string or an ASCII case-insensitive match for
     //         "_self", then set chosen to currentNavigable.
@@ -459,89 +471,147 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
 
     // Step 8: If chosen is null, then a new top-level traversable is being requested.
     // <https://html.spec.whatwg.org/#creating-a-new-top-level-traversable>
-    //
-    // Spec branches within Step 8:
-    //   1. Null opener (noopener=true, COOP enforcement, etc.): calls
-    //      `create a new top-level traversable` with null opener, which
-    //      creates a new BCG. Requires UA.
-    //   2. Non-null opener (noopener=false): calls `create a new top-level
-    //      traversable` with the opener BC, which creates an auxiliary BC
-    //      in the same BCG. Document can be created in content.
+    // Note: The creation is requested from the user agent, never performed by
+    // the navigation request; the navigation follows on its own request.
     let Some(chosen) = chosen else {
-        // ---- Null-opener branch (noopener or equivalent) ----
-        // <https://html.spec.whatwg.org/#creating-a-new-top-level-browsing-context>
-        if noopener {
-            // Delegate to UA: creates a new top-level browsing context
-            // (new BCG) and sends CreateEmptyDocument back.
+        let Some(global_scope) = global_scope else {
+            // No realm state to create a document with: the user agent
+            // resolves the target and runs the creation inside the navigate
+            // algorithm.
             return ChosenNavigableResult {
                 chosen_navigable_id: None,
-                new_traversable_info: None,
+                new_traversable: false,
+                return_window: None,
+            };
+        };
+        let new_traversable_id = NavigableId::new();
+        // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
+        // Note: The set travels with the creation request, so the user agent
+        // stores it on the new navigable and its document is created with it.
+        let active_sandboxing_flag_set = global_scope.active_sandboxing_flag_set();
+        let sandboxing_flags = if active_sandboxing_flag_set.propagates_to_auxiliary_contexts() {
+            active_sandboxing_flag_set.wire_names()
+        } else {
+            Vec::new()
+        };
+
+        // ---- Null-opener branch (noopener or equivalent) ----
+        // <https://html.spec.whatwg.org/#creating-a-new-top-level-browsing-context>
+        // Note: The new document runs in a new agent, which does not exist
+        // yet, so the user agent creates it and then asks that agent's content
+        // process for the document-owning steps.
+        if noopener {
+            let request = BrowsingContextCreationRequest {
+                navigable_id: new_traversable_id,
+                kind: BrowsingContextCreationKind::TopLevel {
+                    opener_navigable_id: None,
+                    target_name: target_name.to_owned(),
+                },
+                sandboxing_flags,
+            };
+            if let Err(error) = request_browsing_context_creation(event_sender, request) {
+                error!("the_rules_for_choosing_a_navigable: {error}");
+                return ChosenNavigableResult {
+                    chosen_navigable_id: None,
+                    new_traversable: false,
+                    return_window: None,
+                };
+            }
+            return ChosenNavigableResult {
+                chosen_navigable_id: Some(new_traversable_id),
+                new_traversable: true,
                 return_window: None,
             };
         }
 
         // ---- Opener branch (auxiliary BC) ----
         // <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>
-        if let Some(global_scope) = global_scope {
-            if window_global.is_some() {
-                // window.open path with opener: create the about:blank document
-                // locally since the new auxiliary BC reuses the opener's BCG.
-                // The UA continues via `new_traversable_info` in NavigateRequest.
-                let new_traversable_id = NavigableId::new();
-                let new_document_id = DocumentId::new();
-
-                let (global_object, window, settings, document) = match global_scope
-                    .create_auxiliary_context_document(
-                        parent_engine,
-                        new_traversable_id,
-                        new_document_id,
-                    ) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        error!(
-                            "the_rules_for_choosing_a_navigable: failed to create document: {error}"
-                        );
-                        return ChosenNavigableResult {
-                            chosen_navigable_id: None,
-                            new_traversable_info: None,
-                            return_window: None,
-                        };
-                    }
-                };
-                if let Err(error) = global_scope.register_new_traversable_document(
+        if window_global.is_some() {
+            // The auxiliary browsing context reuses the opener's group and
+            // agent, so its document can be created in the opener's realm.
+            let new_document_id = DocumentId::new();
+            let (global_object, window, settings, document) = match global_scope
+                .create_auxiliary_context_document(
+                    parent_engine,
+                    new_traversable_id,
                     new_document_id,
-                    settings,
-                    document,
                 ) {
+                Ok(result) => result,
+                Err(error) => {
                     error!(
-                        "the_rules_for_choosing_a_navigable: failed to register document: {error}"
+                        "the_rules_for_choosing_a_navigable: failed to create document: {error}"
                     );
+                    return ChosenNavigableResult {
+                        chosen_navigable_id: None,
+                        new_traversable: false,
+                        return_window: None,
+                    };
                 }
-
-                let new_info = NewTraversableInfo {
+            };
+            if let Err(error) =
+                global_scope.register_new_traversable_document(new_document_id, settings, document)
+            {
+                error!("the_rules_for_choosing_a_navigable: failed to register document: {error}");
+            }
+            if let Some(trace_sender) = global_scope.trace_sender() {
+                let mut tracer = verification::TLATracer::new(
+                    "BrowsingContextCreation",
+                    "formal-web:content",
+                    Some(trace_sender),
+                );
+                verification::tla_log!(
+                    tracer,
+                    "ContentCreateBrowsingContext",
+                    new_traversable_id,
+                    source_navigable_id
+                );
+            }
+            let request = BrowsingContextCreationRequest {
+                navigable_id: new_traversable_id,
+                kind: BrowsingContextCreationKind::Auxiliary {
+                    opener_navigable_id: source_navigable_id,
                     document_id: new_document_id,
-                    target_name: target_name.to_owned(),
-                };
-
+                    target_name: Some(target_name.to_owned()),
+                },
+                sandboxing_flags,
+            };
+            if let Err(error) = request_browsing_context_creation(event_sender, request) {
+                error!("the_rules_for_choosing_a_navigable: {error}");
                 return ChosenNavigableResult {
-                    chosen_navigable_id: Some(new_traversable_id),
-                    new_traversable_info: Some(new_info),
-                    return_window: Some((window, global_object)),
+                    chosen_navigable_id: None,
+                    new_traversable: false,
+                    return_window: None,
                 };
             }
-
-            // Anchor-navigation path (or missing window context): delegate to UA.
             return ChosenNavigableResult {
-                chosen_navigable_id: None,
-                new_traversable_info: None,
-                return_window: None,
+                chosen_navigable_id: Some(new_traversable_id),
+                new_traversable: true,
+                return_window: Some((window, global_object)),
             };
         }
 
-        // No GlobalScope: delegate to UA.
+        // Anchor-navigation path with no window context: the user agent
+        // creates the browsing context and its document, and records the
+        // opening navigable as its opener.
+        let request = BrowsingContextCreationRequest {
+            navigable_id: new_traversable_id,
+            kind: BrowsingContextCreationKind::TopLevel {
+                opener_navigable_id: Some(source_navigable_id),
+                target_name: target_name.to_owned(),
+            },
+            sandboxing_flags,
+        };
+        if let Err(error) = request_browsing_context_creation(event_sender, request) {
+            error!("the_rules_for_choosing_a_navigable: {error}");
+            return ChosenNavigableResult {
+                chosen_navigable_id: None,
+                new_traversable: false,
+                return_window: None,
+            };
+        }
         return ChosenNavigableResult {
-            chosen_navigable_id: None,
-            new_traversable_info: None,
+            chosen_navigable_id: Some(new_traversable_id),
+            new_traversable: true,
             return_window: None,
         };
     };
@@ -562,7 +632,7 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
     });
     ChosenNavigableResult {
         chosen_navigable_id: Some(chosen),
-        new_traversable_info: None,
+        new_traversable: false,
         return_window,
     }
 }
