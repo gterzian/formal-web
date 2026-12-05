@@ -793,17 +793,20 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
 
     for event in trace_events {
         match event.event.as_str() {
-            "CreateNavigable" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
-            }
-            "CreateChildNavigable" => {
+            "ContentCreateChildNavigable" => {
                 if let Some(navigable_id) = event.event_args.first() {
                     nav_ids.insert(navigable_id.clone());
                 }
                 if let Some(parent_id) = event.event_args.get(1) {
                     nav_ids.insert(parent_id.clone());
+                }
+            }
+            "ContentCreateTopLevelNavigable"
+            | "UserAgentCompleteNavigableCreation"
+            | "UserAgentCreateNavigable"
+            | "ContentCompleteNavigableCreation" => {
+                if let Some(navigable_id) = event.event_args.first() {
+                    nav_ids.insert(navigable_id.clone());
                 }
             }
             "CreateNavigation" => {
@@ -1227,18 +1230,23 @@ fn event_failure_context(event: &str) -> &'static str {
 optional parent. The frame id must be new (not yet created), and the \
 parent must be an existing frame or NoParent for a top-level traversable. \
 This event is the navigation path's graphics-side effect, traced for \
-the RenderingOpportunity spec from CreateNavigable (one argument) and \
-CreateChildNavigable (child, parent). "
+the RenderingOpportunity spec from the browsing context creation paths. "
         }
-        "CreateNavigable" => {
-            "The model tried to create a new navigable but no free IDs were available. "
+        "ContentCreateChildNavigable" | "ContentCreateTopLevelNavigable" => {
+            "The model tried to create a navigable record for a content-initiated \
+creation but no free IDs were available, or the parent navigable does not exist. "
         }
-        "CreateChildNavigable" => {
-            "The model tried to create a child navigable but no free IDs were available. "
+        "UserAgentCreateNavigable" => {
+            "The model tried to create a navigable record for a user-agent-initiated \
+creation but no free IDs were available. "
+        }
+        "UserAgentCompleteNavigableCreation" | "ContentCompleteNavigableCreation" => {
+            "The model tried to complete a navigable creation whose first step has \
+not run, or whose navigable does not exist. "
         }
         "CreateNavigation" => {
             "The model tried to create a new navigation but no free navigation IDs were \
-available. This is unlikely to be the root cause \u{2014} a preceding event probably failed first, leaving the model stuck before reaching this entry. "
+available, or the navigable's user-agent creation has not run. This is unlikely to be the root cause \u{2014} a preceding event probably failed first, leaving the model stuck before reaching this entry. "
         }
         "StartNavigating" => {
             "The model tried to start a navigation by queueing beforeunload for all \

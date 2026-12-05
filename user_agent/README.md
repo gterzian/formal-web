@@ -79,6 +79,15 @@ for a `window.open` with an opener, because that new realm has to be reachable
 from the opener's realm.  A caller that already holds the document passes it
 (`ContentCreatedTopLevelTraversable`); it does not get an algorithm of its own.
 
+The same holds for creation itself: a browsing context is created by whichever
+process started the flow.  `handle_create_browsing_context_requested` runs the
+user-agent half for a request a content process sent after creating the
+document; when the new browsing context's agent does not exist yet, the user
+agent creates the agent and sends `CreateBrowsingContextDocument` to it so that
+process runs the document-owning half.  Creation and navigation travel on
+separate messages, so a navigation of the new navigable can only be handled
+after its creation was (there is no creation folded into `NavigateRequest`).
+
 ## Document destruction
 
 The user agent decides when a document dies: content removes a document from its
@@ -135,7 +144,7 @@ the event loop, which several traversables can share.
 ## Embedder user scripts
 
 The scripts a document runs before it is populated travel with the command
-that creates the document (`CreateEmptyDocument`, `CreateLoadedDocument`),
+that creates the document (`CreateBrowsingContextDocument`, `CreateLoadedDocument`),
 resolved by `user_scripts_for_navigable`. A traversable the embedder asked for
 by name carries the scripts named in that request, recorded in
 `UserAgentState::user_scripts` before the traversable is created so its first

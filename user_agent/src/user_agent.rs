@@ -9,8 +9,9 @@ use blitz_traits::shell::ColorScheme;
 use channel_messaging::PortEvent;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use ipc_messages::content::{
-    AgentClusterId, AgentId, BeforeUnloadCheckId, BeforeUnloadResult, BrowsingContextGroupId,
-    BrowsingContextId, Command as ContentCommand, DispatchEventEntry, DocumentFetchId, DocumentId,
+    AgentClusterId, AgentId, BeforeUnloadCheckId, BeforeUnloadResult, BrowsingContextCreationKind,
+    BrowsingContextCreationRequest, BrowsingContextGroupId, BrowsingContextId,
+    Command as ContentCommand, DispatchEventEntry, DocumentFetchId, DocumentId,
     EmbedderSchemeFetchId, EmbedderSchemeFetchRequested, Event as ContentEvent, EventLoopId,
     FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse,
     FinalizeNavigation as ContentFinalizeNavigation, FrameId, HostMessageRequested,
@@ -1032,12 +1033,8 @@ pub enum UserAgentCommand {
     DestroyTraversable {
         traversable_id: NavigableId,
     },
-    /// The event loop the content process belongs to.  Required when
-    /// `request.new_traversable_info` is `Some` (window.open creating a new
-    /// traversable).  For existing-navigable navigations the UA looks up
-    /// the event loop from its own state.
+    /// <https://html.spec.whatwg.org/multipage/#navigate>
     Navigate {
-        event_loop_id: Option<EventLoopId>,
         request: NavigateRequest,
     },
     ClickElement {
@@ -1218,15 +1215,10 @@ impl UserAgent {
 
     /// <https://html.spec.whatwg.org/multipage/#navigate>
     /// Initiates navigation from outside the content event loop (e.g.
-    /// browser-chrome URL bar, automation).  `event_loop_id` is `None`
-    /// because the event loop is not known at this call site; the UA
-    /// looks it up from navigable state in `handle_navigate`.
+    /// browser-chrome URL bar, automation).
     pub fn start_navigation(&self, request: NavigateRequest) -> Result<(), String> {
         self.command_sender
-            .send(UserAgentCommand::Navigate {
-                event_loop_id: None,
-                request,
-            })
+            .send(UserAgentCommand::Navigate { request })
             .map_err(|error| format!("failed to send navigate command: {error}"))
     }
 
@@ -1852,11 +1844,8 @@ impl UserAgentWorker {
             UserAgentCommand::DestroyTraversable { traversable_id } => {
                 self.destroy_a_top_level_traversable(traversable_id);
             }
-            UserAgentCommand::Navigate {
-                event_loop_id,
-                request,
-            } => {
-                self.handle_navigate(event_loop_id, request);
+            UserAgentCommand::Navigate { request } => {
+                self.handle_navigate(request);
             }
             UserAgentCommand::ClickElement {
                 traversable_id,
@@ -1952,7 +1941,10 @@ impl UserAgentWorker {
             ContentEvent::NavigationRequested(request) => {
                 // Navigation start leaves the window event loop and reenters
                 // the user-agent navigation algorithm immediately.
-                self.handle_navigate(Some(event_loop_id), request);
+                self.handle_navigate(request);
+            }
+            ContentEvent::CreateBrowsingContextRequested(request) => {
+                self.handle_create_browsing_context_requested(request);
             }
             ContentEvent::IframeSandboxingFlagsUpdated {
                 navigable_id,
@@ -2341,9 +2333,9 @@ struct CreatedBrowsingContextAndDocument {
 }
 
 /// What a content process already created for a new top-level traversable
-/// before it sent the `NavigateRequest`: the about:blank document it built
-/// while running `window.open`, and the event loop (the opener's) that hosts
-/// it.  Its presence is the non-null `opener` of step 3 of
+/// before it sent the browsing context creation request: the about:blank
+/// document it built while running `window.open`, and the event loop (the
+/// opener's) that hosts it.  Its presence is the non-null `opener` of step 3 of
 /// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-traversable>.
 struct ContentCreatedTopLevelTraversable {
     document_id: DocumentId,
@@ -2650,8 +2642,8 @@ impl UserAgentWorker {
         // creates the group's agent cluster, spawns the content process from it,
         // and creates the window agent inside it.  The document-owning steps
         // (10, 13, 15, 22) run in that process when it handles
-        // `CreateEmptyDocument` below; the remaining user-agent-side steps run
-        // in `create_a_new_browsing_context_and_document`.
+        // `CreateBrowsingContextDocument` below; the remaining user-agent-side
+        // steps run in `create_a_new_browsing_context_and_document`.
         let browsing_context_id = BrowsingContextId::new();
         let document_id = DocumentId::new();
         let event_loop_id = self.obtain_similar_origin_window_agent(
@@ -2659,6 +2651,11 @@ impl UserAgentWorker {
             browsing_context_group_id,
             String::from("about:blank"),
         )?;
+        // The user agent starts the creation: it created this navigable's
+        // agent above and now asks that agent's content process to run the
+        // document-owning half of
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
+        verification::tla_log!(self.tla_tracer, "UserAgentCreateNavigable", traversable_id);
         let command_sender = window_agent(&self.state, event_loop_id)
             .expect("obtained window agent missing from state")
             .event_loop
@@ -2666,13 +2663,13 @@ impl UserAgentWorker {
             .clone();
         if startup_debug_enabled() {
             trace!(
-                "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document sending CreateEmptyDocument traversable={} document={} event_loop={}",
+                "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document sending CreateBrowsingContextDocument traversable={} document={} event_loop={}",
                 traversable_id, document_id, event_loop_id
             );
         }
         self.send_event_loop_command(
             &command_sender,
-            ContentCommand::CreateEmptyDocument {
+            ContentCommand::CreateBrowsingContextDocument {
                 traversable_id,
                 document_id,
                 frame_id: None,
@@ -2683,7 +2680,7 @@ impl UserAgentWorker {
         )?;
         if startup_debug_enabled() {
             trace!(
-                "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document CreateEmptyDocument queued traversable={} document={} event_loop={}",
+                "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document CreateBrowsingContextDocument queued traversable={} document={} event_loop={}",
                 traversable_id, document_id, event_loop_id
             );
         }
@@ -2743,7 +2740,8 @@ impl UserAgentWorker {
         // Note: The content process created the document while it ran
         // `window.open`, because the new traversable's realm has to be
         // reachable from the opener's realm; it hands the document over on the
-        // `NavigateRequest`.  Its agent is the opener's, so step 9 of
+        // browsing context creation request.  Its agent is the opener's, so
+        // step 9 of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
         // resolves the existing window agent instead of creating one.
         // Step 5: Set browsingContext's is auxiliary to true.
@@ -2781,10 +2779,8 @@ impl UserAgentWorker {
         )?;
 
         // Step 7: Set browsingContext's opener browsing context to opener.
-        // Note: The opener is set after this returns, by
-        // `setup_opener_for_window_open` (step 15.3 of
-        // <https://html.spec.whatwg.org/multipage/#window-open-steps>), which is
-        // the step that decides a window-open traversable keeps its opener.
+        // Note: Set by `create_a_new_top_level_traversable` after this
+        // returns, which is where the creation request carries the opener.
         // Step 8: Set browsingContext's virtual browsing context group ID to
         //         openerTopLevelBrowsingContext's virtual browsing context
         //         group ID.
@@ -2855,9 +2851,10 @@ impl UserAgentWorker {
         // Note: Steps 10, 13, 15 and 22 ran in the content process before this
         // method: the document, realm, Window and environment settings object
         // were created by `create_a_new_browsing_context_and_document` in
-        // content/src/html.rs (via the CreateEmptyDocument IPC for the
-        // UA-initiated path, before the NavigateRequest was sent for the
-        // content-initiated paths).
+        // content/src/html.rs, on the content process the user agent asked for
+        // them (the `CreateBrowsingContextDocument` command for the
+        // user-agent-initiated creation, the document the creation request
+        // carries for the content-initiated one).
         // Step 11: Let topLevelCreationURL be the return value of running these
         //         steps:
         // Step 11.1: If embedder is non-null, then return embedder's relevant
@@ -2932,8 +2929,8 @@ impl UserAgentWorker {
         );
         // Step 24: Completely finish loading document.
         // Note: Ran in the content process: the UA-initiated path's
-        // CreateEmptyDocument handling executes parser-discovered scripts; the
-        // content-initiated paths already ran it.
+        // `CreateBrowsingContextDocument` handling executes parser-discovered
+        // scripts; the content-initiated paths already ran it.
         // Step 25: Return browsingContext and document.
         // Note: The document is identified by `document_id`; the browsing
         // context by `browsing_context_id`.
@@ -3030,7 +3027,7 @@ impl UserAgentWorker {
         // target name.
         // Step 9: Set element's content navigable to navigable.
         // Note: Ran in content: the element's content navigable was set when
-        // the CreateChildNavigable IPC was prepared.
+        // the creation request was prepared.
         self.state
             .traversable_handles
             .insert(traversable_id, parent_event_loop_id);
@@ -3064,18 +3061,12 @@ impl UserAgentWorker {
         // Note: This codebase routes every navigable through the traversable
         // maps, so the child navigable's own id serves as its traversable id;
         // the parent's traversable is the `parent_traversable_id` carried by
-        // the CreateChildNavigable IPC.
+        // the creation request.
         // Step 12: Append the following session history traversal steps to
         //          traversable.
         // Note: Partial: the initial session history entry (step 0, above)
         // stands in for the appended traversal steps; nested histories and
         // "update for navigable creation/destruction" are not modeled.
-        verification::tla_log!(
-            self.tla_tracer,
-            "CreateChildNavigable",
-            traversable_id,
-            parent_navigable_id
-        );
         // The child frame is the graphics-side effect of the child
         // navigable's creation; traced for the RenderingOpportunity spec
         // too (child frame with its parent) so the model's frame set can
@@ -3124,6 +3115,15 @@ impl UserAgentWorker {
             .entry(WebviewId(parent_navigable_id))
             .or_default()
             .insert(content_frame_id, WebviewId(traversable_id));
+        // The content process created this child navigable's document and
+        // asked for the creation; the user agent's half of
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
+        // above.
+        verification::tla_log!(
+            self.tla_tracer,
+            "UserAgentCompleteNavigableCreation",
+            traversable_id
+        );
         Ok(traversable_id)
     }
 
@@ -3487,10 +3487,10 @@ impl UserAgentWorker {
     /// for cross-process navigables and creating a new top-level traversable.
     fn choose_navigable(
         &mut self,
-        _source_navigable_id: NavigableId,
+        source_navigable_id: NavigableId,
         name: &str,
         noopener: bool,
-    ) -> Result<(NavigableId, String), String> {
+    ) -> Result<NavigableId, String> {
         // Step 1-2: "Let chosen be null." "Let windowType be 'existing or none'."
         // Step 3: "Let sandboxingFlagSet be ..."
         // TODO: Sandboxing checks.
@@ -3506,31 +3506,19 @@ impl UserAgentWorker {
             && let Some(chosen) =
                 find_navigable_by_target_name(&self.state, &normalized_target_name)
         {
-            return Ok((chosen, String::from("existing or none")));
+            return Ok(chosen);
         }
 
         // Step 8: "If chosen is null, then a new top-level traversable is being requested."
-        // Note: This path creates the null-opener branch.  A `window.open` call
-        // with an opener builds its document in the content process and reaches
-        // `handle_navigate` through `NavigateRequest::new_traversable_info`
-        // instead, so whichever of the two branches runs is decided by which
-        // process creates the document.
-        let new_traversable_id = self.create_a_new_top_level_traversable(
+        // Note: The content process resolved the targets it can see and asked
+        // the user agent for the rest, so this is the user-agent side of the
+        // rules: find by target name, or create the traversable.
+        self.create_a_new_top_level_traversable(
             NavigableId::new(),
             normalized_target_name.clone(),
             None,
-        )?;
-
-        // Step 8 sub-step: "If noopener is true, then set windowType to 'new with no opener'.
-        //                   Otherwise, set windowType to 'new and unrestricted'."
-        let window_type = if noopener {
-            String::from("new with no opener")
-        } else {
-            String::from("new and unrestricted")
-        };
-
-        // Step 9: "Return chosen and windowType."
-        Ok((new_traversable_id, window_type))
+            (!noopener).then_some(source_navigable_id),
+        )
     }
 
     fn traversable_id_for_navigable(
@@ -3751,7 +3739,7 @@ impl UserAgentWorker {
             let traversable_id = NavigableId::new();
             self.state.user_scripts.insert(traversable_id, user_scripts);
             let traversable_id = self
-                .create_a_new_top_level_traversable(traversable_id, String::new(), None)
+                .create_a_new_top_level_traversable(traversable_id, String::new(), None, None)
                 .inspect_err(|_| {
                     self.state.user_scripts.remove(&traversable_id);
                 })?;
@@ -3785,29 +3773,106 @@ impl UserAgentWorker {
         source_navigable_id: NavigableId,
         target: &str,
         noopener: bool,
-    ) -> Result<(NavigableId, String), String> {
+    ) -> Result<NavigableId, String> {
         let target_name = normalize_navigation_target_name(target);
         if target_name.is_empty() {
-            return Ok((source_navigable_id, String::from("existing or none")));
+            return Ok(source_navigable_id);
         }
 
         if target_name.eq_ignore_ascii_case("_parent") {
             let navigable = self.state.navigables.get(&source_navigable_id);
-            let parent = navigable
+            return Ok(navigable
                 .and_then(|n| n.parent_navigable_id)
-                .unwrap_or(source_navigable_id);
-            return Ok((parent, String::from("existing or none")));
+                .unwrap_or(source_navigable_id));
         }
 
         if target_name.eq_ignore_ascii_case("_top") {
-            let top = self
+            return Ok(self
                 .state
                 .top_level_traversable_id(source_navigable_id)
-                .unwrap_or(source_navigable_id);
-            return Ok((top, String::from("existing or none")));
+                .unwrap_or(source_navigable_id));
         }
 
         self.choose_navigable(source_navigable_id, target, noopener)
+    }
+
+    /// Runs the user-agent side of
+    /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context> for the
+    /// creation request the content process sent: `kind` selects which
+    /// creation algorithm asked, and whether the content process created the
+    /// document (the user agent completes the creation) or the user agent must
+    /// create the agent and ask its content process for the document.
+    fn handle_create_browsing_context_requested(
+        &mut self,
+        request: BrowsingContextCreationRequest,
+    ) {
+        let BrowsingContextCreationRequest {
+            navigable_id,
+            kind,
+            sandboxing_flags,
+        } = request;
+        let result: Result<(), String> = (|| {
+            match kind {
+                BrowsingContextCreationKind::Child {
+                    parent_traversable_id,
+                    content_frame_id,
+                    document_id,
+                    target_name,
+                } => {
+                    self.create_a_new_child_navigable(
+                        parent_traversable_id,
+                        navigable_id,
+                        content_frame_id,
+                        document_id,
+                        target_name,
+                        sandboxing_flags.clone(),
+                    )?;
+                }
+                BrowsingContextCreationKind::Auxiliary {
+                    opener_navigable_id,
+                    document_id,
+                    target_name,
+                } => {
+                    let event_loop_id = self
+                        .state
+                        .traversable_handles
+                        .get(&opener_navigable_id)
+                        .copied()
+                        .ok_or_else(|| {
+                            format!(
+                                "creation request: opener navigable {opener_navigable_id} has no event loop"
+                            )
+                        })?;
+                    self.create_a_new_top_level_traversable(
+                        navigable_id,
+                        target_name.unwrap_or_default(),
+                        Some(ContentCreatedTopLevelTraversable {
+                            document_id,
+                            event_loop_id,
+                        }),
+                        Some(opener_navigable_id),
+                    )?;
+                }
+                BrowsingContextCreationKind::TopLevel {
+                    opener_navigable_id,
+                    target_name,
+                } => {
+                    self.create_a_new_top_level_traversable(
+                        navigable_id,
+                        target_name,
+                        None,
+                        opener_navigable_id,
+                    )?;
+                }
+            }
+            if let Some(navigable) = self.state.navigables.get_mut(&navigable_id) {
+                navigable.active_sandboxing_flags = sandboxing_flags;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            error!("failed to create browsing context {navigable_id}: {error}");
+        }
     }
 
     /// <https://html.spec.whatwg.org/#creating-a-new-top-level-traversable>
@@ -3816,6 +3881,7 @@ impl UserAgentWorker {
         traversable_id: NavigableId,
         target_name: String,
         opener_document: Option<ContentCreatedTopLevelTraversable>,
+        opener_navigable_id: Option<NavigableId>,
     ) -> Result<NavigableId, String> {
         // Step 1: Let document be null.
         // Step 2: If opener is null, then set document to the second return
@@ -3829,6 +3895,7 @@ impl UserAgentWorker {
         // document's realm has to be reachable from the opener's realm; with a
         // null opener the user agent creates the browsing context and document
         // itself, which spawns the content process that runs them.
+        let content_created_document = opener_document.is_some();
         let created = match opener_document {
             None => self.create_a_new_top_level_browsing_context(traversable_id)?,
             Some(content_created) => self.create_a_new_auxiliary_browsing_context_and_document(
@@ -3836,6 +3903,21 @@ impl UserAgentWorker {
                 content_created,
             )?,
         };
+
+        // Step 7 of <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>:
+        // "Set browsingContext's opener browsing context to opener."
+        if let Some(opener_navigable_id) = opener_navigable_id
+            && let Some(opener_browsing_context_id) = self
+                .state
+                .navigables
+                .get(&opener_navigable_id)
+                .and_then(|navigable| navigable.active_browsing_context_id)
+        {
+            self.state.set_opener_for_browsing_context(
+                created.browsing_context_id,
+                opener_browsing_context_id,
+            );
+        }
 
         // Step 4: Let documentState be a new document state, with document,
         //         initiator origin, origin, navigable target name, and about
@@ -3894,7 +3976,6 @@ impl UserAgentWorker {
                 None,
             ),
         );
-        verification::tla_log!(self.tla_tracer, "CreateNavigable", traversable_id);
         // The frame is the graphics-side effect of the navigable's creation;
         // traced for the RenderingOpportunity spec too so the model's frame
         // set can grow from the trace alone (top-level frame: no parent).
@@ -3906,6 +3987,17 @@ impl UserAgentWorker {
         );
         if target_name_keeps_browser_ui_focus(&target_name) {
             self.state.set_active_top_level_traversable(traversable_id);
+        }
+        // The content process created this new top-level traversable's
+        // document and asked for the creation; the user agent's half of
+        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
+        // above.
+        if content_created_document {
+            verification::tla_log!(
+                self.tla_tracer,
+                "UserAgentCompleteNavigableCreation",
+                traversable_id
+            );
         }
 
         // Step 12: Invoke WebDriver BiDi navigable created with traversable and
@@ -3937,7 +4029,6 @@ impl UserAgentWorker {
     fn setup_opener_for_window_open(
         &mut self,
         navigable_id: NavigableId,
-        window_type: &str,
         source_navigable_id: NavigableId,
         noopener: bool,
     ) -> Result<(), String> {
@@ -3951,34 +4042,14 @@ impl UserAgentWorker {
             return Ok(());
         };
 
-        // Step 15: "If windowType is either 'new and unrestricted' or 'new with no opener':"
-        if window_type == "new and unrestricted" || window_type == "new with no opener" {
-            // Step 15.1: Popup detection from tokenizedFeatures.
-            // TODO: Popup detection.
-
-            // Step 15.2: Browsing context feature setup.
-            // TODO: Browsing context features.
-
-            // Step 15.3: "Set targetBrowsingContext's opener browsing context to
-            //            sourceBrowsingContext."
-            if window_type == "new and unrestricted" {
-                let source_navigable = self.state.navigables.get(&source_navigable_id);
-                if let Some(source_browsing_context_id) =
-                    source_navigable.and_then(|n| n.active_browsing_context_id)
-                {
-                    self.state.set_opener_for_browsing_context(
-                        browsing_context_id,
-                        source_browsing_context_id,
-                    );
-                }
-            }
-        }
-
-        // Step 16.2: "Set targetBrowsingContext's opener browsing context to
-        //            sourceBrowsingContext."
-        // Applied when reusing an existing navigable and noopener is false.
-        if window_type != "new and unrestricted" && window_type != "new with no opener" && !noopener
-        {
+        // Step 16.2: "If noopener is false, then set targetNavigable's active
+        //            browsing context's opener browsing context to
+        //            sourceDocument's browsing context."
+        // Note: A browsing context created for the window (rules for choosing
+        // a navigable step 8) already has its opener from
+        // `create_a_new_top_level_traversable`; this step covers a window the
+        // navigation reused.
+        if !noopener {
             let source_navigable = self.state.navigables.get(&source_navigable_id);
             if let Some(source_browsing_context_id) =
                 source_navigable.and_then(|n| n.active_browsing_context_id)
@@ -3994,86 +4065,29 @@ impl UserAgentWorker {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#navigate>
-    fn handle_navigate(&mut self, event_loop_id: Option<EventLoopId>, request: NavigateRequest) {
+    fn handle_navigate(&mut self, request: NavigateRequest) {
         info!(
-            "[nav] navigate request source={} url={} target={:?} new_child={} new_traversable={}",
-            request.source_navigable_id,
-            request.destination_url,
-            request.target,
-            request.new_child_navigable.is_some(),
-            request.new_traversable_info.is_some(),
+            "[nav] navigate request source={} url={} target={:?}",
+            request.source_navigable_id, request.destination_url, request.target,
         );
         let result: Result<(), String> = (|| {
             let is_window_open = request.features_json.is_some();
             let requested_sandboxing_flags = request.sandboxing_flags.clone();
 
-            // Phase 1 — navigable creation, before navigation.
-            // "create a new child navigable" / "create a new top-level
-            // traversable" are separate spec steps that run on the HTML event
-            // loop (the content process) before the navigate step; in this
-            // architecture their navigable-owning steps run here, in the user
-            // agent, ahead of the navigation that follows.  For a navigable the
-            // content process created itself, it already built the document,
-            // realm, Window and environment settings object (steps 10, 13, 15,
-            // 22 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>)
-            // and the
-            // methods below catch up the browsing context, group membership,
-            // document state and session history — internally via the UA-side
-            // `create_a_new_browsing_context_and_document` — so that by the
-            // time `self.navigate` runs below, the navigable and its browsing
-            // context fully exist.
-            let (navigable_id, window_type) =
-                // ---- Child navigable creation (iframe) ----
-                if let Some(ref child_info) = request.new_child_navigable {
-                    let child_navigable_id = child_info.content_navigable_id;
-                    self.create_a_new_child_navigable(
-                        child_info.parent_traversable_id,
-                        child_navigable_id,
-                        child_info.content_frame_id,
-                        child_info.document_id,
-                        child_info.target_name.clone(),
-                        requested_sandboxing_flags.clone().unwrap_or_default(),
-                    )?;
-                    // Window type for child navigables is "existing or none" because
-                    // they are not top-level and don't require opener setup.
-                    (child_navigable_id, String::from("existing or none"))
-                }
-                // ---- Top-level traversable creation (window.open with opener) ----
-                else if let Some(ref new_info) = request.new_traversable_info {
-                    let traversable_id = request.chosen_navigable_id.ok_or_else(|| {
-                        String::from("new_traversable_info without chosen_navigable_id")
-                    })?;
-                    let event_loop_id = event_loop_id.ok_or_else(|| {
-                        String::from(
-                            "new_traversable_info requires event_loop_id (window.open)",
-                        )
-                    })?;
-                    self.create_a_new_top_level_traversable(
-                        traversable_id,
-                        new_info.target_name.clone(),
-                        Some(ContentCreatedTopLevelTraversable {
-                            document_id: new_info.document_id,
-                            event_loop_id,
-                        }),
-                    )?;
-                    (traversable_id, String::from("new and unrestricted"))
-                } else {
-                    match request.chosen_navigable_id {
-                        Some(chosen_navigable_id) => {
-                            (chosen_navigable_id, String::from("existing or none"))
-                        }
-                        None => self.resolve_navigable_for_target(
-                            request.source_navigable_id,
-                            &request.target,
-                            request.noopener,
-                        )?,
-                    }
-                };
+            // Note: A new browsing context is created by the dedicated
+            // creation request, never by the navigation request.
+            let navigable_id = match request.chosen_navigable_id {
+                Some(chosen_navigable_id) => chosen_navigable_id,
+                None => self.resolve_navigable_for_target(
+                    request.source_navigable_id,
+                    &request.target,
+                    request.noopener,
+                )?,
+            };
 
             if is_window_open {
                 self.setup_opener_for_window_open(
                     navigable_id,
-                    &window_type,
                     request.source_navigable_id,
                     request.noopener,
                 )?;

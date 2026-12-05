@@ -56,7 +56,7 @@ impl TestProcess {
         let traversable_id = NavigableId::new();
         let document_id = DocumentId::new();
         process
-            .create_empty_document(
+            .create_a_new_browsing_context_document(
                 traversable_id,
                 document_id,
                 Some(FrameId::new()),

@@ -8,6 +8,7 @@ use ipc_messages::content::{
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
+use url::Url;
 
 use crate::js::{Engine, Types};
 
@@ -586,25 +587,22 @@ pub(crate) fn window_open_steps(
         Some(global_scope),
         Some(window_global),
         parent_engine,
+        event_sender,
     );
 
     // Step 14: "If targetNavigable is null, then return null."
-    // Note: The rules for choosing a navigable also report no navigable when
-    // the user agent is the side that creates the new traversable (the
-    // null-opener branch of their step 8), and that case still has to send
-    // the navigation request below; no navigable with noopener false is the
-    // local auxiliary document creation having failed.
-    if result.chosen_navigable_id.is_none() && !noopener {
+    // Note: The rules report no navigable when the creation they asked the
+    // user agent for failed; no navigable with noopener false is the local
+    // auxiliary document creation having failed.
+    if result.chosen_navigable_id.is_none() {
         return Ok(ec.value_null());
     }
 
     // Step 15: "If windowType is either 'new and unrestricted' or 'new with
     //           no opener':"
-    // Note: windowType is not tracked (step 2 of the rules for choosing a
-    // navigable is deferred); a navigable those rules created — locally or
-    // by the user agent — is the "new" window type.
-    let is_new_navigable =
-        result.new_traversable_info.is_some() || result.chosen_navigable_id.is_none();
+    // Note: the rules report whether their step 8 created the browsing
+    // context, which is the "new" window type.
+    let is_new_navigable = result.new_traversable;
 
     // Step 15.1: "Set targetNavigable's active browsing context's is popup to
     //             the result of checking if a popup window is requested,
@@ -621,8 +619,9 @@ pub(crate) fn window_open_steps(
     // Step 15.4: "If urlRecord matches about:blank, then perform the URL and
     //             history update steps given targetNavigable's active
     //             document and urlRecord."
-    // Note: The URL and history update steps are not implemented; an
-    // about:blank urlRecord takes step 15.5's navigation instead.
+    // Note: The URL and history update steps are not implemented; a plain
+    // about:blank destination of a newly created traversable leaves the
+    // created document in place.
     // Step 15.5: "Otherwise, navigate targetNavigable to urlRecord using
     //             sourceDocument, with referrerPolicy set to referrerPolicy
     //             and exceptionsEnabled set to true."
@@ -630,38 +629,33 @@ pub(crate) fn window_open_steps(
     // Step 16.1: "If urlRecord is not null, then navigate targetNavigable to
     //             urlRecord using sourceDocument, with referrerPolicy set to
     //             referrerPolicy and exceptionsEnabled set to true."
-    let should_navigate = is_new_navigable || url_record.is_some();
-    let navigate_url = url_record.unwrap_or_else(|| String::from("about:blank"));
-    // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
-    // Note: The set travels with the navigation request for the user agent's
-    // new traversable; `create_auxiliary_context_document` applies the same
-    // set to the initial about:blank document.
-    let sandboxing_flags = result.new_traversable_info.as_ref().map(|_| {
-        let flags = global_scope.active_sandboxing_flag_set();
-        if flags.propagates_to_auxiliary_contexts() {
-            flags.wire_names()
-        } else {
-            Vec::new()
-        }
+    let should_navigate = url_record.as_deref().is_some_and(|url| {
+        !(is_new_navigable && Url::parse(url).is_ok_and(|parsed| matches_about_blank(&parsed)))
     });
-    if should_navigate
-        && let Err(error) = super::navigate(
+    if should_navigate {
+        let sandboxing_flags = is_new_navigable.then(|| {
+            let flags = global_scope.active_sandboxing_flag_set();
+            if flags.propagates_to_auxiliary_contexts() {
+                flags.wire_names()
+            } else {
+                Vec::new()
+            }
+        });
+        if let Err(error) = super::navigate(
             event_sender,
             source_navigable_id,
             result.chosen_navigable_id,
-            navigate_url,
+            url_record.unwrap_or_else(|| String::from("about:blank")),
             target.to_owned(),
             UserNavigationInvolvement::Activation,
             noopener,
             Some(referrer_policy),
             Some(features_json),
-            result.new_traversable_info,
-            None,
             None,
             sandboxing_flags,
-        )
-    {
-        error!("window.open: {error}");
+        ) {
+            error!("window.open: {error}");
+        }
     }
 
     // Step 16.2: "If noopener is false, then set targetNavigable's active

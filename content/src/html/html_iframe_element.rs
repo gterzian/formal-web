@@ -1,6 +1,6 @@
 use ipc_messages::content::{
     DocumentId, Event as ContentEvent, FrameId, IframeTraversableRemoval, NavigableId,
-    NewChildNavigableInfo, UserNavigationInvolvement, iframe_target_name,
+    UserNavigationInvolvement, iframe_target_name,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -19,11 +19,11 @@ use crate::{
     ContentDocument, ContentProcess, NavigableContainerState,
     dom::event::EventTargetAccess,
     dom::fire_event,
+    html::BrowsingContextCreation,
     html::HTMLElement,
     html::SandboxingFlagSet,
     html::create_a_new_browsing_context_and_document,
     html::document_providers::PaintDirty,
-    html::environment_settings_object::RealmWiring,
     html::navigate,
     html::sandboxing::{determine_the_creation_sandboxing_flags, parse_a_sandboxing_directive},
     js::Types,
@@ -252,9 +252,18 @@ fn navigate_an_iframe_or_frame(
     srcdoc_html: Option<String>,
     sandboxing_flags: SandboxingFlagSet,
 ) -> Result<(), String> {
-    // Step 4: "Navigate element's content navigable to url using element's node document."
-    // Note: Navigation is performed by sending a request to the user agent, which executes
-    // the full navigate algorithm including historyHandling and referrer policy resolution.
+    // Step 1: "Let historyHandling be \"auto\"."
+    // Step 2: "If element's content navigable's active document is not completely loaded, then set historyHandling to \"replace\"."
+    // TODO: Pass historyHandling through the navigation request; every
+    // iframe navigation currently records a push.
+    // Step 3: "If element is an iframe:"
+    // Step 3.1: "Set element's pending resource-timing start time to the current high resolution time given element's node document's relevant global object."
+    // Step 3.2: "Set element's pending resource-timing URL to url."
+    // TODO: Implement iframe resource timing.
+    // Step 4: "Navigate element's content navigable to url using element's node document, with historyHandling set to historyHandling, referrerPolicy set to referrerPolicy, documentResource set to srcdocString, and initialInsertion set to initialInsertion."
+    // Note: The user agent runs the navigate algorithm; this request carries
+    // the source document's navigable, the destination URL and the srcdoc
+    // document resource.
     navigate(
         &process.event_sender,
         content_navigable_id,
@@ -267,8 +276,6 @@ fn navigate_an_iframe_or_frame(
         ),
         UserNavigationInvolvement::None,
         false,
-        None,
-        None,
         None,
         None,
         srcdoc_html,
@@ -327,50 +334,84 @@ fn create_a_new_child_navigable(
     // browsing context's group."
     // Note: The browsing context group is user-agent state; the content process
     // has no notion of it beyond being the same process. The UA resolves the
-    // parent's group when it catches up navigable state
+    // parent's group when it handles the creation request
     // (`UserAgent::create_a_new_child_navigable`).
+    // Step 4: "Let targetName be null."
+    // Step 5: "If element has a name content attribute, then set targetName to the value
+    // of that attribute."
+    let target_name = if let Some(content_document) = process.documents.get(&parent_document_id) {
+        let document = content_document.document.borrow();
+        if let Some(node) = document.get_node(iframe_node_id)
+            && let Some(element) = node.element_data()
+            && let Some(name_value) = element.attr(local_name!("name"))
+        {
+            Some(name_value.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Step 3: "Let browsingContext and document be the result of creating a new browsing
     // context and document given element's node document, element, and group."
-    // Note: Content-process portion of this step: the document, realm, Window
-    // and environment settings object are created below via
-    // `create_a_new_browsing_context_and_document` (steps 10, 13, 15, 22 of
-    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>); the
-    // browsing-context allocation, group membership, agent and session-history
-    // steps run in the user agent when it handles the CreateChildNavigable IPC
-    // (`UserAgent::create_a_new_child_navigable`), before navigation.
+    // Note: Runs after steps 4-5 because the creation request carries the
+    // embedder's target name to the user agent, which records it in the
+    // navigable's document state at step 6.  The parent document is the creator
+    // (`parent_origin`) and this iframe element the embedder; the algorithm
+    // creates the realm, Window and document in this process (steps 10, 13, 15
+    // and 22 of
+    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>) and asks
+    // the user agent for the browsing context, group membership, agent and
+    // session-history steps (`UserAgent::create_a_new_child_navigable`).  The
+    // content navigable's id is allocated first because the request and this
+    // process's document state name the same browsing context.
     let content_navigable = process.allocate_navigable_id()?;
-    let new_document_id = DocumentId::new();
+    let content_frame_id = process.allocate_child_frame_id();
     let top_level_traversable_id = process
         .documents
         .get(&parent_document_id)
         .map(|doc| doc.top_level_traversable_id)
         .unwrap_or(parent_navigable);
-
     let parent_origin = process
         .documents
         .get(&parent_document_id)
         .map(|doc| doc.settings.origin.clone());
-    let content_frame_id = process.allocate_child_frame_id();
-    let event_sender = process.event_sender.clone();
+
     let task_sources = process.event_loop_task_sources();
+    let event_sender = process.event_sender.clone();
+    verification::tla_log!(
+        process.tla_tracer,
+        "ContentCreateChildNavigable",
+        content_navigable,
+        parent_navigable
+    );
     let parent_engine = &mut process
         .documents
         .get_mut(&parent_document_id)
         .ok_or_else(|| format!("missing parent document {parent_document_id}"))?
         .settings
         .realm_execution_context;
-    let (global_object, window, settings, new_document) =
-        create_a_new_browsing_context_and_document(
-            Some(parent_engine),
-            parent_origin,
-            sandboxing_flag_set.clone(),
-            RealmWiring {
-                source_navigable_id: content_navigable,
-                document_id: new_document_id,
-                event_sender: event_sender.clone(),
-                task_sources,
-            },
-        )?;
+    let created = create_a_new_browsing_context_and_document(
+        content_navigable,
+        BrowsingContextCreation::Child {
+            parent_traversable_id: parent_navigable,
+            content_frame_id,
+            target_name,
+            parent_engine: Some(parent_engine),
+            task_sources,
+        },
+        parent_origin,
+        sandboxing_flag_set.clone(),
+        event_sender,
+    )?;
+    let Some(created_document) = created.document else {
+        return Err(format!(
+            "child navigable browsing context {content_navigable} was created without a document"
+        ));
+    };
+    let new_document_id = created_document.document_id;
+    let (global_object, window, settings, new_document) = created_document.realm;
 
     // Register the document in ContentProcess immediately. A fresh dirty
     // flag: this child navigable's render is driven by content command
@@ -402,33 +443,16 @@ fn create_a_new_child_navigable(
         .active_documents_by_traversable
         .insert(content_navigable, new_document_id);
 
-    // Step 4: "Let targetName be null."
-    // Step 5: "If element has a name content attribute, then set targetName to the value
-    // of that attribute."
-    let target_name = if let Some(content_document) = process.documents.get(&parent_document_id) {
-        let document = content_document.document.borrow();
-        if let Some(node) = document.get_node(iframe_node_id)
-            && let Some(element) = node.element_data()
-            && let Some(name_value) = element.attr(local_name!("name"))
-        {
-            Some(name_value.to_owned())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     // Step 6: "Let documentState be a new document state, with document, initiator origin,
     // origin, navigable target name, and about base URL."
     // Note: The document state fields that live in content (document reference, origin) are
     // already satisfied by the document created above. The UA-side document state (navigable
-    // tree registration, session history) is set up in the CreateChildNavigable handler.
+    // tree registration, session history) is set up in the creation request's handler.
     // Step 7: "Let navigable be a new navigable."
-    // Note: The navigable id was allocated above as `content_navigable`.
+    // Note: `content_navigable` names it.
 
     // Step 8: "Initialize the navigable navigable given documentState and parentNavigable."
-    // Note: The UA initializes its navigable state upon receiving CreateChildNavigable.
+    // Note: The UA initializes its navigable state upon receiving the creation request.
     // The content side already has the document created and registered.
     // Step 9: "Set element's content navigable to navigable."
     if let Some(content_document) = process.documents.get_mut(&parent_document_id) {
@@ -469,38 +493,11 @@ fn create_a_new_child_navigable(
     // Step 11: "Let traversable be parentNavigable's traversable navigable."
     // Step 12: "Append the following session history traversal steps to traversable."
     // Step 13: "Invoke WebDriver BiDi navigable created with traversable."
-    //
-    // Note: Steps 10-13 are delegated to the UA via the `new_child_navigable`
-    // field on the NavigateRequest: `UserAgent::create_a_new_child_navigable`
-    // catches up the navigable-owning state (browsing context, BCG membership,
-    // navigable state, session history entries, event loop and graphics
-    // registration) before the navigation proceeds.  The navigation itself is
-    // the initial `about:blank` navigation; it creates the child's active
-    // document in the same content process, reusing the realm created above
-    // (initialise-the-document-object step 6).
-    let parent_traversable_id = parent_navigable;
-    let child_navigable_info = NewChildNavigableInfo {
-        parent_traversable_id,
-        content_navigable_id: content_navigable,
-        content_frame_id,
-        document_id: new_document_id,
-        target_name,
-    };
-    navigate(
-        &process.event_sender,
-        content_navigable,
-        Some(content_navigable),
-        String::from("about:blank"),
-        iframe_target_name(parent_traversable_id, content_navigable, content_frame_id),
-        UserNavigationInvolvement::None,
-        false,
-        None,
-        None,
-        None,
-        Some(child_navigable_info),
-        None,
-        Some(sandboxing_flag_set.wire_names()),
-    )
+    // Note: Steps 10-13 run in the user agent
+    // (`UserAgent::create_a_new_child_navigable`), which the creation request
+    // sent at step 3 asks for.  No navigation follows: the child navigable's
+    // active document is the one created above.
+    Ok(())
 }
 
 fn navigable_container_for_child_navigable(
@@ -937,16 +934,19 @@ pub(crate) fn process_iframe_attributes(
     // Step 2.3: "If url matches about:blank and initialInsertion is true:"
     if matches_about_blank(&url) && initial_insertion {
         // Step 2.3.1: "Run the iframe load event steps given element."
-        // Note: The child navigable's initial `about:blank` navigation (sent by
-        // `create_a_new_child_navigable`) creates the document; the iframe load
-        // event steps run when that document finishes loading, through
-        // `run_iframe_load_event_steps_for_traversable`.
+        // Note: The child navigable's active document is the initial
+        // about:blank document `create_a_new_child_navigable` created, and
+        // "completely finish loading" step 4 does not queue an element task
+        // for it (the container relationship is established by that
+        // algorithm's later steps), so the load event steps run here, while
+        // the attributes are being processed.
         record_container_navigation_key(
             process,
             parent_document_id,
             iframe_node_id,
             String::from("about:blank"),
         );
+        run_iframe_load_event_steps(process, parent_document_id, iframe_node_id)?;
         // Step 2.3.2: "Return."
         return Ok(());
     }

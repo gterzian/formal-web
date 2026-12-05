@@ -41,27 +41,56 @@ Init ==
     /\ Base!Init
     /\ trace_index = 1
 
-CreateNavigableTrace ==
+ContentCreateChildNavigableTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "CreateNavigable"
-    /\ Len(CurrentArgs) = 1
-    /\ LET navID == EventArg(1)
-       IN
-       /\ Base!CreateNavigable
-       /\ navID \notin DOMAIN navigables
-       /\ navID \in DOMAIN navigables'
-       /\ Advance
-
-CreateChildNavigableTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "CreateChildNavigable"
+    /\ CurrentEvent = "ContentCreateChildNavigable"
     /\ Len(CurrentArgs) = 2
-    /\ LET navID == EventArg(1)
+    /\ LET nID      == EventArg(1)
            parentID == EventArg(2)
        IN
-       /\ Base!CreateChildNavigable(parentID)
-       /\ navID \notin DOMAIN navigables
-       /\ navID \in DOMAIN navigables'
+       /\ Base!ContentCreateChildNavigable(parentID)
+       /\ nID \notin DOMAIN navigables
+       /\ nID \in DOMAIN navigables'
+       /\ Advance
+
+ContentCreateTopLevelNavigableTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ContentCreateTopLevelNavigable"
+    /\ Len(CurrentArgs) = 1
+    /\ LET nID == EventArg(1)
+       IN
+       /\ Base!ContentCreateTopLevelNavigable
+       /\ nID \notin DOMAIN navigables
+       /\ nID \in DOMAIN navigables'
+       /\ Advance
+
+UserAgentCompleteNavigableCreationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "UserAgentCompleteNavigableCreation"
+    /\ Len(CurrentArgs) = 1
+    /\ LET nID == EventArg(1)
+       IN
+       /\ Base!UserAgentCompleteNavigableCreation(nID)
+       /\ Advance
+
+UserAgentCreateNavigableTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "UserAgentCreateNavigable"
+    /\ Len(CurrentArgs) = 1
+    /\ LET nID == EventArg(1)
+       IN
+       /\ Base!UserAgentCreateNavigable
+       /\ nID \notin DOMAIN navigables
+       /\ nID \in DOMAIN navigables'
+       /\ Advance
+
+ContentCompleteNavigableCreationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ContentCompleteNavigableCreation"
+    /\ Len(CurrentArgs) = 1
+    /\ LET nID == EventArg(1)
+       IN
+       /\ Base!ContentCompleteNavigableCreation(nID)
        /\ Advance
 
 \* A navigable is destroyed. The user agent removes the traversable it was
@@ -131,8 +160,11 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ CreateNavigableTrace
-    \/ CreateChildNavigableTrace
+    \/ ContentCreateChildNavigableTrace
+    \/ ContentCreateTopLevelNavigableTrace
+    \/ UserAgentCompleteNavigableCreationTrace
+    \/ UserAgentCreateNavigableTrace
+    \/ ContentCompleteNavigableCreationTrace
     \/ RemoveNavigableTrace
     \/ CreateNavigationTrace
     \/ StartNavigatingTrace
