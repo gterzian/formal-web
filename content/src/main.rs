@@ -1428,12 +1428,12 @@ impl ContentProcess {
             execute_parser_scripts(&mut content_document.settings, parser_scripts)?;
         }
         // Step 25: "Return browsingContext and document."
-        // Note: The user agent created the browsing context and the document
-        // id before this command was sent; this event records that the
-        // document-owning half of the creation ran.
+        // Note: The user agent created the navigable and the document id before
+        // this command was sent; this event records that the document-owning
+        // half of the creation ran.
         verification::tla_log!(
             self.tla_tracer,
-            "CreateBrowsingContextDocument",
+            "ContentCompleteNavigableCreation",
             traversable_id
         );
         Ok(())

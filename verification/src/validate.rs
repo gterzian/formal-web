@@ -793,7 +793,7 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
 
     for event in trace_events {
         match event.event.as_str() {
-            "ContentCreateChildBrowsingContext" => {
+            "ContentCreateChildNavigable" => {
                 if let Some(navigable_id) = event.event_args.first() {
                     nav_ids.insert(navigable_id.clone());
                 }
@@ -801,10 +801,10 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
                     nav_ids.insert(parent_id.clone());
                 }
             }
-            "ContentCreateTopLevelBrowsingContext"
-            | "CreateBrowsingContext"
-            | "StartBrowsingContextCreation"
-            | "CreateBrowsingContextDocument" => {
+            "ContentCreateTopLevelNavigable"
+            | "UserAgentCompleteNavigableCreation"
+            | "UserAgentCreateNavigable"
+            | "ContentCompleteNavigableCreation" => {
                 if let Some(navigable_id) = event.event_args.first() {
                     nav_ids.insert(navigable_id.clone());
                 }
@@ -1232,18 +1232,17 @@ parent must be an existing frame or NoParent for a top-level traversable. \
 This event is the navigation path's graphics-side effect, traced for \
 the RenderingOpportunity spec from the browsing context creation paths. "
         }
-        "ContentCreateChildBrowsingContext" | "ContentCreateTopLevelBrowsingContext" => {
+        "ContentCreateChildNavigable" | "ContentCreateTopLevelNavigable" => {
             "The model tried to create a navigable record for a content-initiated \
-browsing context creation but no free IDs were available, or the parent \
-navigable does not exist. "
+creation but no free IDs were available, or the parent navigable does not exist. "
         }
-        "StartBrowsingContextCreation" => {
+        "UserAgentCreateNavigable" => {
             "The model tried to create a navigable record for a user-agent-initiated \
-browsing context creation but no free IDs were available. "
+creation but no free IDs were available. "
         }
-        "CreateBrowsingContext" | "CreateBrowsingContextDocument" => {
-            "The model tried to complete a browsing context creation whose first \
-step has not run, or whose navigable does not exist. "
+        "UserAgentCompleteNavigableCreation" | "ContentCompleteNavigableCreation" => {
+            "The model tried to complete a navigable creation whose first step has \
+not run, or whose navigable does not exist. "
         }
         "CreateNavigation" => {
             "The model tried to create a new navigation but no free navigation IDs were \

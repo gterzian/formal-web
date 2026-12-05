@@ -382,7 +382,7 @@ fn create_a_new_child_navigable(
     let event_sender = process.event_sender.clone();
     verification::tla_log!(
         process.tla_tracer,
-        "ContentCreateChildBrowsingContext",
+        "ContentCreateChildNavigable",
         content_navigable,
         parent_navigable
     );

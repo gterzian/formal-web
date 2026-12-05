@@ -639,7 +639,7 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
                 );
                 verification::tla_log!(
                     tracer,
-                    "ContentCreateTopLevelBrowsingContext",
+                    "ContentCreateTopLevelNavigable",
                     new_traversable_id
                 );
             }

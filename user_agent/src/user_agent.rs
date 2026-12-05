@@ -2651,15 +2651,11 @@ impl UserAgentWorker {
             browsing_context_group_id,
             String::from("about:blank"),
         )?;
-        // The user agent starts the creation: it created this browsing
-        // context's agent above and now asks that agent's content process to
-        // run the document-owning half of
+        // The user agent starts the creation: it created this navigable's
+        // agent above and now asks that agent's content process to run the
+        // document-owning half of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
-        verification::tla_log!(
-            self.tla_tracer,
-            "StartBrowsingContextCreation",
-            traversable_id
-        );
+        verification::tla_log!(self.tla_tracer, "UserAgentCreateNavigable", traversable_id);
         let command_sender = window_agent(&self.state, event_loop_id)
             .expect("obtained window agent missing from state")
             .event_loop
@@ -3123,7 +3119,11 @@ impl UserAgentWorker {
         // asked for the creation; the user agent's half of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
         // above.
-        verification::tla_log!(self.tla_tracer, "CreateBrowsingContext", traversable_id);
+        verification::tla_log!(
+            self.tla_tracer,
+            "UserAgentCompleteNavigableCreation",
+            traversable_id
+        );
         Ok(traversable_id)
     }
 
@@ -3993,7 +3993,11 @@ impl UserAgentWorker {
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
         // above.
         if content_created_document {
-            verification::tla_log!(self.tla_tracer, "CreateBrowsingContext", traversable_id);
+            verification::tla_log!(
+                self.tla_tracer,
+                "UserAgentCompleteNavigableCreation",
+                traversable_id
+            );
         }
 
         // Step 12: Invoke WebDriver BiDi navigable created with traversable and

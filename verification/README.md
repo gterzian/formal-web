@@ -20,26 +20,26 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildBrowsingContext`/`ContentCreateTopLevelBrowsingContext`/`CreateBrowsingContextDocument`/`RunBeforeUnload`, UA `StartBrowsingContextCreation`/`CreateBrowsingContext`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a browsing context under both initiators |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`, content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
 ### Navigation scope
 
-Creating a browsing context takes two steps: the content process creates the
+Creating a navigable takes two steps: the content process creates the
 document, realm and environment settings object, and the user agent creates the
-agent, browsing context, group membership and navigable.  Which step runs first
-is decided by which process started the flow.
+agent, browsing context, group membership and navigable record.  Which step
+runs first is decided by which process started the flow.
 
 - A content process that creates the document itself (an iframe, or
   `window.open` with an opener) sends `BrowsingContextCreationRequest`:
-  `ContentCreateChildBrowsingContext` (an iframe, with its parent navigable)
-  or `ContentCreateTopLevelBrowsingContext` (a new top-level traversable), then
-  `CreateBrowsingContext`.
+  `ContentCreateChildNavigable` (an iframe, with its parent navigable)
+  or `ContentCreateTopLevelNavigable` (a new top-level traversable), then
+  `UserAgentCompleteNavigableCreation`.
 - The user agent that starts the flow (the initial traversable, an anchor
   target, `window.open` with noopener) creates the agent and sends
-  `Command::CreateBrowsingContextDocument` to it: `StartBrowsingContextCreation`
-  then `CreateBrowsingContextDocument`.
+  `Command::CreateBrowsingContextDocument` to it: `UserAgentCreateNavigable`
+  then `ContentCompleteNavigableCreation`.
 
 `CreateNavigation` is traced by the user agent's navigate algorithm and the
 model gates it on the navigable's user-agent step.  For a content-initiated

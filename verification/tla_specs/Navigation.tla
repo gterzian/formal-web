@@ -57,7 +57,7 @@ Init ==
     /\ freeNkIDs   = NkIDs
     /\ navigationStartQueue = <<>>
 
-ContentCreateChildBrowsingContext(parentID) ==
+ContentCreateChildNavigable(parentID) ==
     /\ freeNavIDs # {}
     /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
        IN
@@ -71,7 +71,7 @@ ContentCreateChildBrowsingContext(parentID) ==
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
 
-ContentCreateTopLevelBrowsingContext ==
+ContentCreateTopLevelNavigable ==
     /\ freeNavIDs # {}
     /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
        IN
@@ -85,13 +85,13 @@ ContentCreateTopLevelBrowsingContext ==
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
 
-CreateBrowsingContext(nID) ==
+UserAgentCompleteNavigableCreation(nID) ==
     /\ nID \in ActiveNavigables
     /\ navigables[nID].creation = "content"
     /\ navigables' = [navigables EXCEPT ![nID].creation = "created"]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
 
-StartBrowsingContextCreation ==
+UserAgentCreateNavigable ==
     /\ freeNavIDs # {}
     /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
        IN
@@ -105,7 +105,7 @@ StartBrowsingContextCreation ==
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
 
-CreateBrowsingContextDocument(nID) ==
+ContentCompleteNavigableCreation(nID) ==
     /\ nID \in ActiveNavigables
     /\ navigables[nID].creation = "user-agent"
     /\ navigables' = [navigables EXCEPT ![nID].creation = "created"]
@@ -212,11 +212,11 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E parentID  \in ActiveNavigables : ContentCreateChildBrowsingContext(parentID)
-    \/ ContentCreateTopLevelBrowsingContext
-    \/ \E nID       \in ActiveNavigables             : CreateBrowsingContext(nID)
-    \/ StartBrowsingContextCreation
-    \/ \E nID       \in ActiveNavigables             : CreateBrowsingContextDocument(nID)
+    \/ \E parentID  \in ActiveNavigables : ContentCreateChildNavigable(parentID)
+    \/ ContentCreateTopLevelNavigable
+    \/ \E nID       \in ActiveNavigables             : UserAgentCompleteNavigableCreation(nID)
+    \/ UserAgentCreateNavigable
+    \/ \E nID       \in ActiveNavigables             : ContentCompleteNavigableCreation(nID)
     \/ \E navableID \in ActiveNavigables             : CreateNavigation(navableID)
     \/ \E nID       \in ActiveNavigables             : RemoveNavigable(nID)
     \/ \E nk        \in ActiveNavigations            : StartNavigating(nk)

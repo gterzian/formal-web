@@ -41,56 +41,56 @@ Init ==
     /\ Base!Init
     /\ trace_index = 1
 
-ContentCreateChildBrowsingContextTrace ==
+ContentCreateChildNavigableTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ContentCreateChildBrowsingContext"
+    /\ CurrentEvent = "ContentCreateChildNavigable"
     /\ Len(CurrentArgs) = 2
     /\ LET nID      == EventArg(1)
            parentID == EventArg(2)
        IN
-       /\ Base!ContentCreateChildBrowsingContext(parentID)
+       /\ Base!ContentCreateChildNavigable(parentID)
        /\ nID \notin DOMAIN navigables
        /\ nID \in DOMAIN navigables'
        /\ Advance
 
-ContentCreateTopLevelBrowsingContextTrace ==
+ContentCreateTopLevelNavigableTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ContentCreateTopLevelBrowsingContext"
+    /\ CurrentEvent = "ContentCreateTopLevelNavigable"
     /\ Len(CurrentArgs) = 1
     /\ LET nID == EventArg(1)
        IN
-       /\ Base!ContentCreateTopLevelBrowsingContext
+       /\ Base!ContentCreateTopLevelNavigable
        /\ nID \notin DOMAIN navigables
        /\ nID \in DOMAIN navigables'
        /\ Advance
 
-CreateBrowsingContextTrace ==
+UserAgentCompleteNavigableCreationTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "CreateBrowsingContext"
+    /\ CurrentEvent = "UserAgentCompleteNavigableCreation"
     /\ Len(CurrentArgs) = 1
     /\ LET nID == EventArg(1)
        IN
-       /\ Base!CreateBrowsingContext(nID)
+       /\ Base!UserAgentCompleteNavigableCreation(nID)
        /\ Advance
 
-StartBrowsingContextCreationTrace ==
+UserAgentCreateNavigableTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "StartBrowsingContextCreation"
+    /\ CurrentEvent = "UserAgentCreateNavigable"
     /\ Len(CurrentArgs) = 1
     /\ LET nID == EventArg(1)
        IN
-       /\ Base!StartBrowsingContextCreation
+       /\ Base!UserAgentCreateNavigable
        /\ nID \notin DOMAIN navigables
        /\ nID \in DOMAIN navigables'
        /\ Advance
 
-CreateBrowsingContextDocumentTrace ==
+ContentCompleteNavigableCreationTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "CreateBrowsingContextDocument"
+    /\ CurrentEvent = "ContentCompleteNavigableCreation"
     /\ Len(CurrentArgs) = 1
     /\ LET nID == EventArg(1)
        IN
-       /\ Base!CreateBrowsingContextDocument(nID)
+       /\ Base!ContentCompleteNavigableCreation(nID)
        /\ Advance
 
 \* A navigable is destroyed. The user agent removes the traversable it was
@@ -160,11 +160,11 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ ContentCreateChildBrowsingContextTrace
-    \/ ContentCreateTopLevelBrowsingContextTrace
-    \/ CreateBrowsingContextTrace
-    \/ StartBrowsingContextCreationTrace
-    \/ CreateBrowsingContextDocumentTrace
+    \/ ContentCreateChildNavigableTrace
+    \/ ContentCreateTopLevelNavigableTrace
+    \/ UserAgentCompleteNavigableCreationTrace
+    \/ UserAgentCreateNavigableTrace
+    \/ ContentCompleteNavigableCreationTrace
     \/ RemoveNavigableTrace
     \/ CreateNavigationTrace
     \/ StartNavigatingTrace
