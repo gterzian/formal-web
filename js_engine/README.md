@@ -33,6 +33,11 @@ callback.  The callback runs during collection, so it must not call back into
 the engine or touch state an engine operation may be borrowing; it queues the
 payload for the next operation to consume.
 
+Values in an execution context's host-defined data store are typed-erased.
+`store_host_any` is only for values with no GC edges; values containing JS
+handles must go through `gc::store_host_any_traced`, which preserves the
+backend's traceable type information before erasing the concrete value.
+
 ### Module layout
 
 | Module | Contents |

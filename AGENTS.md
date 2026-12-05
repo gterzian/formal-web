@@ -518,12 +518,15 @@ the helper binaries.
 
 As long as Rust types (`IpcSender<T>`, message enums) stay the same,
 stale helper binaries are harmless — parent and child share the same
-serde-driven wire format.  But changes to the `ipc/` crate that alter
-the **wire envelope** (e.g. wrapping messages in a new tuple, changing
-the channel type parameter) change the serialization format.  After such
-a change, old helper binaries will fail to deserialize, producing
-`DeserializeUnexpectedEnd` errors.  Cargo cannot detect this because the
-wire format is an implicit protocol, not a type-level dependency.
+serde-driven wire format.  But any change to a message type (`ipc_messages`)
+that alters the **wire envelope** (a new struct field — `#[serde(default)]`
+does not help, postcard is not self-describing — a new enum variant, a
+reordered field, wrapping messages in a new tuple, or changing the channel
+type parameter) changes the serialization format.  After such a change, old
+helper binaries misread every message: they fail to deserialize with
+`DeserializeUnexpectedEnd`, or hang until the WebDriver session times out.
+Cargo cannot detect this because the wire format is an implicit protocol, not
+a type-level dependency.
 
 **To recover from protocol mismatch:** `cargo clean` the affected
 member packages and rebuild:
@@ -541,6 +544,12 @@ build before running:
 cargo build --release   # rebuilds EVERY workspace binary
 cargo run --release     # all processes are in sync
 ```
+
+The root package's build script prebuilds only `formal-web-content` and
+`formal-web-net`, and the WPT runner reuses whatever sits in
+`target/{profile}`; `formal-web-graphics` is built only by a workspace
+`cargo build`.  After a wire change, run the full build above before
+`cargo run --release -- wpt`.
 
 Rebuilding a helper with a non-default feature set has the same trap even
 without a wire change.  A `formal-web-graphics` built with `--features

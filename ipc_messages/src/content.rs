@@ -282,6 +282,9 @@ pub struct NavigateRequest {
     /// <https://html.spec.whatwg.org/#about:srcdoc>
     #[serde(default)]
     pub srcdoc_html: Option<String>,
+    /// `None` leaves the target navigable's active sandboxing set unchanged.
+    #[serde(default)]
+    pub sandboxing_flags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1408,6 +1411,9 @@ pub enum Command {
         /// The embedder's scripts for this navigable, run in the new
         /// document's realm before the response body is parsed.
         user_scripts: Vec<UserScript>,
+        /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+        #[serde(default)]
+        sandboxing_flags: Vec<String>,
     },
     DestroyDocument {
         document_id: DocumentId,
@@ -1600,6 +1606,11 @@ pub enum Event {
     BeforeUnloadCompleted(BeforeUnloadResult),
     FinalizeNavigation(FinalizeNavigation),
     IframeTraversableRemoved(IframeTraversableRemoval),
+    /// <https://html.spec.whatwg.org/#iframe-sandboxing-flag-set>
+    IframeSandboxingFlagsUpdated {
+        navigable_id: NavigableId,
+        sandboxing_flags: Vec<String>,
+    },
     ScriptEvaluated(ScriptEvaluationResult),
     ElementClicked(ElementClickResult),
     /// A request from content to write text to the system clipboard.
@@ -2351,6 +2362,7 @@ mod tests {
                 source: String::from("globalThis.injected = true"),
                 main_frame_only: true,
             }],
+            sandboxing_flags: vec![String::from("sandboxed-scripts-browsing-context")],
         })
         .expect("create-loaded-document should serialize");
         let decoded: Command =
@@ -2365,8 +2377,13 @@ mod tests {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts,
+                sandboxing_flags,
             } => {
                 assert_eq!(traversable_id, NavigableId::from_u128(3));
+                assert_eq!(
+                    sandboxing_flags,
+                    vec![String::from("sandboxed-scripts-browsing-context")]
+                );
                 assert_eq!(document_id, DocumentId::from_u128(7));
                 assert_eq!(frame_id, None);
                 assert_eq!(parent_traversable_id, Some(NavigableId::from_u128(2)));

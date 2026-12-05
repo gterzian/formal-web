@@ -735,8 +735,10 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
     // Host-Defined Data Store (analogous to boa_engine::Context::get_data/insert_data)
     // ────────────────────────────────────────────────────────────────────────
 
-    /// Store a value of type `T` in the host-defined data store.
-    /// Store a value by TypeId (type-erased, object-safe).
+    /// Store a GC-edge-free value by TypeId.
+    ///
+    /// Values that contain JavaScript references must go through
+    /// `gc::store_host_any_traced` so the active engine can trace them.
     fn store_host_any(&mut self, id: std::any::TypeId, value: Box<dyn std::any::Any>);
 
     /// Retrieve a reference to a stored value by TypeId.

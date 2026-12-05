@@ -1100,6 +1100,8 @@ fn native_callback(
         return;
     };
 
+    let _current_callback_scope = CurrentCallbackScopeGuard::enter(scope, engine.isolate_id);
+
     // The handle was installed around every operation that can execute
     // JavaScript and is restricted to the isolate thread. The isolate id
     // check below prevents a record from being used by another isolate.
@@ -1126,8 +1128,6 @@ fn native_callback(
                 } else if let Some(creation_realm) = record.creation_realm.upgrade() {
                     let previous_realm = replace(&mut engine.realm_state, creation_realm);
                     let completion = {
-                        let _current_callback_scope =
-                            CurrentCallbackScopeGuard::enter(scope, record.isolate_id);
                         let callback_arguments: Vec<_> = (0..arguments.length())
                             .map(|index| {
                                 wrap_local_value(scope, record.isolate_id, arguments.get(index))
@@ -1309,37 +1309,33 @@ impl V8Engine {
         Self::new_with_shared_isolate(SharedIsolate::new())
     }
 
-    /// Drop callback records whose creation realm has been dropped.
+    /// Clear callback behaviour whose creation realm has been dropped.
     ///
     /// This is defensive housekeeping, not a correctness mechanism: a
     /// capture-holding record keeps only a raw pointer into a cppgc payload
     /// attached to its function, so it no longer roots the realm (see
     /// `create_builtin_fn_with_captures`). Pruning still releases the record
     /// and its behaviour eagerly instead of waiting for the function to be
-    /// collected with the dead realm; the `debug!` count lets a teardown
-    /// investigation tell whether it is still removing anything meaningful.
+    /// collected with the dead realm. The shared slot stays registered until
+    /// the weak function handle is empty because a function retained by another
+    /// realm can still invoke the callback slot.
     pub fn prune_dead_realm_callbacks(&self) {
         let mut pruned = 0usize;
-        let mut callback_handles = self.shared_isolate.callback_handles.borrow_mut();
-        callback_handles.retain(|handle| {
+        let callback_handles = self.shared_isolate.callback_handles.borrow();
+        for handle in callback_handles.iter() {
             let mut record_slot = handle.record.borrow_mut();
             let Some(record) = record_slot.as_mut() else {
-                return false;
+                continue;
             };
-            if record.creation_realm.strong_count() == 0 {
-                // The function's creation realm is gone: no queued job, timer,
-                // or event can invoke it anymore.
-                if let Some(behaviour) = record.behaviour.get_mut().take() {
-                    drop(behaviour);
-                }
+            if record.creation_realm.strong_count() == 0
+                && let Some(behaviour) = record.behaviour.get_mut().take()
+            {
+                drop(behaviour);
                 pruned += 1;
-                false
-            } else {
-                true
             }
-        });
+        }
         if pruned > 0 {
-            log::debug!("pruned {pruned} native callback record(s) for dropped realms");
+            log::debug!("released {pruned} native callback behaviour(s) for dropped realms");
         }
     }
 
@@ -5381,6 +5377,50 @@ mod tests {
                 .to_number(second_value)
                 .expect("the callback result must be numeric"),
             7.0
+        );
+    }
+
+    #[test]
+    fn pruned_callback_slot_remains_valid_while_a_sibling_retains_the_function() {
+        let parent_engine = V8Engine::new();
+        let mut creation_engine = parent_engine.new_child_realm();
+        let mut retaining_engine = parent_engine.new_child_realm();
+
+        let behaviour_dropped = Rc::new(Cell::new(false));
+        let captured = DropFlag(Rc::clone(&behaviour_dropped));
+        let callback_name = creation_engine.property_key_from_str("retainedCallback");
+        let callback = creation_engine.create_builtin_function(
+            Box::new(move |_arguments, _this, execution_context| {
+                let result = if captured.0.get() { 0.0 } else { 42.0 };
+                Ok(execution_context.value_from_number(result))
+            }),
+            0,
+            callback_name.clone(),
+            false,
+        );
+        retaining_engine
+            .create_data_property(
+                retaining_engine.realm_global_object(),
+                callback_name,
+                V8Types::value_from_object(callback.0),
+            )
+            .expect("the sibling realm must retain the native function");
+
+        drop(creation_engine);
+        retaining_engine.prune_dead_realm_callbacks();
+        assert!(
+            behaviour_dropped.get(),
+            "pruning must release captures owned by the dead realm"
+        );
+
+        let error = ExecutionContext::evaluate_script(&mut retaining_engine, "retainedCallback()")
+            .expect_err("a retained function must fail after its creation realm is gone");
+        let message = retaining_engine
+            .to_rust_string(error)
+            .expect("the callback exception must convert to a string");
+        assert!(
+            message.contains("creation realm no longer exists"),
+            "the callback slot must stay valid: {message}"
         );
     }
 

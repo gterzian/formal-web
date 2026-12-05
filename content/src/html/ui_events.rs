@@ -386,7 +386,8 @@ mod tests {
 
     use crate::dom::{Event, dispatch_with_path};
     use crate::html::{
-        EnvironmentSettingsObject, execute_parser_scripts, parse_html_into_document,
+        EnvironmentSettingsObject, SandboxingFlagSet, execute_parser_scripts,
+        parse_html_into_document,
     };
     use crate::js::Types;
     use crate::js::platform_objects::{build_path_from_target_js_object, resolve_element_object};
@@ -480,6 +481,7 @@ mod tests {
             Rc::clone(&child_document),
             creation_url,
             None,
+            SandboxingFlagSet::default(),
             None,
         )
         .expect("build child settings object");

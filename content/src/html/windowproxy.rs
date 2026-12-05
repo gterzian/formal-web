@@ -13,10 +13,11 @@
 //! (realm, navigable).
 
 use crate::html::Window;
+use crate::html::environment_settings_object::Origin;
 use crate::js::create_builtin_fn_with_traced_captures;
 use crate::js::platform_objects::with_global_scope;
 use crate::webidl::bindings::create_interface_instance;
-use crate::webidl::{is_array_index_key, relevant_realm_global_this_value};
+use crate::webidl::{is_array_index_key, relevant_realm_global_this_value, security_error_value};
 use ipc_messages::content::NavigableId;
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
@@ -50,10 +51,9 @@ pub(crate) enum WindowProxyBacking {
         /// The Window's JS object handle.
         js_object: JsObject,
 
-        /// The origin of the backing Window's document, serialized for the
-        /// same-origin-domain comparison.
+        /// The structured origin of the backing Window's document.
         #[ignore_trace]
-        origin: String,
+        origin: Option<Origin>,
     },
 
     /// The navigable's active Window was created in another content process;
@@ -122,17 +122,33 @@ fn window_object_handle(backing: &WindowProxyBacking) -> Option<JsObject> {
 
 /// <https://html.spec.whatwg.org/#crossoriginpropertyfallback-(-p-)>
 fn cross_origin_property_fallback(
+    key: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     // Step 1: "If P is 'then', %Symbol.toStringTag%, %Symbol.hasInstance%,
     //           or %Symbol.isConcatSpreadable%, then return
     //           PropertyDescriptor { [[Value]]: undefined, [[Writable]]: false,
     //           [[Enumerable]]: false, [[Configurable]]: true }."
-    // TODO: Not yet implemented.
+    if is_cross_origin_property_fallback_key(key, ec) {
+        let descriptor = ec.create_plain_object(None);
+        for (name, value) in [
+            ("value", ec.value_undefined()),
+            ("writable", ec.value_from_bool(false)),
+            ("enumerable", ec.value_from_bool(false)),
+            ("configurable", ec.value_from_bool(true)),
+        ] {
+            ec.set(
+                descriptor.clone(),
+                ec.property_key_from_str(name),
+                value,
+                false,
+            )?;
+        }
+        return Ok(<Types as JsTypes>::value_from_object(descriptor));
+    }
+
     // Step 2: "Throw a 'SecurityError' DOMException."
-    // TODO: Not yet implemented.
-    // Note: The fallback returns undefined for every key.
-    Ok(ec.value_undefined())
+    Err(security_error_value(ec))
 }
 
 /// <https://html.spec.whatwg.org/#isplatformobjectsameorigin-(-o-)>
@@ -144,29 +160,200 @@ fn is_platform_object_same_origin(
     //           origin-domain with O's relevant settings object's origin, and
     //           false otherwise."
     // Note: Only a locally-backed Window can be same origin-domain; a
-    // cross-content-process Window is not.  The comparison uses the two
-    // environment settings objects' serialized origins.  The origin is the
-    // settings-object origin (which an about:blank document inherits from its
-    // creator), not the creation URL's origin (opaque for about:blank).
-    let WindowProxyBacking::SameContentProcess { origin, .. } = backing else {
+    // cross-content-process Window is not. The structured settings-object
+    // origins preserve identity for opaque origins, including inherited
+    // about:blank origins.
+    let WindowProxyBacking::SameContentProcess {
+        origin: Some(origin),
+        ..
+    } = backing
+    else {
         return false;
     };
     let Ok(Some(current)) = with_global_scope(ec, |global_scope, _| Ok(global_scope.origin()))
     else {
         return false;
     };
-    current == *origin
+    current.same_origin(origin)
+}
+
+fn is_cross_origin_property_fallback_key(
+    key: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> bool {
+    if key.as_string().is_some_and(|name| name == "then") {
+        return true;
+    }
+    ["toStringTag", "hasInstance", "isConcatSpreadable"]
+        .into_iter()
+        .any(|name| {
+            let property_key = ec.property_key_from_well_known_symbol(name);
+            let value = ec.value_from_property_key(property_key);
+            ec.same_value(key, &value)
+        })
+}
+
+fn is_cross_origin_window_property(key: &JsValue) -> bool {
+    key.as_string().is_some_and(|name| {
+        [
+            "window",
+            "self",
+            "location",
+            "close",
+            "closed",
+            "focus",
+            "blur",
+            "frames",
+            "length",
+            "top",
+            "opener",
+            "parent",
+            "postMessage",
+        ]
+        .into_iter()
+        .any(|candidate| name == candidate)
+    })
+}
+
+fn is_cross_origin_operation_property(key: &JsValue) -> bool {
+    key.as_string().is_some_and(|name| {
+        ["close", "focus", "blur", "postMessage"]
+            .into_iter()
+            .any(|candidate| name == candidate)
+    })
 }
 
 /// <https://html.spec.whatwg.org/#crossorigingetownpropertyhelper-(-o,-p-)>
-fn cross_origin_get_own_property_helper() -> Option<JsValue> {
+fn cross_origin_get_own_property_helper(
+    proxy_target: &JsObject,
+    key: &JsValue,
+    receiver: Option<JsObject>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Option<JsValue>, Types> {
     // Step 1: "Let crossOriginKey be a tuple consisting of the current
     //           settings object, O's relevant settings object, and P."
-    // TODO: Not yet implemented.
+    // Note: The tuple and descriptor cache are not tracked; the proxy target
+    // is per-realm and per-navigable, so the returned descriptor is rebuilt
+    // from that receiver's exact cross-origin member.
     // Step 2: "For each e of CrossOriginProperties(O):"
-    // TODO: Not yet implemented — CrossOriginProperties is empty.
+    // Note: Only the Window cross-origin member set is installed on proxy
+    // targets.
+    if !is_cross_origin_window_property(key) {
+        return Ok(None);
+    }
+
+    let prop_key = ec.to_property_key(key.clone())?;
+    let descriptor = ec.create_plain_object(None);
+    let receiver = receiver.unwrap_or_else(|| proxy_target.clone());
+    if is_cross_origin_operation_property(key) {
+        let property_value = ec.get_v(
+            <Types as JsTypes>::value_from_object(proxy_target.clone()),
+            prop_key,
+        )?;
+        if !ec.is_callable(&property_value) {
+            return Err(ec.new_type_error("cross-origin operation is not callable"));
+        }
+        let value = if let Some(wrapped) =
+            wrap_callable_result(&property_value, proxy_target.clone(), ec)
+        {
+            wrapped
+        } else {
+            property_value
+        };
+        ec.set(
+            descriptor.clone(),
+            ec.property_key_from_str("value"),
+            value,
+            false,
+        )?;
+        for (name, value) in [
+            ("writable", ec.value_from_bool(false)),
+            ("enumerable", ec.value_from_bool(false)),
+            ("configurable", ec.value_from_bool(true)),
+        ] {
+            ec.set(
+                descriptor.clone(),
+                ec.property_key_from_str(name),
+                value,
+                false,
+            )?;
+        }
+        return Ok(Some(<Types as JsTypes>::value_from_object(descriptor)));
+    }
+
+    let Some(prototype) = ec.get_prototype_of(proxy_target.clone())? else {
+        return Ok(None);
+    };
+    let Some(original) = ec.get_own_property(prototype, prop_key)? else {
+        return Ok(None);
+    };
+    if let Some(getter) = original.get {
+        let getter_object = <Types as JsTypes>::object_from_function(getter);
+        if let Some(wrapped) = wrap_callable_result(
+            &<Types as JsTypes>::value_from_object(getter_object),
+            receiver.clone(),
+            ec,
+        ) {
+            ec.set(
+                descriptor.clone(),
+                ec.property_key_from_str("get"),
+                wrapped,
+                false,
+            )?;
+        }
+    }
+    if let Some(setter) = original.set {
+        let setter_object = <Types as JsTypes>::object_from_function(setter);
+        if let Some(wrapped) = wrap_callable_result(
+            &<Types as JsTypes>::value_from_object(setter_object),
+            receiver,
+            ec,
+        ) {
+            ec.set(
+                descriptor.clone(),
+                ec.property_key_from_str("set"),
+                wrapped,
+                false,
+            )?;
+        }
+    }
+    for (name, value) in [
+        ("enumerable", ec.value_from_bool(false)),
+        ("configurable", ec.value_from_bool(true)),
+    ] {
+        ec.set(
+            descriptor.clone(),
+            ec.property_key_from_str(name),
+            value,
+            false,
+        )?;
+    }
     // Step 3: "Return undefined."
-    None
+    Ok(Some(<Types as JsTypes>::value_from_object(descriptor)))
+}
+
+fn cross_origin_get_value(
+    proxy_target: &JsObject,
+    key: &JsValue,
+    receiver: JsObject,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    if let Some(name) = key.as_string()
+        && ["self", "window", "frames", "top", "parent"]
+            .into_iter()
+            .any(|candidate| name == candidate)
+    {
+        return Ok(<Types as JsTypes>::value_from_object(receiver));
+    }
+    let prop_key = ec.to_property_key(key.clone())?;
+    let result = ec.get_v(
+        <Types as JsTypes>::value_from_object(proxy_target.clone()),
+        prop_key,
+    )?;
+    if let Some(wrapped) = wrap_callable_result(&result, receiver, ec) {
+        return Ok(wrapped);
+    }
+    Ok(result)
 }
 
 /// <https://html.spec.whatwg.org/#crossoriginget-(-o,-p,-receiver-)>
@@ -177,76 +364,73 @@ fn cross_origin_get(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     // Step 1: "Let desc be ? O.[[GetOwnProperty]](P)."
-    // TODO: Not yet implemented.
-    // Step 2: "Assert: desc is not undefined."
-    // TODO: Not yet implemented.
-    // Step 3: "If IsDataDescriptor(desc) is true, then return desc.[[Value]]."
-    // TODO: Not yet implemented.
-    // Step 4: "Assert: IsAccessorDescriptor(desc) is true."
-    // TODO: Not yet implemented.
-    // Step 5: "Let getter be desc.[[Getter]]."
-    // TODO: Not yet implemented.
-    // Step 6: "If getter is undefined, then throw a 'SecurityError'
-    //           DOMException."
-    // TODO: Not yet implemented.
-    // Step 7: "Return ? Call(getter, Receiver)."
-    // Note: CrossOriginProperties is not implemented: the descriptor-based
-    // steps are replaced by a direct read off the platform object's
-    // prototype (the self-referencing members return the WindowProxy
-    // itself).
-    if let Some(s) = key.as_string()
-        && (s == "self" || s == "window" || s == "frames" || s == "top" || s == "parent")
-    {
-        if let Some(receiver) = receiver {
-            return Ok(<Types as JsTypes>::value_from_object(receiver));
-        }
-        return Ok(<Types as JsTypes>::value_from_object(proxy_target.clone()));
+    // Note: The descriptor cache and full descriptor-to-getter split are not
+    // tracked; `cross_origin_get_value` performs the same allowed-member
+    // dispatch without reading arbitrary prototype properties.
+    if !is_cross_origin_window_property(key) {
+        cross_origin_property_fallback(key, ec)?;
+        return Ok(ec.value_undefined());
     }
-    let prop_key = ec.to_property_key(key.clone())?;
-    let receiver_value = <Types as JsTypes>::value_from_object(proxy_target.clone());
-    let result = ec.get_v(receiver_value, prop_key)?;
-    if let Some(wrapped) = wrap_callable_result(&result, proxy_target.clone(), ec) {
-        return Ok(wrapped);
-    }
-    Ok(result)
+    let receiver = receiver.unwrap_or_else(|| proxy_target.clone());
+    cross_origin_get_value(proxy_target, key, receiver, ec)
 }
 
 /// <https://html.spec.whatwg.org/#crossoriginset-(-o,-p,-v,-receiver-)>
-fn cross_origin_set(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsValue, Types> {
+fn cross_origin_set(
+    proxy_target: &JsObject,
+    key: &JsValue,
+    value: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // Step 1: "Let desc be ? O.[[GetOwnProperty]](P)."
-    // TODO: Not yet implemented.
     // Step 2: "Assert: desc is not undefined."
-    // TODO: Not yet implemented.
     // Step 3: "If desc.[[Setter]] is present and its value is not undefined:"
     // Step 3.1: "Perform ? Call(desc.[[Setter]], Receiver, « V »)."
     // Step 3.2: "Return true."
-    // TODO: Not yet implemented.
+    if key.as_string().is_some_and(|name| name == "location") {
+        let prop_key = ec.to_property_key(key.clone())?;
+        ec.set(proxy_target.clone(), prop_key, value, false)?;
+        return Ok(ec.value_from_bool(true));
+    }
     // Step 4: "Throw a 'SecurityError' DOMException."
-    // TODO: Not yet implemented.
-    // Note: The set is refused.
-    Ok(ec.value_from_bool(false))
+    Err(security_error_value(ec))
 }
 
 /// <https://html.spec.whatwg.org/#crossoriginownpropertykeys-(-o-)>
 fn cross_origin_own_property_keys(
-    proxy_target: &JsObject,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     // Step 1: "Let keys be a new empty List."
+    let key_array = ec.create_empty_array();
     // Step 2: "For each e of CrossOriginProperties(O), append e.[[Property]]
     //           to keys."
-    // TODO: Not yet implemented — CrossOriginProperties is empty.
+    for name in [
+        "window",
+        "self",
+        "location",
+        "close",
+        "closed",
+        "focus",
+        "blur",
+        "frames",
+        "length",
+        "top",
+        "opener",
+        "parent",
+        "postMessage",
+    ] {
+        let value = ec.value_from_string(ec.js_string_from_str(name));
+        ec.array_push(&key_array, value)?;
+    }
     // Step 3: "Return the concatenation of keys and « 'then',
     //           %Symbol.toStringTag%, %Symbol.hasInstance%,
     //           %Symbol.isConcatSpreadable% »."
-    // TODO: Not yet implemented.
-    // Note: The approximation returns the platform object's own keys (the
-    // cross-origin member set lives on the platform object's prototype).
-    let window_keys = ec.own_property_keys(proxy_target.clone())?;
-    let key_array = ec.create_empty_array();
-    for val in window_keys.into_iter() {
-        let js_val = ec.value_from_property_key(val);
-        ec.array_push(&key_array, js_val)?;
+    let then_key = ec.value_from_property_key(ec.property_key_from_str("then"));
+    ec.array_push(&key_array, then_key)?;
+    for symbol in ["toStringTag", "hasInstance", "isConcatSpreadable"] {
+        let property_key = ec.property_key_from_well_known_symbol(symbol);
+        let value = ec.value_from_property_key(property_key);
+        ec.array_push(&key_array, value)?;
     }
     Ok(<Types as JsTypes>::value_from_object(key_array))
 }
@@ -293,7 +477,7 @@ fn trap_get_prototype_of(
     _this: JsValue,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let (_proxy_target, backing) = proxy_target_and_backing(args, ec)?;
+    let (_, backing) = proxy_target_and_backing(args, ec)?;
 
     // Step 1: "Let W be the value of the [[Window]] internal slot of this."
     // Step 2: "If IsPlatformObjectSameOrigin(W) is true, then return !
@@ -319,7 +503,7 @@ fn trap_set_prototype_of(
     _this: JsValue,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let (_proxy_target, backing) = proxy_target_and_backing(args, ec)?;
+    let (_, backing) = proxy_target_and_backing(args, ec)?;
     let val = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
 
     // Step 1: "Return ! SetImmutablePrototype(this, V)."
@@ -367,7 +551,7 @@ fn trap_get_own_property_descriptor(
     _this: JsValue,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let (_proxy_target, backing) = proxy_target_and_backing(args, ec)?;
+    let (proxy_target, backing) = proxy_target_and_backing(args, ec)?;
     let key = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
 
     // Step 1: "Let W be the value of the [[Window]] internal slot of this."
@@ -421,7 +605,7 @@ fn trap_get_own_property_descriptor(
     }
 
     // Step 4: "Let property be CrossOriginGetOwnPropertyHelper(W, P)."
-    let property = cross_origin_get_own_property_helper();
+    let property = cross_origin_get_own_property_helper(&proxy_target, &key, None, ec)?;
 
     // Step 5: "If property is not undefined, then return property."
     if let Some(property) = property {
@@ -433,7 +617,7 @@ fn trap_get_own_property_descriptor(
     // Note: Child navigable target name properties are not yet implemented.
 
     // Step 7: "Return ? CrossOriginPropertyFallback(P)."
-    cross_origin_property_fallback(ec)
+    cross_origin_property_fallback(&key, ec)
 }
 
 /// <https://html.spec.whatwg.org/#windowproxy-defineownproperty>
@@ -442,7 +626,7 @@ fn trap_define_property(
     _this: JsValue,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let (_proxy_target, backing) = proxy_target_and_backing(args, ec)?;
+    let (_, backing) = proxy_target_and_backing(args, ec)?;
     let key = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
     let desc_obj_val = args.get(2).cloned().unwrap_or_else(|| ec.value_undefined());
 
@@ -468,9 +652,7 @@ fn trap_define_property(
         }
     } else {
         // Step 3: "Throw a 'SecurityError' DOMException."
-        // Note: The trap contract returns a boolean; the security error is
-        // approximated by refusing the define.
-        Ok(ec.value_from_bool(false))
+        Err(security_error_value(ec))
     }
 }
 
@@ -531,7 +713,7 @@ fn trap_set(
     _this: JsValue,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let (_proxy_target, backing) = proxy_target_and_backing(args, ec)?;
+    let (proxy_target, backing) = proxy_target_and_backing(args, ec)?;
     let key = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
 
     // Step 1: "Let W be the value of the [[Window]] internal slot of this."
@@ -557,7 +739,12 @@ fn trap_set(
     }
 
     // Step 4: "Return ? CrossOriginSet(this, P, V, Receiver)."
-    cross_origin_set(ec)
+    cross_origin_set(
+        &proxy_target,
+        &key,
+        args.get(2).cloned().unwrap_or_else(|| ec.value_undefined()),
+        ec,
+    )
 }
 
 /// <https://html.spec.whatwg.org/#windowproxy-delete>
@@ -566,14 +753,14 @@ fn trap_delete_property(
     _this: JsValue,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let (_proxy_target, backing) = proxy_target_and_backing(args, ec)?;
+    let (_, backing) = proxy_target_and_backing(args, ec)?;
     let key = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
 
     // Step 1: "Let W be the value of the [[Window]] internal slot of this."
     // Step 2: "If IsPlatformObjectSameOrigin(W) is true:"
     if is_platform_object_same_origin(&backing, ec) {
         let Some(window_object) = window_object_handle(&backing) else {
-            return Ok(ec.value_from_bool(false));
+            return Err(security_error_value(ec));
         };
 
         // Step 2.1: "If P is an array index property name:"
@@ -595,12 +782,9 @@ fn trap_delete_property(
     }
 
     // Step 3: "Throw a 'SecurityError' DOMException."
-    // Note: The trap contract returns a boolean; the security error is
-    // approximated by refusing the delete.
-    Ok(ec.value_from_bool(false))
+    Err(security_error_value(ec))
 }
 
-/// <https://html.spec.whatwg.org/#windowproxy-has>
 fn trap_has(
     args: &[JsValue],
     _this: JsValue,
@@ -618,14 +802,17 @@ fn trap_has(
         return Ok(ec.value_from_bool(true));
     }
 
-    let prop_key = ec.to_property_key(key)?;
-    let backing_object = if is_platform_object_same_origin(&backing, ec) {
-        window_object_handle(&backing).unwrap_or_else(|| proxy_target.clone())
-    } else {
-        proxy_target
-    };
-    let result = ec.has_property(backing_object, prop_key)?;
-    Ok(ec.value_from_bool(result))
+    if is_platform_object_same_origin(&backing, ec) {
+        let prop_key = ec.to_property_key(key)?;
+        let result = ec.has_property(
+            window_object_handle(&backing).unwrap_or(proxy_target),
+            prop_key,
+        )?;
+        return Ok(ec.value_from_bool(result));
+    }
+    let has_property =
+        is_cross_origin_window_property(&key) || is_cross_origin_property_fallback_key(&key, ec);
+    Ok(ec.value_from_bool(has_property))
 }
 
 /// <https://html.spec.whatwg.org/#windowproxy-ownpropertykeys>
@@ -656,7 +843,7 @@ fn trap_own_keys(
 
     // Step 5: "Return the concatenation of keys and !
     //           CrossOriginOwnPropertyKeys(W)."
-    cross_origin_own_property_keys(&proxy_target, ec)
+    cross_origin_own_property_keys(ec)
 }
 
 /// Captures for the wrapper function created by `trap_get`.
@@ -724,7 +911,7 @@ pub(crate) fn same_content_process_backing(
     window: Window,
     js_object: JsObject,
 ) -> WindowProxyBacking {
-    let origin = window.global_scope.origin().unwrap_or_default();
+    let origin = window.global_scope.origin();
     WindowProxyBacking::SameContentProcess {
         window,
         js_object,
@@ -912,4 +1099,35 @@ pub(crate) fn resolve_window(
 
     // For non-object values, fall back to the global object.
     ec.global_object()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use blitz_dom::{BaseDocument, DocumentConfig};
+    use url::Url;
+
+    use super::cross_origin_get;
+    use crate::html::EnvironmentSettingsObject;
+
+    #[test]
+    fn cross_origin_get_rejects_unlisted_window_members() {
+        let document = Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())));
+        let mut settings = EnvironmentSettingsObject::new(
+            document,
+            Url::parse("https://parent.example").expect("URL must parse"),
+        )
+        .expect("settings object must build");
+        let proxy_target = settings.ec().create_plain_object(None);
+        let key_string = settings.ec().js_string_from_str("document");
+        let key = settings.ec().value_from_string(key_string);
+
+        let result = cross_origin_get(&proxy_target, &key, None, settings.ec());
+
+        assert!(
+            result.is_err(),
+            "document must not be readable across origins"
+        );
+    }
 }

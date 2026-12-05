@@ -357,6 +357,8 @@ pub struct Navigable {
     pub has_deferred_update_the_rendering: bool,
     /// Compositor frame slot for child traversables; `None` for top-level traversables.
     pub frame_id: Option<FrameId>,
+    /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+    pub active_sandboxing_flags: Vec<String>,
     /// <https://html.spec.whatwg.org/multipage/#tn-current-session-history-step>
     pub current_session_history_step: usize,
     /// <https://html.spec.whatwg.org/multipage/#tn-session-history-entries>
@@ -1952,6 +1954,16 @@ impl UserAgentWorker {
                 // the user-agent navigation algorithm immediately.
                 self.handle_navigate(Some(event_loop_id), request);
             }
+            ContentEvent::IframeSandboxingFlagsUpdated {
+                navigable_id,
+                sandboxing_flags,
+            } => {
+                if let Some(navigable) = self.state.navigables.get_mut(&navigable_id) {
+                    navigable.active_sandboxing_flags = sandboxing_flags;
+                } else {
+                    error!("iframe sandboxing update for unknown navigable {navigable_id}");
+                }
+            }
             ContentEvent::PostMessageRequested(request) => {
                 self.handle_post_message(request);
             }
@@ -2383,6 +2395,7 @@ impl UserAgentWorker {
             ongoing_navigation_id: None,
             has_deferred_update_the_rendering: false,
             frame_id: document_state.frame_id,
+            active_sandboxing_flags: Vec::new(),
             current_session_history_step: 0,
             session_history_entries: vec![SessionHistoryEntry {
                 step: 0,
@@ -2935,6 +2948,7 @@ impl UserAgentWorker {
         content_frame_id: FrameId,
         document_id: DocumentId,
         target_name: Option<String>,
+        active_sandboxing_flags: Vec<String>,
     ) -> Result<NavigableId, String> {
         // Step 1: Let parentNavigable be element's node navigable.
         // Note: Ran in content: the iframe element's node navigable, passed as
@@ -3032,20 +3046,19 @@ impl UserAgentWorker {
             false,
         )?;
 
-        self.state.navigables.insert(
+        let mut navigable = Self::initialize_the_navigable(
             traversable_id,
-            Self::initialize_the_navigable(
-                traversable_id,
-                NavigableDocumentState {
-                    document_id,
-                    target_name: target_name.clone(),
-                    browsing_context_id,
-                    event_loop_id: parent_event_loop_id,
-                    frame_id: Some(content_frame_id),
-                },
-                Some(parent_navigable_id),
-            ),
+            NavigableDocumentState {
+                document_id,
+                target_name: target_name.clone(),
+                browsing_context_id,
+                event_loop_id: parent_event_loop_id,
+                frame_id: Some(content_frame_id),
+            },
+            Some(parent_navigable_id),
         );
+        navigable.active_sandboxing_flags = active_sandboxing_flags;
+        self.state.navigables.insert(traversable_id, navigable);
         // Step 10: Let historyEntry be navigable's active session history entry.
         // Step 11: Let traversable be parentNavigable's traversable navigable.
         // Note: This codebase routes every navigable through the traversable
@@ -3992,6 +4005,7 @@ impl UserAgentWorker {
         );
         let result: Result<(), String> = (|| {
             let is_window_open = request.features_json.is_some();
+            let requested_sandboxing_flags = request.sandboxing_flags.clone();
 
             // Phase 1 — navigable creation, before navigation.
             // "create a new child navigable" / "create a new top-level
@@ -4018,6 +4032,7 @@ impl UserAgentWorker {
                         child_info.content_frame_id,
                         child_info.document_id,
                         child_info.target_name.clone(),
+                        requested_sandboxing_flags.clone().unwrap_or_default(),
                     )?;
                     // Window type for child navigables is "existing or none" because
                     // they are not top-level and don't require opener setup.
@@ -4065,6 +4080,11 @@ impl UserAgentWorker {
             }
 
             let traversable_id = self.traversable_id_for_navigable(navigable_id)?;
+            if let Some(sandboxing_flags) = requested_sandboxing_flags
+                && let Some(navigable) = self.state.navigables.get_mut(&traversable_id)
+            {
+                navigable.active_sandboxing_flags = sandboxing_flags;
+            }
             let navigation_id = request.navigation_id.unwrap_or_default();
             self.navigate(
                 navigable_id,
@@ -5603,7 +5623,7 @@ impl UserAgentWorker {
             content_type: response.content_type.clone(),
             body: String::from_utf8_lossy(&response.body).into_owned(),
         };
-        let (traversable_event_loop_id, parent_traversable_id) = self
+        let (traversable_event_loop_id, parent_traversable_id, sandboxing_flags) = self
             .state
             .navigables
             .get(&pending.traversable_id)
@@ -5611,9 +5631,10 @@ impl UserAgentWorker {
                 (
                     n.event_loop_id.unwrap_or_else(EventLoopId::new),
                     n.parent_navigable_id,
+                    n.active_sandboxing_flags.clone(),
                 )
             })
-            .unwrap_or((EventLoopId::new(), None));
+            .unwrap_or((EventLoopId::new(), None, Vec::new()));
         let top_level_traversable_id = self
             .state
             .top_level_traversable_id(pending.traversable_id)
@@ -5638,6 +5659,7 @@ impl UserAgentWorker {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts: self.user_scripts_for_navigable(pending.traversable_id),
+                sandboxing_flags,
             },
         ) {
             Ok(_) => {
