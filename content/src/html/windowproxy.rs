@@ -391,8 +391,9 @@ fn cross_origin_get(
     // symbols, and throws a "SecurityError" DOMException for every other
     // unlisted key, so an unlisted key returns undefined here without reading
     // the Window.  Every listed member has either a value or a getter:
-    // operation members are data properties, attribute members are accessors
-    // on the Window prototype, and their getters run with the proxy target as
+    // operation members are data properties whose value is wrapped to perform
+    // the operation on the proxy target, attribute members are accessors on
+    // the Window prototype, and their getters run with the proxy target as
     // `this` rather than with Receiver.
     if !is_cross_origin_window_property(key) {
         cross_origin_property_fallback(key, ec)?;
@@ -414,7 +415,11 @@ fn cross_origin_get(
         <Types as JsTypes>::value_from_object(proxy_target.clone()),
         prop_key,
     )?;
-    if let Some(wrapped) = wrap_callable_result(&result, receiver, ec) {
+    // Note: The wrapper calls the operation with the proxy target (the
+    // WindowProxy platform object) as `this`, so the member runs on O.  The
+    // caller's Receiver is the ECMAScript Proxy, not a platform object the
+    // bindings can resolve.
+    if let Some(wrapped) = wrap_callable_result(&result, proxy_target.clone(), ec) {
         return Ok(wrapped);
     }
     Ok(result)

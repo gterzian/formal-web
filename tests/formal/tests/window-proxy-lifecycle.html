@@ -97,8 +97,13 @@ async_test((t) => {
     if (crossOrigin) {
       // Remote shim: reading a member outside the cross-origin accessible
       // window property set throws, and the exposed members still resolve.
-      assert_equals(typeof w.postMessage, 'function', 'shim still exposes postMessage');
-      assert_equals(typeof w.close, 'function', 'shim exposes the cross-origin close member');
+      t.step(() => {
+        assert_equals(typeof w.postMessage, 'function', 'shim still exposes postMessage');
+        assert_equals(typeof w.close, 'function', 'shim exposes the cross-origin close member');
+        // Calling an exposed operation runs it on the target WindowProxy, so it
+        // must not throw the bindings' "receiver is not a WindowProxy" error.
+        w.postMessage('cross-origin ping', '*');
+      });
       t.done();
       return;
     }
