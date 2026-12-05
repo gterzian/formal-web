@@ -32,6 +32,7 @@ mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
 mod navigator;
+pub(crate) mod sandboxing;
 pub(crate) mod structured_data;
 pub(crate) mod timers;
 pub(crate) mod ui_events;
@@ -85,6 +86,7 @@ pub use location::Location;
 pub(crate) use location::LocationError;
 pub(crate) use message_event::{MessageEvent, MessageEventInit};
 pub(crate) use messageport::{MessageChannel, MessagePort};
+pub(crate) use sandboxing::SandboxingFlagSet;
 pub use window::Window;
 pub(crate) use window::window_computed_style_properties_for_element;
 pub(crate) use window::{PostMessageOptions, window_post_message_steps};
@@ -158,6 +160,7 @@ pub fn await_a_stable_state<F>(
 pub(crate) fn create_a_new_browsing_context_and_document(
     parent_engine: Option<&mut Engine>,
     creator_origin: Option<environment_settings_object::Origin>,
+    active_sandboxing_flag_set: SandboxingFlagSet,
     wiring: RealmWiring,
 ) -> Result<NewRealmDocument, String> {
     // Step 1: Let browsingContext be a new browsing context.
@@ -172,16 +175,19 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     //           virtual browsing context group ID.
     // Note: Step 1 runs in the user agent: `UserAgent::create_a_new_browsing_context_and_document`
     // allocates the browsing context and registers it in the browsing context
-    // group (`traversable_id` is its navigable id).  Steps 2-5 are not
-    // implemented: creation time and creator state are not tracked.
+    // group (`traversable_id` is its navigable id). Creation time, creator
+    // base URL and the virtual group id are not tracked; the creator origin
+    // is threaded through below.
     // Step 6: Let sandboxFlags be the result of determining the creation
     //         sandboxing flags given browsingContext and embedder.
-    // Note: Not implemented: no sandboxing flags are tracked.
+    // Note: The caller supplies the creation flags derived from the iframe or
+    // auxiliary-context policy. CSP-derived and embedder flags are not tracked.
     // Step 7: Let origin be the result of determining the origin given
     //         about:blank, sandboxFlags, and creatorOrigin.
     // Note: Implemented: the creator branch is threaded through as
     // `creator_origin` (the parent's origin for child navigables, the opener's
-    // origin for window.open popups); the sandbox branch is not implemented.
+    // origin for window.open popups), and the sandboxed-origin flag replaces
+    // it with a fresh opaque origin.
     // The inherited origin is what lets the initial about:blank Window be
     // reused for a same-origin first navigation (step 6 of
     // `initialise-the-document-object`).
@@ -239,8 +245,18 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // cross-origin isolated capability.
     // Note: Steps 11-12 and 14 are not implemented: top-level creation
     // URL/origin and load timing info are not tracked.
-    let (global_object, window, settings) =
-        create_a_new_realm(parent_engine, Rc::clone(&document), creator_origin, wiring)?;
+    let origin = if active_sandboxing_flag_set.forces_opaque_origin() {
+        Some(environment_settings_object::Origin::opaque())
+    } else {
+        creator_origin
+    };
+    let (global_object, window, settings) = create_a_new_realm(
+        parent_engine,
+        Rc::clone(&document),
+        origin,
+        active_sandboxing_flag_set,
+        wiring,
+    )?;
 
     // Step 16: Let iframeReferrerPolicy be the result of determining the iframe
     //          element referrer policy given embedder.
@@ -289,6 +305,7 @@ pub(crate) fn create_a_new_realm(
     parent_engine: Option<&mut Engine>,
     document: Rc<RefCell<BaseDocument>>,
     creator_origin: Option<environment_settings_object::Origin>,
+    active_sandboxing_flag_set: SandboxingFlagSet,
     wiring: RealmWiring,
 ) -> Result<(JsObject, Window, EnvironmentSettingsObject), String> {
     // Step 1: Perform InitializeHostDefinedRealm() with the provided
@@ -329,6 +346,7 @@ pub(crate) fn create_a_new_realm(
         document,
         Url::parse("about:blank").map_err(|error| error.to_string())?,
         creator_origin,
+        active_sandboxing_flag_set,
         Some(wiring),
     )?;
 
@@ -345,7 +363,8 @@ pub(crate) fn create_a_new_realm(
     Ok((global_object, window, settings))
 }
 
-/// <https://html.spec.whatwg.org/#navigate>
+/// Forward a navigation request to the user agent, which runs
+/// <https://html.spec.whatwg.org/#navigate> for the target navigable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn navigate(
     event_sender: &IpcSender<ContentEvent>,
@@ -360,6 +379,7 @@ pub(crate) fn navigate(
     new_traversable_info: Option<NewTraversableInfo>,
     new_child_navigable: Option<NewChildNavigableInfo>,
     srcdoc_html: Option<String>,
+    sandboxing_flags: Option<Vec<String>>,
 ) -> Result<(), String> {
     let request = NavigateRequest {
         navigation_id: Some(NavigationId::new()),
@@ -374,6 +394,7 @@ pub(crate) fn navigate(
         new_traversable_info,
         new_child_navigable,
         srcdoc_html,
+        sandboxing_flags,
     };
     event_sender
         .send(ContentEvent::NavigationRequested(request))

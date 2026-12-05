@@ -109,6 +109,7 @@ impl ActivationBehavior for HTMLAnchorElement {
             result.new_traversable_info,
             None,
             None,
+            None,
         )
         .map_err(|error| format!("failed to send hyperlink activation navigation request: {error}"))
     }

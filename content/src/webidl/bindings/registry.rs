@@ -1,11 +1,13 @@
 use std::any::TypeId;
 use std::collections::HashMap;
 
+use js_engine::gc::store_host_any_traced;
 use js_engine::{ExecutionContext, JsTypes, JsTypesWithRealm};
 
 use super::interface::WebIdlInterface;
 
 /// An entry in the interface registry.
+#[cfg_attr(feature = "boa", derive(boa_gc::Finalize, boa_gc::Trace))]
 pub(crate) struct InterfaceEntry<T: JsTypes> {
     pub(crate) prototype: T::JsObject,
     pub(crate) constructor: T::JsObject,
@@ -16,8 +18,9 @@ pub(crate) struct InterfaceEntry<T: JsTypes> {
 /// Registry of Web IDL interfaces.
 ///
 /// Generic over `T: JsTypes` so it can store engine-native object types.
-/// Stored in the EC's host-defined data store via `store_host_any`/
+/// Stored in the EC's host-defined data store via `store_host_any_traced`/
 /// `get_host_any`.
+#[cfg_attr(feature = "boa", derive(boa_gc::Finalize, boa_gc::Trace))]
 pub(crate) struct InterfaceRegistry<T: JsTypes> {
     map: HashMap<TypeId, InterfaceEntry<T>>,
 }
@@ -82,7 +85,7 @@ fn with_registry_mut<Ty: JsTypes + JsTypesWithRealm, R>(
         })
         .unwrap_or_else(|| InterfaceRegistry::<Ty>::new());
     let result = f(&mut registry);
-    ec.store_host_any(type_id, Box::new(registry));
+    store_host_any_traced(ec, type_id, registry);
     result
 }
 

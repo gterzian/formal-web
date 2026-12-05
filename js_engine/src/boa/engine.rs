@@ -2261,6 +2261,10 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     // ── Host-Defined Data Store (type-erased) ──────────────────────────
 
     fn store_host_any(&mut self, id: std::any::TypeId, value: Box<dyn std::any::Any>) {
+        let value = match value.downcast::<TraceableBox>() {
+            Ok(value) => *value,
+            Err(value) => TraceableBox::noop(value),
+        };
         let mut host_any_map = self
             .context
             .remove_data::<HostAnyMap>()
@@ -2273,12 +2277,12 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     fn get_host_any(&self, id: &std::any::TypeId) -> Option<&dyn std::any::Any> {
         self.context
             .get_data::<HostAnyMap>()
-            .and_then(|host_any_map| host_any_map.0.get(id).map(|boxed| boxed.as_ref()))
+            .and_then(|host_any_map| host_any_map.0.get(id).map(TraceableBox::as_any_ref))
     }
 
     fn remove_host_any(&mut self, id: &std::any::TypeId) -> Option<Box<dyn std::any::Any>> {
         let mut host_any_map = *self.context.remove_data::<HostAnyMap>()?;
-        let removed = host_any_map.0.remove(id);
+        let removed = host_any_map.0.remove(id).map(TraceableBox::into_any_box);
         if !host_any_map.0.is_empty() {
             self.context.insert_data(host_any_map);
         }
@@ -2587,6 +2591,11 @@ impl TraceableBox {
         &mut *self.inner
     }
 
+    /// Recover the type-erased data from this container.
+    pub fn into_any_box(self) -> Box<dyn std::any::Any> {
+        self.inner
+    }
+
     /// Call the stored trace function pointer.
     ///
     /// # Safety
@@ -2641,13 +2650,31 @@ impl boa_engine::JsData for TraceableBox {}
 pub struct NativeDataWrapper(pub TraceableBox);
 /// Type-erased storage wrapper for the host-defined data store.
 #[derive(Default)]
-struct HostAnyMap(std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any>>);
+struct HostAnyMap(std::collections::HashMap<std::any::TypeId, TraceableBox>);
 
 // SAFETY: The stored data is only accessed through type-safe downcasts.
 unsafe impl boa_gc::Trace for HostAnyMap {
-    unsafe fn trace(&self, _: &mut boa_gc::Tracer) {}
-    unsafe fn trace_non_roots(&self) {}
-    fn run_finalizer(&self) {}
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        for value in self.0.values() {
+            // SAFETY: TraceableBox preserves the concrete type's trace
+            // function with the value it was created for.
+            unsafe { value.trace(tracer) };
+        }
+    }
+
+    unsafe fn trace_non_roots(&self) {
+        for value in self.0.values() {
+            // SAFETY: TraceableBox preserves the concrete type's non-root
+            // trace function with the value it was created for.
+            unsafe { value.trace_non_roots() };
+        }
+    }
+
+    fn run_finalizer(&self) {
+        for value in self.0.values() {
+            value.run_finalizer();
+        }
+    }
 }
 impl boa_gc::Finalize for HostAnyMap {}
 

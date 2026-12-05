@@ -69,6 +69,11 @@ bindings layer (`content/src/js/bindings/`) calls into:
 | `constant.rs` | [#js-constants](https://webidl.spec.whatwg.org/#js-constants) |
 | `registry.rs` | domain registry (`InterfaceRegistry`, `register_in_host_defined`, `wire_prototype`) |
 
+`InterfaceRegistry` stores JavaScript constructors and prototypes in the
+execution context's host-defined data. Store registry values through
+`js_engine::gc::store_host_any_traced`; the raw `store_host_any` path is only
+for values with no JavaScript or other GC edges.
+
 ### Spec compliance gaps
 
 The infra implements the interface/attribute/operation/namespace creation

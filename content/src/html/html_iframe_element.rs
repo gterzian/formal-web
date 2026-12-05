@@ -4,7 +4,7 @@ use ipc_messages::content::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     rc::Rc,
 };
 
@@ -16,10 +16,19 @@ use js_engine::{ExecutionContext, gc_struct};
 use url::Url;
 
 use crate::{
-    ContentDocument, ContentProcess, NavigableContainerState, dom::event::EventTargetAccess,
-    dom::fire_event, html::HTMLElement, html::create_a_new_browsing_context_and_document,
-    html::document_providers::PaintDirty, html::environment_settings_object::RealmWiring,
-    html::navigate, js::Types, js::platform_objects::with_global_scope, webidl::Callback,
+    ContentDocument, ContentProcess, NavigableContainerState,
+    dom::event::EventTargetAccess,
+    dom::fire_event,
+    html::HTMLElement,
+    html::SandboxingFlagSet,
+    html::create_a_new_browsing_context_and_document,
+    html::document_providers::PaintDirty,
+    html::environment_settings_object::RealmWiring,
+    html::navigate,
+    html::sandboxing::{determine_the_creation_sandboxing_flags, parse_a_sandboxing_directive},
+    js::Types,
+    js::platform_objects::with_global_scope,
+    webidl::Callback,
 };
 
 /// <https://html.spec.whatwg.org/#htmliframeelement>
@@ -166,7 +175,7 @@ impl HTMLIFrameElement {
 }
 
 /// <https://html.spec.whatwg.org/multipage/urls-and-fetching.html#matches-about:blank>
-fn matches_about_blank(url: &Url) -> bool {
+pub(crate) fn matches_about_blank(url: &Url) -> bool {
     // Step 1: "A URL matches about:blank if its scheme is "about", its path
     //          contains a single string "blank", its username and password are
     //          the empty string, and its host is null."
@@ -245,6 +254,7 @@ fn navigate_an_iframe_or_frame(
     content_frame_id: FrameId,
     destination_url: &Url,
     srcdoc_html: Option<String>,
+    sandboxing_flags: SandboxingFlagSet,
 ) -> Result<(), String> {
     // Step 4: "Navigate element's content navigable to url using element's node document."
     // Note: Navigation is performed by sending a request to the user agent, which executes
@@ -266,6 +276,7 @@ fn navigate_an_iframe_or_frame(
         None,
         None,
         srcdoc_html,
+        Some(sandboxing_flags.wire_names()),
     )
 }
 
@@ -296,6 +307,7 @@ fn create_a_new_child_navigable(
     parent_navigable_id: NavigableId,
     parent_document_id: DocumentId,
     iframe_node_id: NodeId,
+    sandboxing_flag_set: SandboxingFlagSet,
 ) -> Result<(), String> {
     // Early return if this iframe already has a content navigable.
     if process
@@ -355,6 +367,7 @@ fn create_a_new_child_navigable(
         create_a_new_browsing_context_and_document(
             Some(parent_engine),
             parent_origin,
+            sandboxing_flag_set.clone(),
             RealmWiring {
                 source_navigable_id: content_navigable,
                 document_id: new_document_id,
@@ -430,6 +443,7 @@ fn create_a_new_child_navigable(
                 content_frame_id,
                 current_key: String::new(),
                 child_document_loaded: false,
+                sandboxing_flag_set: sandboxing_flag_set.clone(),
             },
         );
         // Register the iframe node -> content navigable mapping on the
@@ -489,6 +503,7 @@ fn create_a_new_child_navigable(
         None,
         Some(child_navigable_info),
         None,
+        Some(sandboxing_flag_set.wire_names()),
     )
 }
 
@@ -677,16 +692,24 @@ pub(crate) fn run_iframe_post_connection_steps(
     // Step 2: "If insertedNode has a sandbox attribute, then parse the sandboxing directive
     // given the attribute's value and insertedNode's iframe sandboxing flag set."
     // <https://html.spec.whatwg.org/#parse-a-sandboxing-directive>
-    if let Some(content_document) = process.documents.get(&parent_document_id) {
-        let document = content_document.document.borrow();
-        if let Some(node) = document.get_node(iframe_node_id)
-            && let Some(element) = node.element_data()
-            && let Some(sandbox_value) = element.attr(local_name!("sandbox"))
-        {
-            let _iframe_sandboxing_flag_set = parse_a_sandboxing_directive(sandbox_value);
-            // TODO: Persist the parsed sandboxing flag set on the iframe element/container.
-        }
-    }
+    let sandboxing_flag_set =
+        if let Some(content_document) = process.documents.get(&parent_document_id) {
+            let document = content_document.document.borrow();
+            let iframe_flags = if let Some(node) = document.get_node(iframe_node_id)
+                && let Some(element) = node.element_data()
+                && let Some(sandbox_value) = element.attr(local_name!("sandbox"))
+            {
+                parse_a_sandboxing_directive(sandbox_value)
+            } else {
+                SandboxingFlagSet::default()
+            };
+            determine_the_creation_sandboxing_flags(
+                iframe_flags,
+                &content_document.settings.active_sandboxing_flag_set,
+            )
+        } else {
+            SandboxingFlagSet::default()
+        };
     // Step 3: "Create a new child navigable for insertedNode."
     let parent_navigable_id = process
         .documents
@@ -698,6 +721,7 @@ pub(crate) fn run_iframe_post_connection_steps(
         parent_navigable_id,
         parent_document_id,
         iframe_node_id,
+        sandboxing_flag_set,
     )?;
     // Step 4: "Process the iframe attributes for insertedNode, with initialInsertion set to true."
     process_iframe_attributes(process, parent_document_id, iframe_node_id, true)
@@ -798,6 +822,41 @@ pub(crate) fn process_iframe_attributes(
     iframe_node_id: NodeId,
     initial_insertion: bool,
 ) -> Result<(), String> {
+    let sandboxing_flag_set = {
+        let Some(content_document) = process.documents.get(&parent_document_id) else {
+            return Ok(());
+        };
+        let document = content_document.document.borrow();
+        let iframe_flags = document
+            .get_node(iframe_node_id)
+            .and_then(|node| node.element_data())
+            .and_then(|element| element.attr(local_name!("sandbox")))
+            .map(parse_a_sandboxing_directive)
+            .unwrap_or_default();
+        determine_the_creation_sandboxing_flags(
+            iframe_flags,
+            &content_document.settings.active_sandboxing_flag_set,
+        )
+    };
+    if let Some(content_document) = process.documents.get_mut(&parent_document_id)
+        && let Some(state) = content_document
+            .navigable_container_states
+            .get_mut(&iframe_node_id)
+    {
+        state.sandboxing_flag_set = sandboxing_flag_set.clone();
+        if let Some(navigable_id) = state.content_navigable {
+            process
+                .event_sender
+                .send(ContentEvent::IframeSandboxingFlagsUpdated {
+                    navigable_id,
+                    sandboxing_flags: sandboxing_flag_set.wire_names(),
+                })
+                .map_err(|error| {
+                    format!("failed to send iframe sandboxing flag update: {error}")
+                })?;
+        }
+    }
+
     let Some(parent_traversable_id) = process
         .documents
         .get(&parent_document_id)
@@ -855,6 +914,7 @@ pub(crate) fn process_iframe_attributes(
             content_frame_id,
             &srcdoc_url,
             Some(srcdoc_html),
+            sandboxing_flag_set,
         );
     }
 
@@ -918,6 +978,7 @@ pub(crate) fn process_iframe_attributes(
         content_frame_id,
         &url,
         None,
+        sandboxing_flag_set,
     )
 }
 
@@ -955,7 +1016,9 @@ fn record_container_navigation_key(
     let content_navigable_id = previous_iframe_state
         .as_ref()
         .and_then(|state| state.content_navigable)?;
-    let content_frame_id = previous_iframe_state?.content_frame_id;
+    let previous_iframe_state = previous_iframe_state?;
+    let content_frame_id = previous_iframe_state.content_frame_id;
+    let sandboxing_flag_set = previous_iframe_state.sandboxing_flag_set;
     let content_document = process.documents.get_mut(&parent_document_id)?;
     content_document.navigable_container_states.insert(
         iframe_node_id,
@@ -964,22 +1027,8 @@ fn record_container_navigation_key(
             content_frame_id,
             current_key: desired_key,
             child_document_loaded: false,
+            sandboxing_flag_set,
         },
     );
     Some((content_navigable_id, content_frame_id))
-}
-
-/// <https://html.spec.whatwg.org/#parse-a-sandboxing-directive>
-fn parse_a_sandboxing_directive(input: &str) -> HashSet<String> {
-    // Step 1: "Split input on ASCII whitespace, to obtain tokens."
-    let tokens = input.split_ascii_whitespace();
-    // Step 2: "Let output be empty."
-    let mut output = HashSet::new();
-    // Step 3: "Add the following flags to output: ..."
-    // Note: The sandboxing flag set is not modeled; the output collects the
-    // tokens instead, and the parsed set is discarded by the caller.
-    for token in tokens {
-        output.insert(token.to_ascii_lowercase());
-    }
-    output
 }

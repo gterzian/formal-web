@@ -327,6 +327,7 @@ fn the_drain_clears_node_id_keyed_registries() {
                 content_frame_id: FrameId::new(),
                 current_key: String::new(),
                 child_document_loaded: false,
+                sandboxing_flag_set: crate::html::SandboxingFlagSet::default(),
             },
         );
 

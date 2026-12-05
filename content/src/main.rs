@@ -38,10 +38,11 @@ use crate::html::workers::dedicated_worker_agent::{
 };
 use crate::html::{
     EnvironmentSettingsObject, HTMLImageElement, HTMLVideoElement, JsHtmlParserProvider,
-    MessageEvent, PendingParserScript, Window, execute_parser_scripts, parse_html_into_document,
-    process_iframe_attributes, run_dom_post_connection_steps_for_document,
-    run_dom_removing_steps_for_document, run_iframe_load_event_steps_for_traversable,
-    run_iframe_post_connection_steps, run_iframe_removing_steps,
+    MessageEvent, PendingParserScript, SandboxingFlagSet, Window, execute_parser_scripts,
+    parse_html_into_document, process_iframe_attributes,
+    run_dom_post_connection_steps_for_document, run_dom_removing_steps_for_document,
+    run_iframe_load_event_steps_for_traversable, run_iframe_post_connection_steps,
+    run_iframe_removing_steps,
     structured_data::safe_passing_of_structured_data::{
         SerializeWithTransferResult, structured_deserialize_with_transfer,
     },
@@ -283,6 +284,8 @@ pub(crate) struct NavigableContainerState {
     /// held back and run after the parent's load completion, once its
     /// deferred parser scripts have executed.
     pub(crate) child_document_loaded: bool,
+    /// <https://html.spec.whatwg.org/#iframe-sandboxing-flag-set>
+    pub(crate) sandboxing_flag_set: SandboxingFlagSet,
 }
 
 struct PendingDocumentLoad {
@@ -668,6 +671,8 @@ impl ContentProcess {
         &mut self,
         document: Rc<RefCell<BaseDocument>>,
         creation_url: Url,
+        origin: SettingsOrigin,
+        active_sandboxing_flag_set: SandboxingFlagSet,
         traversable_id: NavigableId,
         document_id: DocumentId,
     ) -> Result<EnvironmentSettingsObject, String> {
@@ -677,7 +682,8 @@ impl ContentProcess {
             Some(&mut self.realm_parent),
             document,
             creation_url,
-            None,
+            Some(origin),
+            active_sandboxing_flag_set,
             Some(RealmWiring {
                 source_navigable_id: traversable_id,
                 document_id,
@@ -1218,16 +1224,18 @@ impl ContentProcess {
                 .get_mut(&document_id)
                 .ok_or_else(|| format!("unknown document id: {document_id}"))?;
 
-            for (script_idx, script) in pending_document_load.scripts.iter().enumerate() {
-                match script {
-                    DeferredScriptState::Inline { source }
-                    | DeferredScriptState::ExternalReady { source } => {
-                        if let Err(error) = content_document.settings.evaluate_script(source) {
-                            error!("[deferred eval #{script_idx}] content error: {error}");
+            if content_document.settings.scripts_allowed() {
+                for (script_idx, script) in pending_document_load.scripts.iter().enumerate() {
+                    match script {
+                        DeferredScriptState::Inline { source }
+                        | DeferredScriptState::ExternalReady { source } => {
+                            if let Err(error) = content_document.settings.evaluate_script(source) {
+                                error!("[deferred eval #{script_idx}] content error: {error}");
+                            }
                         }
+                        DeferredScriptState::ExternalPending { .. }
+                        | DeferredScriptState::ExternalFailed { .. } => {}
                     }
-                    DeferredScriptState::ExternalPending { .. }
-                    | DeferredScriptState::ExternalFailed { .. } => {}
                 }
             }
         }
@@ -1310,11 +1318,12 @@ impl ContentProcess {
         let viewport_state = self.document_viewport_state(traversable_id);
         let frame_id = frame_id.unwrap_or_default();
         let paint_dirty = Rc::new(PaintDirty::default());
+        let origin = SettingsOrigin::opaque();
         let (document_config, providers) = self.document_config(
             traversable_id,
             top_level_traversable_id,
             None,
-            String::from("null"),
+            origin.partition_key().to_owned(),
             Rc::clone(&paint_dirty),
             document_id,
         );
@@ -1322,6 +1331,8 @@ impl ContentProcess {
         let mut settings = self.create_environment_settings_object(
             Rc::clone(&document),
             Url::parse("about:blank").map_err(|error| error.to_string())?,
+            origin,
+            SandboxingFlagSet::default(),
             traversable_id,
             document_id,
         )?;
@@ -1409,7 +1420,9 @@ impl ContentProcess {
             .documents
             .get_mut(&document_id)
             .ok_or_else(|| format!("unknown document id: {document_id}"))?;
-        execute_parser_scripts(&mut content_document.settings, parser_scripts)?;
+        if content_document.settings.scripts_allowed() {
+            execute_parser_scripts(&mut content_document.settings, parser_scripts)?;
+        }
         Ok(())
     }
 
@@ -1422,6 +1435,7 @@ impl ContentProcess {
         top_level_traversable_id: NavigableId,
         final_url: &str,
         parent_traversable_id: Option<NavigableId>,
+        active_sandboxing_flag_set: SandboxingFlagSet,
     ) -> Result<
         (
             Rc<RefCell<BaseDocument>>,
@@ -1431,22 +1445,26 @@ impl ContentProcess {
         ),
         String,
     > {
-        // Step 1: "Let browsingContext be the result of obtaining a browsing context to use for
-        // a navigation response given navigationParams."
+        // Step 1: "Let unsafeNavigationStartTime be the unsafe shared current time."
+        // TODO: Not implemented.
+        // Step 2: "Let navigable be navigationParams's navigable."
+        // Note: The arguments identify the navigable.
+        // Step 3: "Let browsingContext be the result of obtaining a browsing context to use for a navigation response given navigationParams."
         // Note: Ran in the user agent: `UserAgent::initialise_the_document_object` resolved
         // the browsing context and, for cross-origin loads, moved the traversable to a new
         // event loop (a fresh content process).  This function runs in the process that
         // receives the CreateLoadedDocument command.
-        // Step 2: "Let permissionsPolicy be the result of creating a permissions policy from a
-        // response given navigationParams's navigable's container, navigationParams's origin,
-        // and navigationParams's response."
+        // Step 4: "Let permissionsPolicy be the result of creating a permissions policy from a response given navigable's container, navigationParams's origin, and navigationParams's response."
         // Note: Not implemented: permissions policy is not tracked.
-        // Step 3: "Let creationURL be navigationParams's response's URL."
-        // Step 4: "If navigationParams's request is non-null, then set creationURL to
-        // navigationParams's request's current URL."
+        // Step 5: "Let creationURL be navigationParams's response's URL."
+        // Step 6: "If navigationParams's request is non-null, then set creationURL to navigationParams's request's current URL."
         // Note: Redirect chains are collapsed by the fetch layer: `final_url` is the
         // response's final URL.
-        // Step 5: "Let window be null."
+        // Step 7: "Let fetchTimingInfo be null."
+        // TODO: Not implemented.
+        // Step 8: "If navigationParams's fetch controller is not null, then set fetchTimingInfo to the result of extracting the full timing info from navigationParams's fetch controller."
+        // TODO: Not implemented.
+        // Step 9: "Let window be null."
         // Navigation params: the destination origin and base URL.  They are
         // inputs to this algorithm (step 6 compares the origin with the active
         // document's, and step 9 builds the Document from it; the document's
@@ -1454,9 +1472,9 @@ impl ContentProcess {
         // `about:blank` or `about:srcdoc` document inherits the parent
         // document's origin and base URL; every other destination uses its
         // URL's origin and itself as the base URL.
-        // Note: When the parent document is not in this process (a cross-origin
-        // child navigating itself to `about:blank`), the inherited values are
-        // unavailable and the URL's opaque origin is used instead.
+        // Note: When the parent document is not in this process, a child
+        // navigating itself to an inherited-origin URL uses its active
+        // document's settings origin. A fresh URL origin is otherwise used.
         let parent_document = parent_traversable_id
             .and_then(|parent_id| {
                 self.active_documents_by_traversable
@@ -1464,31 +1482,47 @@ impl ContentProcess {
                     .copied()
             })
             .and_then(|parent_document_id| self.documents.get(&parent_document_id));
-        let creator_origin = parent_document
-            .filter(|_| is_creator_origin_url(final_url))
-            .map(|parent_document| {
-                let base_url = parent_document
-                    .providers
-                    .as_ref()
-                    .and_then(|providers| providers.base_url().map(Url::to_string))
-                    .unwrap_or_else(|| parent_document.settings.creation_url.to_string());
-                (
-                    Some(base_url),
-                    parent_document.settings.origin.serialized.clone(),
-                )
-            });
-        let (base_url, origin) = creator_origin.unwrap_or_else(|| {
-            (
-                Some(final_url.to_string()),
-                Url::parse(final_url)
-                    .map(|url| url.origin().unicode_serialization())
-                    .unwrap_or_else(|_| String::from("null")),
-            )
+        let active_document = self
+            .active_documents_by_traversable
+            .get(&traversable_id)
+            .copied()
+            .and_then(|document_id| self.documents.get(&document_id));
+        let creation_url = Url::parse(final_url).map_err(|error| error.to_string())?;
+        let inherited_origin = is_creator_origin_url(final_url).then(|| {
+            parent_document
+                .map(|document| document.settings.origin.clone())
+                .or_else(|| active_document.map(|document| document.settings.origin.clone()))
         });
+        let inherited_base_url = is_creator_origin_url(final_url).then(|| {
+            parent_document
+                .and_then(|document| {
+                    document
+                        .providers
+                        .as_ref()
+                        .and_then(|providers| providers.base_url().map(Url::to_string))
+                        .or_else(|| Some(document.settings.creation_url.to_string()))
+                })
+                .or_else(|| {
+                    active_document.map(|document| document.settings.creation_url.to_string())
+                })
+        });
+        let (base_url, mut origin) = match inherited_origin.flatten() {
+            Some(origin) => (
+                inherited_base_url
+                    .flatten()
+                    .or_else(|| Some(final_url.to_string())),
+                origin,
+            ),
+            None => (
+                Some(final_url.to_string()),
+                SettingsOrigin::from_url(&creation_url),
+            ),
+        };
+        if active_sandboxing_flag_set.forces_opaque_origin() {
+            origin = SettingsOrigin::opaque();
+        }
 
-        // Step 6: "If browsingContext's active document's is initial about:blank is true, and
-        // browsingContext's active document's origin is same origin-domain with
-        // navigationParams's origin, then set window to browsingContext's active window."
+        // Step 10: "If browsingContext's active document's is initial about:blank is true, and browsingContext's active document's origin is same origin-domain with navigationParams's origin, then set window to browsingContext's active window."
         // Note: Implemented here: when the traversable's active document is the initial
         // about:blank in this process and the destination is same-origin with it (the
         // same-origin-domain condition is approximated by a same-origin comparison —
@@ -1496,90 +1530,78 @@ impl ContentProcess {
         // realm/Window instead of a fresh one: `take_initial_about_blank_settings` moves the
         // initial about:blank document's settings object (realm/Window) out of
         // `self.documents`, and `repoint_document` re-points it at the new document.  The
-        // WindowProxy keeps its identity because the realm is unchanged; a cross-origin
-        // destination, or an opaque-origin initial about:blank (a fresh top-level tab with
-        // no creator), falls through to step 7 and gets a fresh realm as before.
+        // WindowProxy keeps its identity because the realm is unchanged; a
+        // cross-origin destination falls through to step 11 and gets a fresh
+        // realm.
         let reused_settings = self.take_initial_about_blank_settings(traversable_id, &origin);
-        // Step 7: "Otherwise:"
-        // Step 7.1: "Let oacHeader be the result of getting a structured field value given
-        // `Origin-Agent-Cluster` and "item" from navigationParams's response's header list."
-        // Step 7.2: "Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the
-        // boolean true; otherwise false."
-        // Step 7.3: "If navigationParams's reserved environment is a non-secure context, then
-        // set requestsOAC to false."
-        // Note: Steps 7.1-7.3 are not implemented: Origin-Agent-Cluster is not tracked.
-        // Step 7.4: "Let agent be the result of obtaining a similar-origin window agent given
-        // navigationParams's origin, browsingContext's group, and requestsOAC."
+        // Step 11: "Otherwise:"
+        // Step 11.1: "Let oacHeader be the result of getting a structured field value given `Origin-Agent-Cluster` and \"item\" from navigationParams's response's header list."
+        // Step 11.2: "Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the boolean true; otherwise false."
+        // Step 11.3: "If navigationParams's reserved environment is a non-secure context, then set requestsOAC to false."
+        // TODO: Steps 11.1-11.3 are not implemented: Origin-Agent-Cluster is not tracked.
+        // Step 11.4: "Let agent be the result of obtaining a similar-origin window agent given navigationParams's origin, browsingContext's group, and requestsOAC."
         // Note: Ran in the user agent: for same-process loads this event loop's agent is
         // reused; for cross-origin loads the traversable was moved to a fresh agent (new
         // content process) before CreateLoadedDocument was dispatched.
-        // Step 7.5: "Let realmExecutionContext be the result of creating a new realm given
-        // agent and the following customizations: For the global object, create a new Window
-        // object. For the global this binding, use browsingContext's WindowProxy object."
-        // Step 7.6: "Set window to the global object of realmExecutionContext's Realm
-        // component."
-        // Step 7.10: "Set up a window environment settings object with creationURL,
-        // realmExecutionContext, navigationParams's reserved environment, topLevelCreationURL,
-        // and topLevelOrigin."
-        // Note: Steps 7.5, 7.6 and 7.10 run together in
+        // Step 11.5: "Let realmExecutionContext be the result of creating a new realm given agent and the following customizations:"
+        // Step 11.6: "Set window to the global object of realmExecutionContext's Realm component."
+        // Step 11.7: "Let topLevelCreationURL be creationURL."
+        // Step 11.8: "Let topLevelOrigin be navigationParams's origin."
+        // Step 11.9: "If navigable's container is not null:"
+        // Step 11.9.1: "Let parentEnvironment be navigable's container's relevant settings object."
+        // Step 11.9.2: "Set topLevelCreationURL to parentEnvironment's top-level creation URL."
+        // Step 11.9.3: "Set topLevelOrigin to parentEnvironment's top-level origin."
+        // Step 11.10: "Set up a window environment settings object with creationURL, realmExecutionContext, navigationParams's reserved environment, topLevelCreationURL, and topLevelOrigin."
+        // Note: Steps 11.5, 11.6 and 11.10 run together in
         // `create_environment_settings_object`: it creates the realm, the Window and the
-        // environment settings object as one unit.  Steps 7.7-7.9 (top-level creation URL and
-        // origin) are not implemented.
-        // Step 8: "Let loadTimingInfo be a new document load timing info with its navigation
-        // start time set to navigationParams's response's timing info's start time."
+        // environment settings object as one unit. Steps 11.7-11.9 are not implemented.
+        // Step 12: "Let loadTimingInfo be a new document load timing info."
         // Note: Not implemented: load timing info is not tracked.
-        // Step 9: "Let document be a new Document, with: type type; content type contentType;
-        // origin navigationParams's origin; browsing context browsingContext; ..."
+        // Step 13: "Let document be a new Document, with"
         // Note: `BaseDocument::new` builds the domain Document; the Document properties
         // (origin, policy container, permissions policy, sandboxing flags, ...) are not
-        // implemented.
-        // Step 10: "Set window's associated Document to document."
+        // all implemented. The origin and active sandboxing flag set are represented
+        // by the environment settings object.
+        // Step 14: "Set window's associated Document to document."
         // Note: The settings object ties the domain Document to the realm; the platform
         // Document object is stored on the GlobalScope.
-        // Step 11: "Set document's internal ancestor origin objects list to the result of
-        // running the internal ancestor origin objects list creation steps given document and
-        // navigationParams's iframe element referrer policy."
-        // Step 12: "Set document's ancestor origins list to the result of running the
-        // ancestor origins list creation steps given document."
-        // Step 13: "Run CSP initialization for a Document given document."
-        // Step 14: "If navigationParams's request is non-null: ... Set document's referrer ..."
-        // Step 15: "If navigationParams's fetch controller is not null: ... Create the
-        // navigation timing entry ..."
-        // Step 16: "Create the navigation timing entry for document ..."
-        // Step 17: "If navigationParams's response has a `Refresh` header: ..."
-        // Step 18: "If navigationParams's commit early hints is not null, then call
-        // navigationParams's commit early hints with document."
-        // Step 19: "Process link headers given document, navigationParams's response, and
-        // "pre-media"."
-        // Step 20: "If navigationParams's navigable is a top-level traversable, then process
-        // the `Speculation-Rules` header given document and navigationParams's response."
-        // Step 21: "Potentially free deferred fetch quota for document."
-        // Note: Steps 11-21 are not implemented.
-        // Step 22: "Return document."
+        // Step 15: "If fetchTimingInfo is not null, then set loadTimingInfo's navigation start time to fetchTimingInfo's start time."
+        // Step 16: "Otherwise, set loadTimingInfo's navigation start time to the result of coarsening unsafeNavigationStartTime given window's relevant settings object's cross-origin isolated capability."
+        // Step 17: "Set document's internal ancestor origin objects list to the result of running the internal ancestor origin objects list creation steps given document and navigationParams's iframe element referrer policy."
+        // Step 18: "Set document's ancestor origins list to the result of running the ancestor origins list creation steps given document."
+        // Step 19: "Run CSP initialization for a Document given document."
+        // Step 20: "If navigationParams's request is non-null:"
+        // Step 21: "If fetchTimingInfo is not null:"
+        // Step 22: "Otherwise:"
+        // Step 23: "If navigationParams's response has a `Refresh` header:"
+        // Step 24: "If navigationParams's commit early hints is not null, then call navigationParams's commit early hints with document."
+        // Step 25: "Process link headers given document, navigationParams's response, and \"pre-media\"."
+        // Step 26: "If navigable is a top-level traversable, then process the `Speculation-Rules` header given document and navigationParams's response."
+        // Step 27: "Potentially free deferred fetch quota for document."
+        // TODO: Steps 15-27 are not implemented.
+        // Step 28: "Return document."
         // Note: The document and settings object are returned to the caller
         // (`create_loaded_document`), which continues navigate-html with the parse.
-        let creation_url = Url::parse(final_url).map_err(|error| error.to_string())?;
         let paint_dirty = Rc::new(PaintDirty::default());
         let (document_config, providers) = self.document_config(
             traversable_id,
             top_level_traversable_id,
             base_url,
-            origin.clone(),
+            origin.partition_key().to_owned(),
             Rc::clone(&paint_dirty),
             document_id,
         );
         let document = Rc::new(RefCell::new(BaseDocument::new(document_config)));
-        // Steps 7.5, 7.6 and 7.10 run in `create_environment_settings_object` for the
-        // otherwise branch; for the step-6 branch they already ran when the reused realm was
+        // Steps 11.5, 11.6 and 11.10 run in `create_environment_settings_object` for the
+        // otherwise branch; for the step-10 branch they already ran when the reused realm was
         // created, and `repoint_document` re-points that realm at the new document.
         let mut settings = match reused_settings {
             Some(mut reused) => {
                 reused.repoint_document(
                     Rc::clone(&document),
                     creation_url,
-                    SettingsOrigin {
-                        serialized: origin.clone(),
-                    },
+                    origin.clone(),
+                    active_sandboxing_flag_set.clone(),
                     document_id,
                 )?;
                 reused
@@ -1587,6 +1609,8 @@ impl ContentProcess {
             None => self.create_environment_settings_object(
                 Rc::clone(&document),
                 creation_url,
+                origin,
+                active_sandboxing_flag_set,
                 traversable_id,
                 document_id,
             )?,
@@ -1620,32 +1644,28 @@ impl ContentProcess {
         Ok((document, settings, paint_dirty, providers))
     }
 
-    /// <https://html.spec.whatwg.org/#initialise-the-document-object> — step 6
-    /// Returns the active document's settings object (realm/Window) when it can be reused
-    /// for the new document: the traversable's active document is the initial about:blank in
-    /// this process and the destination is same-origin with it.  The settings object is moved
-    /// out of `self.documents`; the caller re-points it at the new document (the old
-    /// document wrapper and its DOM are dropped).  The later DestroyDocument for the old
-    /// document becomes a no-op because it is no longer registered.
+    /// The step-10 branch of
+    /// <https://html.spec.whatwg.org/#initialise-the-document-object>: the
+    /// active document's settings object (realm/Window) is returned when the
+    /// active document is the initial `about:blank` and the destination
+    /// origin is same origin with it, so the new document reuses that realm.
     fn take_initial_about_blank_settings(
         &mut self,
         traversable_id: NavigableId,
-        destination_origin: &str,
+        destination_origin: &SettingsOrigin,
     ) -> Option<EnvironmentSettingsObject> {
         let active_document_id = *self.active_documents_by_traversable.get(&traversable_id)?;
         let (is_initial_about_blank, active_origin) = {
             let active_document = self.documents.get(&active_document_id)?;
             (
                 active_document.settings.creation_url.as_str() == "about:blank",
-                active_document.settings.origin.serialized.clone(),
+                active_document.settings.origin.clone(),
             )
         };
         if !is_initial_about_blank {
             return None;
         }
-        // Opaque origins are never same-origin: an opaque initial about:blank (no
-        // creator) is not reused.
-        if destination_origin == "null" || active_origin != destination_origin {
+        if !active_origin.same_origin(destination_origin) {
             return None;
         }
         self.documents
@@ -1664,6 +1684,7 @@ impl ContentProcess {
         parent_traversable_id: Option<NavigableId>,
         top_level_traversable_id: NavigableId,
         user_scripts: Vec<UserScript>,
+        sandboxing_flags: Vec<String>,
     ) -> Result<(), String> {
         let LoadedDocumentResponse {
             final_url,
@@ -1671,6 +1692,7 @@ impl ContentProcess {
             content_type: _,
             body,
         } = response;
+        let active_sandboxing_flag_set = SandboxingFlagSet::from_wire_names(&sandboxing_flags)?;
         let viewport_state = self.document_viewport_state(traversable_id);
         let frame_id = frame_id.unwrap_or_default();
         // This block continues <https://html.spec.whatwg.org/#navigate-html>.
@@ -1687,6 +1709,7 @@ impl ContentProcess {
                 top_level_traversable_id,
                 &final_url,
                 parent_traversable_id,
+                active_sandboxing_flag_set,
             )?;
 
         run_user_scripts(&mut settings, &user_scripts);
@@ -1711,10 +1734,14 @@ impl ContentProcess {
         // `continue_document_load` fires the load event and reports the commit
         // (ContentFinalizeNavigation) once resources and deferred scripts are ready.
 
-        let deferred_scripts = parser_scripts
-            .into_iter()
-            .map(Self::deferred_script_state)
-            .collect::<Vec<_>>();
+        let deferred_scripts = if settings.scripts_allowed() {
+            parser_scripts
+                .into_iter()
+                .map(Self::deferred_script_state)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
         self.documents.insert(
             document_id,
@@ -2306,6 +2333,10 @@ impl ContentProcess {
         //           ASTERISK character (*) and targetWindow's associated
         //           Document's origin is not same origin with targetOrigin,
         //           then return.
+        // Note: targetOrigin crosses the IPC boundary as a serialization, which
+        // loses an opaque origin's identity (every opaque origin serializes as
+        // "null"), so an opaque target is never same origin with it and the
+        // message is dropped.
         let target_document_id = *self
             .active_documents_by_traversable
             .get(&request.target_navigable_id)
@@ -2318,9 +2349,11 @@ impl ContentProcess {
         let target_origin = self
             .documents
             .get(&target_document_id)
-            .map(|document| document.settings.origin.serialized.clone())
+            .map(|document| document.settings.origin.clone())
             .ok_or_else(|| format!("postMessage: unknown target document {target_document_id}"))?;
-        if request.target_origin != "*" && request.target_origin != target_origin {
+        if request.target_origin != "*"
+            && (target_origin.is_opaque() || request.target_origin != target_origin.serialized)
+        {
             return Ok(());
         }
 
@@ -5220,6 +5253,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts,
+                sandboxing_flags,
             } => {
                 self.create_loaded_document(
                     traversable_id,
@@ -5229,6 +5263,7 @@ impl ContentProcess {
                     parent_traversable_id,
                     top_level_traversable_id,
                     user_scripts,
+                    sandboxing_flags,
                 )?;
                 Ok(true)
             }

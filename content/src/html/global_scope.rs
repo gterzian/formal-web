@@ -8,8 +8,8 @@ use std::{
 
 use super::windowproxy::{WindowProxy, WindowProxyBacking, same_content_process_backing};
 use super::{
-    ChannelMessaging, Window, create_a_new_browsing_context_and_document,
-    environment_settings_object::EnvironmentSettingsObject,
+    ChannelMessaging, SandboxingFlagSet, Window, create_a_new_browsing_context_and_document,
+    environment_settings_object::{EnvironmentSettingsObject, Origin},
 };
 
 use super::timers::TimerRealm;
@@ -430,12 +430,16 @@ pub struct GlobalScope {
     creation_url: Rc<RefCell<Option<url::Url>>>,
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
-    /// The serialized origin of this global's environment settings object.
+    /// The structured origin of this global's environment settings object.
     /// For an about:blank document this is the inherited creator origin (the
     /// URL's own origin is opaque), so origin comparisons must read this, not
     /// the creation URL.
     #[ignore_trace]
-    origin: Rc<RefCell<Option<String>>>,
+    origin: Rc<RefCell<Option<Origin>>>,
+
+    /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+    #[ignore_trace]
+    active_sandboxing_flag_set: Rc<RefCell<SandboxingFlagSet>>,
 
     /// Consolidated wasm state (pending requests, resolvers, counter).
     #[cfg(all(boa_backend, feature = "wasm"))]
@@ -491,6 +495,7 @@ impl GlobalScope {
 
             creation_url: Rc::new(RefCell::new(None)),
             origin: Rc::new(RefCell::new(None)),
+            active_sandboxing_flag_set: Rc::new(RefCell::new(SandboxingFlagSet::default())),
             #[cfg(all(boa_backend, feature = "wasm"))]
             wasm_state: Some(crate::wasm::WasmState::new(ec)),
         }
@@ -536,7 +541,7 @@ impl GlobalScope {
         document_object: JsObject,
         document_id: DocumentId,
         creation_url: url::Url,
-        origin: String,
+        origin: Origin,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
         *self.document.borrow_mut() = document;
@@ -1492,13 +1497,7 @@ impl GlobalScope {
         // Note: The about:blank document inherits the opener's origin (the creator
         // origin of this window.open), so the initial about:blank Window can be reused for
         // a later same-origin navigation (step 6 of `initialise-the-document-object`).
-        let creator_origin = self
-            .creation_url()
-            .map(|url| url.origin())
-            .filter(|origin| !matches!(origin, url::Origin::Opaque(_)))
-            .map(|origin| super::environment_settings_object::Origin {
-                serialized: origin.unicode_serialization(),
-            });
+        let creator_origin = self.origin();
         // Step 4: Let browsingContext and document be the result of creating a
         // new browsing context and document with opener's active document, null,
         // and group.
@@ -1511,9 +1510,22 @@ impl GlobalScope {
         // and the opener relationship is set by
         // `setup_opener_for_window_open` (see
         // `UserAgent::create_a_new_top_level_traversable`).
+        // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
+        // Note: The popup sandboxing flag set is what the initial about:blank
+        // document is created with, and it reaches the user agent with the
+        // navigation request so the new traversable carries it for its later
+        // navigations.
+        let active_sandboxing_flag_set = self.active_sandboxing_flag_set();
+        let active_sandboxing_flag_set =
+            if active_sandboxing_flag_set.propagates_to_auxiliary_contexts() {
+                active_sandboxing_flag_set
+            } else {
+                SandboxingFlagSet::default()
+            };
         create_a_new_browsing_context_and_document(
             parent_engine,
             creator_origin,
+            active_sandboxing_flag_set,
             RealmWiring {
                 source_navigable_id: new_traversable_id,
                 document_id: new_document_id,
@@ -1858,13 +1870,23 @@ impl GlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
-    pub(crate) fn set_origin(&self, serialized: String) {
-        self.origin.borrow_mut().replace(serialized);
+    pub(crate) fn set_origin(&self, origin: Origin) {
+        self.origin.borrow_mut().replace(origin);
     }
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
-    pub(crate) fn origin(&self) -> Option<String> {
+    pub(crate) fn origin(&self) -> Option<Origin> {
         self.origin.borrow().clone()
+    }
+
+    /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+    pub(crate) fn set_active_sandboxing_flag_set(&self, flags: SandboxingFlagSet) {
+        self.active_sandboxing_flag_set.replace(flags);
+    }
+
+    /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+    pub(crate) fn active_sandboxing_flag_set(&self) -> SandboxingFlagSet {
+        self.active_sandboxing_flag_set.borrow().clone()
     }
 
     /// Set the shared canvas registry that both GlobalScope and

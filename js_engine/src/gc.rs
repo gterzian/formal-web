@@ -743,6 +743,34 @@ pub fn make_strong_traced<T: Trace>(value: &mut T, ec: &mut dyn ExecutionContext
 #[cfg(feature = "boa")]
 pub fn make_strong_traced<T: Trace>(_value: &mut T, _ec: &mut dyn ExecutionContext<BoaTypes>) {}
 
+/// Store host-defined data whose values participate in the engine's
+/// reachability graph.
+#[cfg(feature = "v8")]
+pub fn store_host_any_traced<Ty, D>(
+    ec: &mut dyn ExecutionContext<Ty>,
+    id: std::any::TypeId,
+    data: D,
+) where
+    Ty: JsTypes + JsTypesWithRealm,
+    D: 'static,
+{
+    ec.store_host_any(id, Box::new(data));
+}
+
+/// Store host-defined data whose values participate in the engine's
+/// reachability graph.
+#[cfg(feature = "boa")]
+pub fn store_host_any_traced<Ty, D>(
+    ec: &mut dyn ExecutionContext<Ty>,
+    id: std::any::TypeId,
+    data: D,
+) where
+    Ty: JsTypes + JsTypesWithRealm,
+    D: 'static + Trace,
+{
+    ec.store_host_any(id, Box::new(crate::boa::TraceableBox::new(data)));
+}
+
 /// Construct a [`GcCell`] with the given value.
 ///
 /// The execution context supplies the engine access required for allocation

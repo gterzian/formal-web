@@ -110,6 +110,7 @@ impl WebviewProvider {
                     new_traversable_info: None,
                     new_child_navigable: None,
                     srcdoc_html: None,
+                    sandboxing_flags: None,
                 })
             }
             // A webview created here was not asked for by name, so it

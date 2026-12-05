@@ -1,7 +1,9 @@
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 
 use crate::dom::DOMException;
+use crate::html::environment_settings_object::Origin;
 use crate::html::{Location, LocationError};
+use crate::js::platform_objects::with_global_scope;
 
 use super::hyperlink_element_utils::document_creation_url;
 
@@ -12,7 +14,7 @@ struct EntrySettingsObject {
     /// <https://html.spec.whatwg.org/#api-base-url>
     api_base_url: url::Url,
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
-    origin: String,
+    origin: Origin,
 }
 
 use crate::webidl::bindings::{
@@ -244,7 +246,10 @@ fn entry_settings_object(
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<EntrySettingsObject, crate::js::Types> {
     let api_base_url = document_creation_url(ec)?;
-    let origin = api_base_url.origin().unicode_serialization();
+    let missing_origin = ec.new_type_error("entry settings object has no origin");
+    let origin = with_global_scope(ec, |global_scope, _| {
+        global_scope.origin().ok_or(missing_origin)
+    })?;
     Ok(EntrySettingsObject {
         api_base_url,
         origin,

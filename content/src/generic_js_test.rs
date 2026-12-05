@@ -28,7 +28,7 @@
 use std::slice::from_ref;
 
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
-use js_engine::gc::GcRootHandle;
+use js_engine::gc::{GcRootHandle, store_host_any_traced};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
@@ -50,6 +50,11 @@ pub(crate) struct TestWidget {
     visible: bool,
     count: u32,
     on_change: Option<GcRootHandle<TestTypes>>,
+}
+
+#[gc_struct]
+struct TracedHostData {
+    object: JsObject,
 }
 
 impl TestWidget {
@@ -2024,6 +2029,45 @@ mod tests {
     }
 
     #[test]
+    fn traced_host_data_keeps_js_objects_alive_across_collection() {
+        let mut engine = setup();
+        let object = create_widget(
+            TestWidget {
+                title: "host-rooted".into(),
+                visible: true,
+                count: 11,
+                on_change: None,
+            },
+            &mut engine,
+        );
+        let type_id = std::any::TypeId::of::<TracedHostData>();
+        store_host_any_traced(
+            &mut engine,
+            type_id,
+            TracedHostData {
+                object: object.clone(),
+            },
+        );
+        drop(object);
+
+        engine.gc();
+
+        let stored_object = engine
+            .get_host_any(&type_id)
+            .and_then(|value| value.downcast_ref::<TracedHostData>())
+            .map(|data| data.object.clone())
+            .expect("the host-defined JS object must survive collection");
+        let title = engine
+            .with_object_any(&stored_object)
+            .and_then(|data| {
+                data.downcast_ref::<TestWidget>()
+                    .map(|widget| widget.title.clone())
+            })
+            .expect("the traced host object must remain downcastable");
+        assert_eq!(title, "host-rooted");
+    }
+
+    #[test]
     fn enqueue_job_and_microtask_checkpoint_run_deferred_work() {
         let mut engine = setup();
         let counter = Arc::new(AtomicUsize::new(0));
@@ -3125,7 +3169,7 @@ mod tests {
         let obj = create_widget(widget, &mut engine);
 
         let slot_type_id = std::any::TypeId::of::<crate::js::platform_objects::GlobalObjectSlot>();
-        engine.store_host_any(slot_type_id, Box::new(obj.clone()));
+        store_host_any_traced(&mut engine, slot_type_id, obj.clone());
 
         // Retrieve the JsObject from host_any and downcast through with_object_any.
         let stored_obj = engine

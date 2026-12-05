@@ -6,10 +6,11 @@ use ipc::IpcSender;
 use ipc_messages::content::{
     DocumentId, Event as ContentEvent, NavigableId, WindowTimerKey, WorkerId,
 };
-use url::Url;
+use url::{Origin as UrlOrigin, Url};
+use uuid::Uuid;
 
 use crate::html::event_loop::EventLoopTaskSources;
-use crate::html::{TimerHandler, Window};
+use crate::html::{SandboxingFlagSet, TimerHandler, Window};
 use crate::js::bindings::dom::document::create_document_platform_object;
 use crate::js::build_context::{build_context, build_realm};
 use crate::js::platform_objects::{with_global_scope, with_worker_global_scope};
@@ -34,10 +35,65 @@ fn log_timer_debug(message: impl AsRef<str>) {
 }
 
 /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Origin {
     /// <https://html.spec.whatwg.org/#ascii-serialisation-of-an-origin>
     pub serialized: String,
+    identity: UrlOrigin,
+    partition_key: String,
+}
+
+impl Origin {
+    /// <https://html.spec.whatwg.org/#concept-origin>
+    pub(crate) fn from_url(url: &Url) -> Self {
+        Self::from_url_origin(url.origin())
+    }
+
+    /// Build a settings-object origin from a URL origin, keeping its identity
+    /// (so two opaque origins stay distinguishable) and its serialization.
+    pub(crate) fn from_url_origin(identity: UrlOrigin) -> Self {
+        let serialized = identity.unicode_serialization();
+        let partition_key = if matches!(identity, UrlOrigin::Opaque(_)) {
+            format!("opaque:{}", Uuid::new_v4())
+        } else {
+            serialized.clone()
+        };
+        Self {
+            serialized,
+            identity,
+            partition_key,
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#concept-origin-opaque>
+    pub(crate) fn opaque() -> Self {
+        Self::from_url_origin(UrlOrigin::new_opaque())
+    }
+
+    /// <https://html.spec.whatwg.org/#same-origin>
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        // Step 1: "If A and B are the same opaque origin, then return true."
+        // Step 2: "If A and B are both tuple origins, their schemes and ports
+        //           are identical, and their hosts are equal, then return
+        //           true."
+        // Step 3: "Return false."
+        // Note: `url::Origin`'s equality is this comparison: an opaque origin
+        // equals only itself (its identity), a tuple origin equals a tuple
+        // origin with the same scheme, host, and port.
+        self.identity == other.identity
+    }
+
+    /// <https://html.spec.whatwg.org/#concept-origin-opaque>
+    pub(crate) fn is_opaque(&self) -> bool {
+        matches!(self.identity, UrlOrigin::Opaque(_))
+    }
+
+    /// The resource partition key: the serialization, except that every opaque
+    /// origin gets its own identifier so opaque-origin documents never share a
+    /// subresource partition.
+    pub(crate) fn partition_key(&self) -> &str {
+        &self.partition_key
+    }
 }
 
 /// <https://html.spec.whatwg.org/#concept-referrer-policy>
@@ -84,6 +140,9 @@ pub struct EnvironmentSettingsObject {
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
     pub origin: Origin,
 
+    /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+    pub(crate) active_sandboxing_flag_set: SandboxingFlagSet,
+
     /// <https://html.spec.whatwg.org/#concept-environment-creation-url>
     pub creation_url: Url,
 
@@ -103,7 +162,14 @@ impl EnvironmentSettingsObject {
         document: Rc<RefCell<BaseDocument>>,
         creation_url: Url,
     ) -> Result<Self, String> {
-        Self::new_in_realm(None, document, creation_url, None, None)
+        Self::new_in_realm(
+            None,
+            document,
+            creation_url,
+            None,
+            SandboxingFlagSet::default(),
+            None,
+        )
     }
 
     /// Like `new`, but creates the realm within an existing engine (sharing
@@ -113,6 +179,7 @@ impl EnvironmentSettingsObject {
         document: Rc<RefCell<BaseDocument>>,
         creation_url: Url,
         creator_origin: Option<Origin>,
+        active_sandboxing_flag_set: SandboxingFlagSet,
         wiring: Option<RealmWiring>,
     ) -> Result<Self, String> {
         // Build the engine (fresh or child realm).
@@ -142,11 +209,10 @@ impl EnvironmentSettingsObject {
         // The settings-object origin, not the creation URL's origin: an
         // about:blank document inherits its creator's origin, and a URL that
         // matches about:blank has an opaque origin of its own.
-        let origin = creator_origin.unwrap_or_else(|| Origin {
-            serialized: creation_url.origin().unicode_serialization(),
-        });
+        let origin = creator_origin.unwrap_or_else(|| Origin::from_url(&creation_url));
         with_global_scope(&mut engine, |global_scope, _ec| {
-            global_scope.set_origin(origin.serialized.clone());
+            global_scope.set_origin(origin.clone());
+            global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set.clone());
             Ok(())
         })
         .map_err(|error| {
@@ -220,6 +286,7 @@ impl EnvironmentSettingsObject {
             realm_execution_context: engine,
             document,
             origin,
+            active_sandboxing_flag_set,
             creation_url,
             referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
             time_origin: Instant::now(),
@@ -312,11 +379,10 @@ impl EnvironmentSettingsObject {
                     .unwrap_or_else(|_| "unknown error".to_string())
             })?;
 
-        let origin = Origin {
-            serialized: creation_url.origin().unicode_serialization(),
-        };
+        let origin = Origin::from_url(&creation_url);
         with_global_scope(&mut engine, |global_scope, _ec| {
-            global_scope.set_origin(origin.serialized.clone());
+            global_scope.set_origin(origin.clone());
+            global_scope.set_active_sandboxing_flag_set(SandboxingFlagSet::default());
             Ok(())
         })
         .map_err(|error| {
@@ -330,6 +396,7 @@ impl EnvironmentSettingsObject {
                 realm_execution_context: engine,
                 document: platform_document,
                 origin,
+                active_sandboxing_flag_set: SandboxingFlagSet::default(),
                 creation_url,
                 referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
                 time_origin: Instant::now(),
@@ -353,6 +420,7 @@ impl EnvironmentSettingsObject {
         document: Rc<RefCell<BaseDocument>>,
         creation_url: Url,
         origin: Origin,
+        active_sandboxing_flag_set: SandboxingFlagSet,
         document_id: DocumentId,
     ) -> Result<(), String> {
         // The platform Document object is created in the reused realm; its JS handle replaces
@@ -369,9 +437,10 @@ impl EnvironmentSettingsObject {
                 document_object,
                 document_id,
                 creation_url.clone(),
-                origin.serialized.clone(),
+                origin.clone(),
                 ec,
             );
+            global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set.clone());
             Ok(())
         })
         .map_err(|error| {
@@ -384,6 +453,7 @@ impl EnvironmentSettingsObject {
             .map_err(|error| format!("failed to re-install document property: {:?}", error))?;
         self.document = platform_document;
         self.origin = origin;
+        self.active_sandboxing_flag_set = active_sandboxing_flag_set;
         self.creation_url = creation_url;
         Ok(())
     }
@@ -405,6 +475,11 @@ impl EnvironmentSettingsObject {
             Ok(())
         })
         .map_err(|error| self.error_to_string(error))
+    }
+
+    /// <https://html.spec.whatwg.org/#sandboxed-scripts-browsing-context-flag>
+    pub(crate) fn scripts_allowed(&self) -> bool {
+        self.active_sandboxing_flag_set.allows_scripts()
     }
 
     pub fn evaluate_script(&mut self, source: &str) -> Result<(), String> {
@@ -680,5 +755,25 @@ impl js_engine::EcmascriptHost<crate::js::Types> for EnvironmentSettingsObject {
 
     fn js_string_from_utf16(&self, units: &[u16]) -> JsString {
         self.realm_execution_context.js_string_from_utf16(units)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Origin;
+    use url::Url;
+
+    #[test]
+    fn distinct_opaque_origins_compare_unequal() {
+        let first =
+            Origin::from_url(&Url::parse("data:text/plain,first").expect("data URL must parse"));
+        let second =
+            Origin::from_url(&Url::parse("data:text/plain,second").expect("data URL must parse"));
+
+        assert_eq!(first.serialized, "null");
+        assert_eq!(second.serialized, "null");
+        assert_ne!(first.partition_key(), second.partition_key());
+        assert!(!first.same_origin(&second));
+        assert!(first.same_origin(&first.clone()));
     }
 }

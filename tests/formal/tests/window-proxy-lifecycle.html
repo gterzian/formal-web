@@ -85,9 +85,18 @@ async_test((t) => {
     setTimeout(navigateAndPoll, 100);
   }
   function poll() {
-    if (w.document === null) {
-      // Remote shim: the cross-origin member set is exposed and postMessage
-      // still routes through the user agent.
+    let crossOrigin = false;
+    try {
+      w.document;
+    } catch (error) {
+      crossOrigin = true;
+      t.step(() => {
+        assert_equals(error.name, 'SecurityError', 'reading the target document throws a SecurityError');
+      });
+    }
+    if (crossOrigin) {
+      // Remote shim: reading a member outside the cross-origin accessible
+      // window property set throws, and the exposed members still resolve.
       assert_equals(typeof w.postMessage, 'function', 'shim still exposes postMessage');
       assert_equals(typeof w.close, 'function', 'shim exposes the cross-origin close member');
       t.done();
