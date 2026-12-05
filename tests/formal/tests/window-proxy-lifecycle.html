@@ -85,11 +85,25 @@ async_test((t) => {
     setTimeout(navigateAndPoll, 100);
   }
   function poll() {
-    if (w.document === null) {
-      // Remote shim: the cross-origin member set is exposed and postMessage
-      // still routes through the user agent.
-      assert_equals(typeof w.postMessage, 'function', 'shim still exposes postMessage');
-      assert_equals(typeof w.close, 'function', 'shim exposes the cross-origin close member');
+    let crossOrigin = false;
+    try {
+      w.document;
+    } catch (error) {
+      crossOrigin = true;
+      t.step(() => {
+        assert_equals(error.name, 'SecurityError', 'reading the target document throws a SecurityError');
+      });
+    }
+    if (crossOrigin) {
+      // Remote shim: reading a member outside the cross-origin accessible
+      // window property set throws, and the exposed members still resolve.
+      t.step(() => {
+        assert_equals(typeof w.postMessage, 'function', 'shim still exposes postMessage');
+        assert_equals(typeof w.close, 'function', 'shim exposes the cross-origin close member');
+        // Calling an exposed operation runs it on the target WindowProxy, so it
+        // must not throw the bindings' "receiver is not a WindowProxy" error.
+        w.postMessage('cross-origin ping', '*');
+      });
       t.done();
       return;
     }

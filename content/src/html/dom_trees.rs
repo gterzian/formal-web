@@ -72,6 +72,7 @@ impl MutationHooks for DocumentProviders {
             // are re-applied there.
             let relevant = namespace.is_empty()
                 && (local_name == "srcdoc"
+                    || local_name == "sandbox"
                     || (local_name == "src" && element.attr(local_name!("srcdoc")).is_none()));
             if relevant {
                 self.record_iframe_attribute_change_steps(node_id);

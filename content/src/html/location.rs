@@ -6,6 +6,8 @@ use url::{Host, Url};
 
 use js_engine::gc_struct;
 
+use super::environment_settings_object::Origin;
+
 /// <https://html.spec.whatwg.org/#location>
 #[gc_struct]
 pub struct Location {
@@ -18,7 +20,7 @@ pub struct Location {
 
     /// <https://html.spec.whatwg.org/#relevant-document>
     #[ignore_trace]
-    relevant_document_origin: Option<String>,
+    relevant_document_origin: Option<Origin>,
 
     /// <https://html.spec.whatwg.org/#concept-navigable>
     #[ignore_trace]
@@ -42,13 +44,16 @@ enum NavigationHistoryBehavior {
 }
 
 impl Location {
+    /// Create a Location object: its URL, its relevant Document's origin, and
+    /// the navigable and event sender that Location-object navigations go to.
     pub(crate) fn new(
         url: Url,
+        relevant_document_origin: Option<Origin>,
         source_navigable_id: Option<NavigableId>,
         event_sender: Option<IpcSender<ContentEvent>>,
     ) -> Self {
         Self {
-            relevant_document_origin: Some(url.origin().unicode_serialization()),
+            relevant_document_origin,
             url,
             source_navigable_id,
             event_sender,
@@ -56,7 +61,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-href>
-    pub(crate) fn href(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn href(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -67,18 +72,24 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-origin>
-    pub(crate) fn origin(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn origin(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
         self.ensure_same_origin_domain(entry_settings_origin)?;
 
         // Step 2: "Return the serialization of this's url's origin."
-        Ok(self.url.origin().unicode_serialization())
+        // Note: The relevant document's structured origin preserves an
+        // inherited origin for an about:blank or about:srcdoc URL.
+        Ok(self
+            .relevant_document_origin
+            .as_ref()
+            .map(|origin| origin.serialized.clone())
+            .unwrap_or_else(|| self.url.origin().unicode_serialization()))
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-protocol>
-    pub(crate) fn protocol(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn protocol(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -89,7 +100,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-host>
-    pub(crate) fn host(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn host(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -116,7 +127,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-hostname>
-    pub(crate) fn hostname(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn hostname(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -132,7 +143,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-port>
-    pub(crate) fn port(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn port(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -148,7 +159,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-pathname>
-    pub(crate) fn pathname(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn pathname(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -159,7 +170,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-search>
-    pub(crate) fn search(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn search(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -179,7 +190,7 @@ impl Location {
     }
 
     /// <https://html.spec.whatwg.org/#dom-location-hash>
-    pub(crate) fn hash(&self, entry_settings_origin: &str) -> Result<String, LocationError> {
+    pub(crate) fn hash(&self, entry_settings_origin: &Origin) -> Result<String, LocationError> {
         // Step 1: "If this's relevant Document is non-null and its origin is not same
         // origin-domain with the entry settings object's origin, then throw a SecurityError
         // DOMException."
@@ -223,7 +234,7 @@ impl Location {
     pub(crate) fn set_protocol_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -258,7 +269,7 @@ impl Location {
     pub(crate) fn set_host_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -288,7 +299,7 @@ impl Location {
     pub(crate) fn set_hostname_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -318,7 +329,7 @@ impl Location {
     pub(crate) fn set_port_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -356,7 +367,7 @@ impl Location {
     pub(crate) fn set_pathname_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -390,7 +401,7 @@ impl Location {
     pub(crate) fn set_search_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -427,7 +438,7 @@ impl Location {
     pub(crate) fn set_hash_with_origin(
         &self,
         value: &str,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -468,7 +479,7 @@ impl Location {
         &self,
         url: &str,
         entry_settings_base_url: &Url,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "If this's relevant Document is null, then return."
         if self.relevant_document_is_null() {
@@ -513,7 +524,7 @@ impl Location {
     /// <https://html.spec.whatwg.org/#dom-location-reload>
     pub(crate) fn reload_with_origin(
         &self,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<(), LocationError> {
         // Step 1: "Let document be this's relevant Document."
         // Note: The model carries relevant document presence as `relevant_document_origin`.
@@ -533,7 +544,7 @@ impl Location {
     /// <https://html.spec.whatwg.org/#dom-location-ancestororigins>
     pub(crate) fn ancestor_origins_with_origin(
         &self,
-        entry_settings_origin: &str,
+        entry_settings_origin: &Origin,
     ) -> Result<Vec<String>, LocationError> {
         // Step 1: "If this's relevant Document is null, then return this's empty DOMStringList."
         if self.relevant_document_is_null() {
@@ -595,6 +606,7 @@ impl Location {
             None,
             None,
             None,
+            None,
         )
         .map_err(|error| {
             LocationError::NotSupported(format!(
@@ -623,14 +635,18 @@ impl Location {
         self.relevant_document_origin.is_none()
     }
 
-    fn ensure_same_origin_domain(&self, entry_settings_origin: &str) -> Result<(), LocationError> {
-        let Some(relevant_document_origin) = self.relevant_document_origin.as_deref() else {
+    /// <https://html.spec.whatwg.org/#same-origin-domain>
+    fn ensure_same_origin_domain(
+        &self,
+        entry_settings_origin: &Origin,
+    ) -> Result<(), LocationError> {
+        let Some(relevant_document_origin) = self.relevant_document_origin.as_ref() else {
             return Ok(());
         };
 
-        // Note: The model approximates same origin-domain by matching serialized origins because
-        // document.domain relaxation is not yet represented in this implementation.
-        if relevant_document_origin != entry_settings_origin {
+        // Note: document.domain relaxation is not represented in this
+        // implementation, so structured same-origin equality is used.
+        if !relevant_document_origin.same_origin(entry_settings_origin) {
             return Err(LocationError::Security);
         }
 
@@ -731,4 +747,29 @@ fn split_host_and_port(input: &str) -> Option<HostPortInput<'_>> {
         host: value,
         port: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Location, LocationError};
+    use crate::html::environment_settings_object::Origin;
+    use url::Url;
+
+    #[test]
+    fn distinct_opaque_location_origins_are_not_same_origin() {
+        let document_origin = Origin::opaque();
+        let entry_origin = Origin::opaque();
+        let location = Location::new(
+            Url::parse("data:text/plain,child").expect("data URL must parse"),
+            Some(document_origin.clone()),
+            None,
+            None,
+        );
+
+        assert!(matches!(
+            location.href(&entry_origin),
+            Err(LocationError::Security)
+        ));
+        assert!(location.href(&document_origin).is_ok());
+    }
 }

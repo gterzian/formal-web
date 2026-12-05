@@ -73,7 +73,7 @@ own frame.
   answers the `about:srcdoc` navigation with it in place of a fetch. Both URLs
   inherit the parent document's origin and base URL, so their document lands in
   the parent's content process.
-- The user agent decides the process from the destination origin
+- The user agent decides the process from the destination site
   (`user_agent/README.md`, "Content-process placement for navigations"), so a
   same-origin URL child also reuses the parent's event loop. Process placement
   is the only difference between a same-origin and a cross-origin iframe.
@@ -110,11 +110,38 @@ Remaining gaps:
   (`contentWindow` resolves and the iframe `load` event does fire).  Named
   property access to child navigables on the parent Window (`window.myframe`)
   is not implemented either.
-- The sandboxing directive is parsed but not stored on the element, and the
-  iframe load in-progress/mute flags are not modeled (an initial `about:blank`
-  replaced by a `src` navigation can fire an extra `load`).
+- The iframe load in-progress/mute flags are not modeled (an initial
+  `about:blank` replaced by a `src` navigation can fire an extra `load`).
 - Iframe lazy loading (`loading=lazy`) is not implemented: `process the iframe
   attributes` runs its "navigate" steps immediately.
+
+## Sandboxing
+
+`sandboxing.rs` owns the [sandboxing flag set](https://html.spec.whatwg.org/#sandboxing-flag-set):
+the directive parser, the flags a document is created with (the iframe
+element's flag set unioned with its node document's active sandboxing flag
+set, per
+[`#determining-the-creation-sandboxing-flags`](https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags)),
+and the wire names the user agent stores per navigable.  An auxiliary
+browsing context inherits the opener's set only when the
+sandbox-propagates-to-auxiliary-browsing-contexts flag is set.
+
+The new-document side enforces the flags; the user-agent side only records
+them so a later navigation's `CreateLoadedDocument` carries them.
+
+Remaining gaps:
+
+- The navigation flags have no enforcement site: `allowed by sandboxing to
+  navigate` is not implemented, so a sandboxed document still navigates its
+  ancestors and its top-level traversable, and the sandboxed auxiliary
+  navigation flag does not stop `window.open`.
+- Forms, pointer lock, modals, downloads, automatic features, orientation
+  lock, presentation, and `document.domain` have no enforcement sites.
+- CSP-derived sandboxing flags are not tracked, so a document's active
+  sandboxing flag set carries only the iframe or popup policy.
+  `Command::CreateLoadedDocument`'s `sandboxing_flags` defaults to empty, so a
+  producer other than the user agent's navigation continuation would land an
+  unsandboxed document.
 
 ## Algorithm split: content process vs user agent
 
@@ -171,8 +198,9 @@ The navigate algorithm's "allowed by sandboxing to navigate" check is
 approximated in `window_open_steps` by comparing the destination's origin
 with the source document's, throwing a "SecurityError" DOMException when they
 differ, so a cross-origin popup (`window.open("https://other.example/")`)
-throws instead of opening.  Lifting this needs the sandboxing flag set and
-the target snapshot params the check is defined over.
+throws instead of opening.  Lifting this means implementing `allowed by
+sandboxing to navigate` over the source document's active sandboxing flag
+set and the target navigable's ancestry and transient-activation state.
 
 ## WindowProxy (`windowproxy.rs`)
 
@@ -207,11 +235,12 @@ Two constraints are not visible from the traps alone:
 The mapping of agent clusters/agents to processes and realms (one content
 process per agent cluster, a realm per Window) is what decides which of the
 two backings applies; the agent records and their spec anchors live in
-`user_agent/src/user_agent.rs` and `agent.rs`.  The cluster key is the site
-(scheme, host and port), so navigables with different origins get different
-content processes; `is_platform_object_same_origin` additionally compares
-the two documents' serialized origins (hostless and opaque URLs can share a
-process label).
+`user_agent/src/user_agent.rs` and `agent.rs`. The cluster key is the site
+(scheme and registrable domain), so navigables with different origins can
+share a content process. `GlobalScope` therefore retains a structured origin
+identity for same-origin checks; serialized origin strings alone are never
+authority for access control because distinct opaque origins serialize as
+`"null"`.
 
 ### Remaining gaps
 
@@ -224,11 +253,14 @@ to the target process the same way.  The domain `WindowProxy` is what makes
 this possible — the proxy is a navigable id plus a backing and a forwarding
 policy, so it can hand any member off to the user agent.
 
-**2. The cross-content WindowProxy exposes a fixed member set.**  The
-cross-content WindowProxy exposes the Window members the current features
-need rather than delegating every property access; members not in its set
-(e.g. `setTimeout`, `onmessage`, or script-defined globals on the target
-window) are absent until the selective-access forwarding is wired.
+**2. A cross-content WindowProxy is always cross-origin.**  A
+`CrossContentProcess` backing has no local Window, so
+`is_platform_object_same_origin` returns false and the traps expose the spec's
+cross-origin accessible window property names.  That holds while every
+same-origin document shares a content process (the cluster key is the site);
+agent-cluster splitting (origin-keyed agent clusters, cross-origin-opener-policy
+group switches) would need the remote document's settings-object origin to
+tell a same-origin remote window from a cross-origin one.
 
 **3. Child navigable properties (array-index and named).**  The spec requires
 WindowProxy to expose child browsing contexts by numeric index (`window[0]`,
@@ -264,7 +296,7 @@ until document teardown unless no wrapper was ever created for a node in it.
 See `js_engine/src/boa/README.md`.
 
 **7. Cross-origin co-located access has no end-to-end test.**  Agent clusters
-are keyed by site (scheme, host and port) and `is_platform_object_same_origin`
+are keyed by site (scheme and registrable domain) and `is_platform_object_same_origin`
 compares the two settings-object origins, but no test serves two ports and
 attempts an iframe/opener read.  The formal window tests cover the about:blank
 inheritance path; the scheme/port isolation itself is unit-tested in

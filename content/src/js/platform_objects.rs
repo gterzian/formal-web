@@ -14,6 +14,7 @@ use crate::html::{
 };
 use crate::js::downcast::event_target_from_js_object;
 use crate::webidl::bindings::create_interface_instance;
+use js_engine::gc::store_host_any_traced;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::js::Types;
@@ -28,7 +29,7 @@ pub(crate) fn init_global_object_slot(
     ec: &mut dyn ExecutionContext<crate::js::Types>,
     global_object: <crate::js::Types as JsTypes>::JsObject,
 ) {
-    ec.store_host_any(TypeId::of::<GlobalObjectSlot>(), Box::new(global_object));
+    store_host_any_traced(ec, TypeId::of::<GlobalObjectSlot>(), global_object);
 }
 
 /// <https://html.spec.whatwg.org/#global-object>
@@ -254,6 +255,15 @@ fn sync_event_handler_content_attributes(
     object: &JsObject,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<(), crate::js::Types> {
+    // Note: The sandboxed scripts browsing context flag blocks script
+    // execution, so an event handler content attribute is never compiled.
+    // <https://html.spec.whatwg.org/#sandboxed-scripts-browsing-context-flag>
+    let scripts_allowed = with_global_scope(ec, |global_scope, _ec| {
+        Ok(global_scope.active_sandboxing_flag_set().allows_scripts())
+    })?;
+    if !scripts_allowed {
+        return Ok(());
+    }
     let Some(event_target) = event_target_from_js_object(ec, object) else {
         return Ok(());
     };

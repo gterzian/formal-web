@@ -16,7 +16,7 @@ type JsValue = <Types as JsTypes>::JsValue;
 /// The state `postMessage` reads out of the incumbent realm's global scope.
 type IncumbentRealmState = (
     Option<NavigableId>,
-    Option<String>,
+    Option<Origin>,
     Option<IpcSender<ContentEvent>>,
 );
 
@@ -26,6 +26,8 @@ use crate::js::platform_objects::with_global_scope;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::{relevant_realm_global_this_value, security_error_value, syntax_error_value};
 
+use super::environment_settings_object::Origin;
+use super::html_iframe_element::matches_about_blank;
 use super::resolved_style_properties_for_element;
 use super::structured_data::safe_passing_of_structured_data::structured_serialize_with_transfer;
 use super::windowproxy::create_window_proxy;
@@ -257,6 +259,7 @@ impl Window {
             .ok_or_else(|| ec.new_type_error("document object is not a Document"))?;
         let location = Location::new(
             document.creation_url.clone(),
+            self.global_scope.origin(),
             self.global_scope.source_navigable_id(),
             self.global_scope.event_sender(),
         );
@@ -405,9 +408,7 @@ pub(crate) fn window_post_message_steps(
         |global_scope, _ec| -> Completion<IncumbentRealmState, crate::js::Types> {
             Ok((
                 global_scope.source_navigable_id(),
-                global_scope
-                    .creation_url()
-                    .map(|url| url.origin().unicode_serialization()),
+                global_scope.origin(),
                 global_scope.event_sender(),
             ))
         },
@@ -428,7 +429,7 @@ pub(crate) fn window_post_message_steps(
     // Step 4: If targetOrigin is a single U+002F SOLIDUS character (/), then
     //         set targetOrigin to incumbentSettings's origin.
     if target_origin == "/" {
-        target_origin = source_origin.clone();
+        target_origin = source_origin.serialized.clone();
     } else if target_origin != "*" {
         // Step 5: Otherwise, if targetOrigin is not a single U+002A ASTERISK
         //         character (*):
@@ -460,7 +461,7 @@ pub(crate) fn window_post_message_steps(
             target_navigable_id,
             target_origin,
             source_navigable_id,
-            source_origin,
+            source_origin: source_origin.serialized,
             serialized: serialize_result.serialized,
             transfer_data_holders: serialize_result.transfer_data_holders,
         }))
@@ -515,15 +516,16 @@ pub(crate) fn window_open_steps(
         // destination whose origin differs from the source document's —
         // because the content-side navigate hands the navigation to the user
         // agent and cannot throw; running it before step 13 also leaves no
-        // navigable created for a blocked navigation.  `about:` and `file:`
-        // URLs get a fresh opaque origin from the URL parser (about:blank
-        // inherits its creator's origin, and local files are treated as
-        // same-origin here), so they are exempt.
-        if resolved.scheme() != "about"
-            && resolved.scheme() != "file"
-            && let Some(creation_url) = global_scope.creation_url()
-            && creation_url.origin() != resolved.origin()
-        {
+        // navigable created for a blocked navigation.
+        let Some(source_origin) = global_scope.origin() else {
+            return Err(ec.new_type_error("window.open: no source origin"));
+        };
+        let destination_origin = if matches_about_blank(&resolved) {
+            source_origin.clone()
+        } else {
+            Origin::from_url(&resolved)
+        };
+        if !source_origin.same_origin(&destination_origin) {
             return Err(security_error_value(ec));
         }
 
@@ -630,6 +632,18 @@ pub(crate) fn window_open_steps(
     //             referrerPolicy and exceptionsEnabled set to true."
     let should_navigate = is_new_navigable || url_record.is_some();
     let navigate_url = url_record.unwrap_or_else(|| String::from("about:blank"));
+    // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
+    // Note: The set travels with the navigation request for the user agent's
+    // new traversable; `create_auxiliary_context_document` applies the same
+    // set to the initial about:blank document.
+    let sandboxing_flags = result.new_traversable_info.as_ref().map(|_| {
+        let flags = global_scope.active_sandboxing_flag_set();
+        if flags.propagates_to_auxiliary_contexts() {
+            flags.wire_names()
+        } else {
+            Vec::new()
+        }
+    });
     if should_navigate
         && let Err(error) = super::navigate(
             event_sender,
@@ -644,6 +658,7 @@ pub(crate) fn window_open_steps(
             result.new_traversable_info,
             None,
             None,
+            sandboxing_flags,
         )
     {
         error!("window.open: {error}");

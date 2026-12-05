@@ -651,7 +651,7 @@ mod tests {
     use js_engine::ExecutionContext;
     use url::Url;
 
-    use crate::html::EnvironmentSettingsObject;
+    use crate::html::{EnvironmentSettingsObject, SandboxingFlagSet};
 
     fn new_document() -> Rc<RefCell<BaseDocument>> {
         Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())))
@@ -668,6 +668,7 @@ mod tests {
             new_document(),
             creation_url,
             None,
+            SandboxingFlagSet::default(),
             None,
         )
         .expect("build child settings object");
