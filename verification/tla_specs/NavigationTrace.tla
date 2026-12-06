@@ -98,10 +98,9 @@ UserAgentCompleteNavigableCreationTrace ==
        /\ Base!UserAgentCompleteNavigableCreation(nID, group, cluster)
        /\ Advance
 
-\* Both placement branches of `initialise the document object` are this one
-\* action: the Window reuse and the agent obtain run in the same synchronous
-\* step and differ only in which cluster the document ends up on.
-ObtainBrowsingContextForNavigationResponseTrace ==
+\* The user agent's handling of the navigation response is this one action; the
+\* traced placement events mark which of its branches ran.
+AttemptToPopulateTheHistoryEntrysDocumentTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent \in {"ObtainSimilarOriginWindowAgent", "ReuseActiveWindow"}
     /\ Len(CurrentArgs) = 6
@@ -112,7 +111,7 @@ ObtainBrowsingContextForNavigationResponseTrace ==
            origin  == EventArg(5)
            site    == EventArg(6)
        IN
-       /\ Base!ObtainBrowsingContextForNavigationResponse(nk, nID, group, cluster, origin, site)
+       /\ Base!AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
        /\ Advance
 
 UserAgentCreateNavigableTrace ==
@@ -212,7 +211,7 @@ Next ==
     \/ ContentCreateTopLevelNavigableTrace
     \/ UserAgentCompleteNavigableCreationTrace
     \/ UserAgentCreateNavigableTrace
-    \/ ObtainBrowsingContextForNavigationResponseTrace
+    \/ AttemptToPopulateTheHistoryEntrysDocumentTrace
     \/ ContentCompleteNavigableCreationTrace
     \/ RemoveNavigableTrace
     \/ CreateNavigationTrace

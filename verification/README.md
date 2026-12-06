@@ -51,21 +51,23 @@ process before any document the navigation creates, and the model records the
 code's order rather than gating navigation on the document step.
 
 The destination document's agent is fixed while the user agent handles the
-navigation response, in
-[`obtain a browsing context to use for a navigation response`](https://html.spec.whatwg.org/#obtain-browsing-context-navigation):
+navigation response, which is one step
+([`attempt to populate the history entry's document`](https://html.spec.whatwg.org/#attempt-to-populate-the-history-entry's-document))
+and one action:
 
-- `ObtainBrowsingContextForNavigationResponse` is step 9.2: the navigable keeps
-  its browsing context.  The document-owning steps of
-  [`initialise the document object`](https://html.spec.whatwg.org/#initialise-the-document-object)
-  run in the same step — step 10's Window reuse keeps the active document's
-  agent cluster, step 11.4 obtains a similar-origin window agent for the origin
-  in the navigable's browsing context group.  The two placement events
+- `AttemptToPopulateTheHistoryEntrysDocument` runs
+  [`obtain a browsing context to use for a navigation response`](https://html.spec.whatwg.org/#obtain-browsing-context-navigation)
+  and the document-owning steps of
+  [`initialise the document object`](https://html.spec.whatwg.org/#initialise-the-document-object).
+  Step 9.2 keeps the navigable's browsing context and group; step 10's Window
+  reuse keeps the active document's agent cluster and step 11.4 obtains a
+  similar-origin window agent for the origin.  The traced placement events
   (`ObtainSimilarOriginWindowAgent`, `ReuseActiveWindow`) mark which branch ran.
-- `CreateTopLevelBrowsingContext` is step 10: the response needs a browsing
-  context group switch, so the user agent creates a new top-level browsing
-  context and document (a new group and agent cluster) and the navigation
-  continues on it.  No trace exercises it, because `swapGroup` stays false until
-  COOP is computed.
+- Step 10 of that algorithm is the browsing context group switch: a new group,
+  a new agent cluster and a new top-level browsing context and document, with
+  the navigable moving to the new group and the opener relationships that
+  pointed at it dropped.  No trace exercises it, because `swapGroup` stays
+  false until COOP is computed.
 
 ### Browsing context groups and agent clusters in the model
 
@@ -75,8 +77,8 @@ each cluster's site and group.  `UserAgentCreateNavigable` creates a group and
 its first cluster (when the user agent starts the creation),
 `UserAgentCompleteNavigableCreation` joins the creator's group and records the
 cluster the origin resolved to there, and
-`ObtainBrowsingContextForNavigationResponse` puts a later document on a cluster
-of the same group.  The group changes only for a COOP
+`AttemptToPopulateTheHistoryEntrysDocument` puts a later document on a cluster
+of the same group unless the response swaps the group.  The group changes only for a COOP
 enforcement result, which the code does not compute yet.
 
 Origins and sites are trace atoms.  Every opaque origin serializes as `null`,
@@ -112,8 +114,7 @@ anchor as a comment above its definition.
 | `UserAgentCreateNavigable` | `creating a new browsing context group and document` |
 | `UserAgentCompleteNavigableCreation` | `creating a new browsing context and document` steps 1, 9 and 23 in the user agent |
 | `ContentCompleteNavigableCreation` | `creating a new browsing context and document` steps 10, 13, 15 and 22 in content |
-| `ObtainBrowsingContextForNavigationResponse` | `obtain a browsing context to use for a navigation response` step 9.2, with `initialise the document object` steps 10 and 11.4 |
-| `CreateTopLevelBrowsingContext` | `creating a new top-level browsing context` as called by `obtain a browsing context to use for a navigation response` step 10 |
+| `AttemptToPopulateTheHistoryEntrysDocument` | `attempt to populate the history entry's document`: `obtain a browsing context to use for a navigation response` (step 9.2, or step 10's group switch) and `initialise the document object` steps 10 and 11.4 |
 | `RemoveNavigable` | `destroy a child navigable` |
 | `CreateNavigation` | `navigate` step 7, which creates the navigation id |
 | `StartNavigating` | `check if unloading is canceled` |
