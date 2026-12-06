@@ -13,59 +13,60 @@ pub(crate) fn determine_the_creation_sandboxing_flags(
 /// <https://html.spec.whatwg.org/#parse-a-sandboxing-directive>
 pub(crate) fn parse_a_sandboxing_directive(input: &str) -> SandboxingFlagSet {
     // Step 1: "Split input on ASCII whitespace, to obtain tokens."
-    let tokens = input
-        .split_ascii_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>();
+    let contains_keyword = |keyword: &str| {
+        input
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case(keyword))
+    };
 
     // Step 2: "Let output be empty."
     let mut output = SandboxingFlagSet::default();
 
     // Step 3: "Add the following flags to output:"
     output.insert(SandboxingFlag::Navigation);
-    if !tokens.contains(&String::from("allow-popups")) {
+    if !contains_keyword("allow-popups") {
         output.insert(SandboxingFlag::AuxiliaryNavigation);
     }
-    if !tokens.contains(&String::from("allow-top-navigation")) {
+    if !contains_keyword("allow-top-navigation") {
         output.insert(SandboxingFlag::TopLevelNavigationWithoutUserActivation);
     }
-    if !tokens.contains(&String::from("allow-top-navigation-by-user-activation"))
-        && !tokens.contains(&String::from("allow-top-navigation"))
+    if !contains_keyword("allow-top-navigation-by-user-activation")
+        && !contains_keyword("allow-top-navigation")
     {
         output.insert(SandboxingFlag::TopLevelNavigationWithUserActivation);
     }
-    if !tokens.contains(&String::from("allow-same-origin")) {
+    if !contains_keyword("allow-same-origin") {
         output.insert(SandboxingFlag::Origin);
     }
-    if !tokens.contains(&String::from("allow-forms")) {
+    if !contains_keyword("allow-forms") {
         output.insert(SandboxingFlag::Forms);
     }
-    if !tokens.contains(&String::from("allow-pointer-lock")) {
+    if !contains_keyword("allow-pointer-lock") {
         output.insert(SandboxingFlag::PointerLock);
     }
-    if !tokens.contains(&String::from("allow-scripts")) {
+    if !contains_keyword("allow-scripts") {
         output.insert(SandboxingFlag::Scripts);
         output.insert(SandboxingFlag::AutomaticFeatures);
     }
     output.insert(SandboxingFlag::DocumentDomain);
-    if !tokens.contains(&String::from("allow-popups-to-escape-sandbox")) {
+    if !contains_keyword("allow-popups-to-escape-sandbox") {
         output.insert(SandboxingFlag::PropagatesToAuxiliary);
     }
-    if !tokens.contains(&String::from("allow-modals")) {
+    if !contains_keyword("allow-modals") {
         output.insert(SandboxingFlag::Modals);
     }
-    if !tokens.contains(&String::from("allow-orientation-lock")) {
+    if !contains_keyword("allow-orientation-lock") {
         output.insert(SandboxingFlag::OrientationLock);
     }
-    if !tokens.contains(&String::from("allow-presentation")) {
+    if !contains_keyword("allow-presentation") {
         output.insert(SandboxingFlag::Presentation);
     }
-    if !tokens.contains(&String::from("allow-downloads")) {
+    if !contains_keyword("allow-downloads") {
         output.insert(SandboxingFlag::Downloads);
     }
-    if !tokens.contains(&String::from("allow-top-navigation-to-custom-protocols"))
-        && !tokens.contains(&String::from("allow-popups"))
-        && !tokens.contains(&String::from("allow-top-navigation"))
+    if !contains_keyword("allow-top-navigation-to-custom-protocols")
+        && !contains_keyword("allow-popups")
+        && !contains_keyword("allow-top-navigation")
     {
         output.insert(SandboxingFlag::CustomProtocolsNavigation);
     }
