@@ -50,18 +50,22 @@ command before the navigation, so the document exists in the agent's content
 process before any document the navigation creates, and the model records the
 code's order rather than gating navigation on the document step.
 
-The destination document's agent is fixed by two actions of
-[`initialise the document object`](https://html.spec.whatwg.org/#initialise-the-document-object),
-each carrying the navigation, the navigable, the group, the cluster, the origin
-and the site:
+The destination document's agent is fixed while the user agent handles the
+navigation response, in
+[`obtain a browsing context to use for a navigation response`](https://html.spec.whatwg.org/#obtain-browsing-context-navigation):
 
-- `ObtainSimilarOriginWindowAgent` is step 11.4: the origin's agent cluster is
-  obtained in the navigable's browsing context group, reusing a cluster the
-  group already has for the site.
-- `ReuseActiveWindow` is step 10: the initial `about:blank` document's Window is
-  reused, so the document keeps the navigable's current agent cluster.
-
-Neither changes the navigable's group.
+- `ObtainBrowsingContextForNavigationResponse` is step 9.2: the navigable keeps
+  its browsing context.  The document-owning steps of
+  [`initialise the document object`](https://html.spec.whatwg.org/#initialise-the-document-object)
+  run in the same step — step 10's Window reuse keeps the active document's
+  agent cluster, step 11.4 obtains a similar-origin window agent for the origin
+  in the navigable's browsing context group.  The two placement events
+  (`ObtainSimilarOriginWindowAgent`, `ReuseActiveWindow`) mark which branch ran.
+- `CreateTopLevelBrowsingContext` is step 10: the response needs a browsing
+  context group switch, so the user agent creates a new top-level browsing
+  context and document (a new group and agent cluster) and the navigation
+  continues on it.  No trace exercises it, because `swapGroup` stays false until
+  COOP is computed.
 
 ### Browsing context groups and agent clusters in the model
 
@@ -70,8 +74,9 @@ keeps each group's top-level browsing context set and site→cluster map, and
 each cluster's site and group.  `UserAgentCreateNavigable` creates a group and
 its first cluster (when the user agent starts the creation),
 `UserAgentCompleteNavigableCreation` joins the creator's group and records the
-cluster the origin resolved to there, and the two placement actions above put a
-later document on a cluster of the same group.  The group changes only for a COOP
+cluster the origin resolved to there, and
+`ObtainBrowsingContextForNavigationResponse` puts a later document on a cluster
+of the same group.  The group changes only for a COOP
 enforcement result, which the code does not compute yet.
 
 Origins and sites are trace atoms.  Every opaque origin serializes as `null`,
@@ -107,8 +112,8 @@ anchor as a comment above its definition.
 | `UserAgentCreateNavigable` | `creating a new browsing context group and document` |
 | `UserAgentCompleteNavigableCreation` | `creating a new browsing context and document` steps 1, 9 and 23 in the user agent |
 | `ContentCompleteNavigableCreation` | `creating a new browsing context and document` steps 10, 13, 15 and 22 in content |
-| `ObtainSimilarOriginWindowAgent` | `initialise the document object` step 11.4 |
-| `ReuseActiveWindow` | `initialise the document object` step 10 |
+| `ObtainBrowsingContextForNavigationResponse` | `obtain a browsing context to use for a navigation response` step 9.2, with `initialise the document object` steps 10 and 11.4 |
+| `CreateTopLevelBrowsingContext` | `creating a new top-level browsing context` as called by `obtain a browsing context to use for a navigation response` step 10 |
 | `RemoveNavigable` | `destroy a child navigable` |
 | `CreateNavigation` | `navigate` step 7, which creates the navigation id |
 | `StartNavigating` | `check if unloading is canceled` |

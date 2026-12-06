@@ -98,9 +98,12 @@ UserAgentCompleteNavigableCreationTrace ==
        /\ Base!UserAgentCompleteNavigableCreation(nID, group, cluster)
        /\ Advance
 
-ObtainSimilarOriginWindowAgentTrace ==
+\* Both placement branches of `initialise the document object` are this one
+\* action: the Window reuse and the agent obtain run in the same synchronous
+\* step and differ only in which cluster the document ends up on.
+ObtainBrowsingContextForNavigationResponseTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ObtainSimilarOriginWindowAgent"
+    /\ CurrentEvent \in {"ObtainSimilarOriginWindowAgent", "ReuseActiveWindow"}
     /\ Len(CurrentArgs) = 6
     /\ LET nk      == EventArg(1)
            nID     == EventArg(2)
@@ -109,21 +112,7 @@ ObtainSimilarOriginWindowAgentTrace ==
            origin  == EventArg(5)
            site    == EventArg(6)
        IN
-       /\ Base!ObtainSimilarOriginWindowAgent(nk, nID, group, cluster, origin, site)
-       /\ Advance
-
-ReuseActiveWindowTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ReuseActiveWindow"
-    /\ Len(CurrentArgs) = 6
-    /\ LET nk      == EventArg(1)
-           nID     == EventArg(2)
-           group   == EventArg(3)
-           cluster == EventArg(4)
-           origin  == EventArg(5)
-           site    == EventArg(6)
-       IN
-       /\ Base!ReuseActiveWindow(nk, nID, group, cluster, origin, site)
+       /\ Base!ObtainBrowsingContextForNavigationResponse(nk, nID, group, cluster, origin, site)
        /\ Advance
 
 UserAgentCreateNavigableTrace ==
@@ -223,8 +212,7 @@ Next ==
     \/ ContentCreateTopLevelNavigableTrace
     \/ UserAgentCompleteNavigableCreationTrace
     \/ UserAgentCreateNavigableTrace
-    \/ ObtainSimilarOriginWindowAgentTrace
-    \/ ReuseActiveWindowTrace
+    \/ ObtainBrowsingContextForNavigationResponseTrace
     \/ ContentCompleteNavigableCreationTrace
     \/ RemoveNavigableTrace
     \/ CreateNavigationTrace
