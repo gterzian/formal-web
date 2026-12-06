@@ -20,7 +20,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
@@ -41,7 +41,7 @@ runs first is decided by which process started the flow.
   `Command::CreateBrowsingContextDocument` to it: `UserAgentCreateNavigable`
   then `ContentCompleteNavigableCreation`.
 
-`CreateNavigation` is traced by the user agent's navigate algorithm and the
+`Navigate` is traced by the user agent's navigate algorithm and the
 model gates it on the navigable's user-agent step.  For a content-initiated
 creation that also means the content document step ran first.  For a
 user-agent-initiated creation the navigable can be navigated while its
@@ -91,7 +91,7 @@ cluster share a site.  The spec makes them same origin only for an origin-keyed
 cluster, and two same-origin documents can still be in different agents when
 they are in different browsing context groups.
 
-`RemoveNavigable` empties a destroyed group's top-level browsing context set
+`DestroyChildNavigable` empties a destroyed group's top-level browsing context set
 and keeps its site→cluster map, so the group is never reused.  The spec's agent
 cluster map is a weak map whose entries disappear with their clusters; the
 model keeps the map entries for the life of the run.
@@ -115,11 +115,11 @@ anchor as a comment above its definition.
 | `UserAgentCompleteNavigableCreation` | `creating a new browsing context and document` steps 1, 9 and 23 in the user agent |
 | `ContentCompleteNavigableCreation` | `creating a new browsing context and document` steps 10, 13, 15 and 22 in content |
 | `AttemptToPopulateTheHistoryEntrysDocument` | `attempt to populate the history entry's document`: `obtain a browsing context to use for a navigation response` (step 9.2, or step 10's group switch) and `initialise the document object` steps 10 and 11.4 |
-| `RemoveNavigable` | `destroy a child navigable` |
-| `CreateNavigation` | `navigate` step 7, which creates the navigation id |
-| `StartNavigating` | `check if unloading is canceled` |
-| `RunBeforeUnload` | `steps to fire beforeunload` |
-| `ContinueNavigation` | `navigate` step 25.2, which continues unless the unload check aborts |
+| `DestroyChildNavigable` | `destroy a child navigable` |
+| `Navigate` | `navigate` step 7, which creates the navigation id |
+| `SetOngoingNavigation` | `navigate` step 21 |
+| `StepsToFireBeforeUnload` | `steps to fire beforeunload` |
+| `CheckIfUnloadingIsCanceled` | `check if unloading is canceled`, with `navigate` step 25.2 continuing unless it aborts |
 
 ### MessagePort scope
 
@@ -319,7 +319,7 @@ These hold for every action added to a trace model:
   service).
 - **Follow the code's order when a navigable is destroyed.** The user agent
   removes the traversable it was told about and destroys the document (and its
-  descendants) from there, so `RemoveNavigable` removes the subtree and the
+  descendants) from there, so `DestroyChildNavigable` removes the subtree and the
   descendants' own removal events are consumed as already applied.
 - **A trace that overflows a model bound is the bound's problem if the code is
   right.** `TraceCommandDepth` is a replay bound, not a property of the

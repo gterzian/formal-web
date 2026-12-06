@@ -2533,7 +2533,7 @@ impl ContentProcess {
             );
             verification::tla_log!(
                 self.tla_tracer,
-                "RunBeforeUnload",
+                "StepsToFireBeforeUnload",
                 navigable_id,
                 navigation_id,
                 outcome

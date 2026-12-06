@@ -865,24 +865,24 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
                 insert_origin(4);
                 insert_site(5);
             }
-            "CreateNavigation" => {
+            "Navigate" => {
                 if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
                 insert_nav(1);
             }
-            "StartNavigating" => {
+            "SetOngoingNavigation" => {
                 if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
             }
-            "RunBeforeUnload" => {
+            "StepsToFireBeforeUnload" => {
                 insert_nav(0);
                 if let Some(navigation_id) = args.get(1) {
                     nk_ids.insert(navigation_id.clone());
                 }
             }
-            "ContinueNavigation" => {
+            "CheckIfUnloadingIsCanceled" => {
                 if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
@@ -1304,29 +1304,29 @@ creation but no free IDs were available. "
             "The model tried to complete a navigable creation whose first step has \
 not run, or whose navigable does not exist. "
         }
-        "CreateNavigation" => {
+        "Navigate" => {
             "The model tried to create a new navigation but no free navigation IDs were \
 available, or the navigable's user-agent creation has not run. This is unlikely to be the root cause \u{2014} a preceding event probably failed first, leaving the model stuck before reaching this entry. "
         }
-        "StartNavigating" => {
+        "SetOngoingNavigation" => {
             "The model tried to start a navigation by queueing beforeunload for all \
 affected navigables. The navigation start queue must be non-empty with this \
-navigation at the head. A missing or out-of-order CreateNavigation event is \
+navigation at the head. A missing or out-of-order Navigate event is \
 the most common cause. "
         }
-        "RunBeforeUnload" => {
+        "StepsToFireBeforeUnload" => {
             "The model tried to record a beforeunload outcome for a navigable \
 (Approved or Aborted). The navigable's beforeunload status must be set to \
-'Queued' for this navigation ID first (by the preceding StartNavigating). \
-A missing StartNavigating event, or a navigable that was not included in \
+'Queued' for this navigation ID first (by the preceding SetOngoingNavigation). \
+A missing SetOngoingNavigation event, or a navigable that was not included in \
 the affected set, prevents this step. "
         }
-        "ContinueNavigation" => {
+        "CheckIfUnloadingIsCanceled" => {
             "The model tried to finalize or abort a navigation, but not all affected \
 navigables have resolved their beforeunload status. Every navigable in the \
-affected set must have a RunBeforeUnload event (outcome \"Approved\" or \
-\"Aborted\") before ContinueNavigation can proceed. A missing \
-RunBeforeUnload event for one or more affected navigables is the most \
+affected set must have a StepsToFireBeforeUnload event (outcome \"Approved\" or \
+\"Aborted\") before CheckIfUnloadingIsCanceled can proceed. A missing \
+StepsToFireBeforeUnload event for one or more affected navigables is the most \
 common cause. "
         }
         "NoteUiStateUpdate" => {

@@ -144,14 +144,14 @@ ContentCompleteNavigableCreationTrace ==
 \* told about, so the first event for a subtree runs the destruction, and the
 \* events for the descendants it destroyed with it arrive afterwards, when their
 \* own traversable state is removed: those only advance the trace.
-RemoveNavigableTrace ==
+DestroyChildNavigableTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "RemoveNavigable"
+    /\ CurrentEvent = "DestroyChildNavigable"
     /\ Len(CurrentArgs) = 1
     /\ LET navID == EventArg(1)
        IN
        \/ /\ navID \in DOMAIN navigables
-          /\ Base!RemoveNavigable(navID)
+          /\ Base!DestroyChildNavigable(navID)
           /\ navID \notin DOMAIN navigables'
           /\ Advance
        \/ /\ navID \notin DOMAIN navigables
@@ -159,46 +159,46 @@ RemoveNavigableTrace ==
                          navigationStartQueue>>
           /\ Advance
 
-CreateNavigationTrace ==
+NavigateTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "CreateNavigation"
+    /\ CurrentEvent = "Navigate"
     /\ Len(CurrentArgs) = 2
     /\ LET nk == EventArg(1)
            navID == EventArg(2)
        IN
-       /\ Base!CreateNavigation(navID)
+       /\ Base!Navigate(navID)
        /\ nk \notin DOMAIN navigations
        /\ nk \in DOMAIN navigations'
        /\ Advance
 
-StartNavigatingTrace ==
+SetOngoingNavigationTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "StartNavigating"
+    /\ CurrentEvent = "SetOngoingNavigation"
     /\ Len(CurrentArgs) = 1
     /\ LET nk == EventArg(1)
        IN
-       /\ Base!StartNavigating(nk)
+       /\ Base!SetOngoingNavigation(nk)
        /\ Advance
 
-RunBeforeUnloadTrace ==
+StepsToFireBeforeUnloadTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "RunBeforeUnload"
+    /\ CurrentEvent = "StepsToFireBeforeUnload"
     /\ Len(CurrentArgs) = 3
     /\ LET navID == EventArg(1)
            nk == EventArg(2)
            outcome == EventArg(3)
        IN
-       /\ Base!RunBeforeUnload(navID, nk, outcome)
+       /\ Base!StepsToFireBeforeUnload(navID, nk, outcome)
        /\ Advance
 
-ContinueNavigationTrace ==
+CheckIfUnloadingIsCanceledTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ContinueNavigation"
+    /\ CurrentEvent = "CheckIfUnloadingIsCanceled"
     /\ Len(CurrentArgs) = 2
     /\ LET nk == EventArg(1)
            status == EventArg(2)
        IN
-       /\ Base!ContinueNavigation(nk)
+       /\ Base!CheckIfUnloadingIsCanceled(nk)
        /\ navigations'[nk].status = status
        /\ Advance
 
@@ -213,11 +213,11 @@ Next ==
     \/ UserAgentCreateNavigableTrace
     \/ AttemptToPopulateTheHistoryEntrysDocumentTrace
     \/ ContentCompleteNavigableCreationTrace
-    \/ RemoveNavigableTrace
-    \/ CreateNavigationTrace
-    \/ StartNavigatingTrace
-    \/ RunBeforeUnloadTrace
-    \/ ContinueNavigationTrace
+    \/ DestroyChildNavigableTrace
+    \/ NavigateTrace
+    \/ SetOngoingNavigationTrace
+    \/ StepsToFireBeforeUnloadTrace
+    \/ CheckIfUnloadingIsCanceledTrace
     \/ Done
 
 TypeOK == Base!TypeOK

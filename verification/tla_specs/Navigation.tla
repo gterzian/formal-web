@@ -259,7 +259,7 @@ AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
 \* context that leaves the browsing context set empties its group, which the
 \* user agent removes with its clusters.
 \* <https://html.spec.whatwg.org/#destroy-a-child-navigable>
-RemoveNavigable(nID) ==
+DestroyChildNavigable(nID) ==
     /\ nID \in ActiveNavigables
     /\ LET removed == {nID} \cup Descendants(nID)
        IN
@@ -278,8 +278,9 @@ RemoveNavigable(nID) ==
                    cluster_site, cluster_group>>
 
 \* <https://html.spec.whatwg.org/#navigate>
-\* Step 7 creates the navigation id and step 21 makes it the ongoing navigation.
-CreateNavigation(navableID) ==
+\* Step 7 creates the navigation id; the navigable must already have its
+\* document (the user agent's or the content process's creation step ran).
+Navigate(navableID) ==
     /\ freeNkIDs # {}
     /\ navableID \in ActiveNavigables
     /\ navigables[navableID].creation \in {"user-agent", "created"}
@@ -294,8 +295,10 @@ CreateNavigation(navableID) ==
     /\ UNCHANGED <<navigables, freeNavIDs, nav_group, nav_opener, group_contexts,
                    group_cluster, cluster_site, cluster_group>>
 
-\* <https://html.spec.whatwg.org/#checking-if-unloading-is-canceled>
-StartNavigating(nk) ==
+\* <https://html.spec.whatwg.org/#navigate>
+\* Step 21 sets the ongoing navigation; the navigable's inclusive descendants
+\* then wait for their "steps to fire beforeunload".
+SetOngoingNavigation(nk) ==
     /\ LET nav       == navigations[nk]
            navableID == nav.navigable
            affected  == {navableID} \cup Descendants(navableID)
@@ -321,7 +324,7 @@ StartNavigating(nk) ==
                    group_cluster, cluster_site, cluster_group>>
 
 \* <https://html.spec.whatwg.org/#steps-to-fire-beforeunload>
-RunBeforeUnload(navableID, nk, outcome) ==
+StepsToFireBeforeUnload(navableID, nk, outcome) ==
     /\ <<"Queued", nk>> \in navigables[navableID].before_unload_status
     /\ navigables' =
            [navigables EXCEPT
@@ -340,9 +343,10 @@ AnyAborted(navableSet, nk) ==
     \E n \in navableSet \cap ActiveNavigables :
         <<"Aborted", nk>> \in navigables[n].before_unload_status
 
-\* <https://html.spec.whatwg.org/#navigate>
-\* Step 25.2 continues unless checking if unloading is canceled aborts.
-ContinueNavigation(nk) ==
+\* <https://html.spec.whatwg.org/#checking-if-unloading-is-canceled>
+\* The check resolves all queued beforeunload outcomes: step 25.2 of
+\* <https://html.spec.whatwg.org/#navigate> continues unless it aborts.
+CheckIfUnloadingIsCanceled(nk) ==
     /\ LET nav       == navigations[nk]
            navableID == nav.navigable
            affected  == nav.affected
@@ -387,17 +391,17 @@ Next ==
              UserAgentCreateNavigable(nID, group, cluster, origin, site)
     \/ \E nID \in ActiveNavigables, group \in GroupIDs, cluster \in ClusterIDs :
              UserAgentCompleteNavigableCreation(nID, group, cluster)
-    \/ \E navableID \in ActiveNavigables : CreateNavigation(navableID)
-    \/ \E nID       \in ActiveNavigables             : RemoveNavigable(nID)
-    \/ \E nk        \in ActiveNavigations            : StartNavigating(nk)
+    \/ \E navableID \in ActiveNavigables : Navigate(navableID)
+    \/ \E nID       \in ActiveNavigables             : DestroyChildNavigable(nID)
+    \/ \E nk        \in ActiveNavigations            : SetOngoingNavigation(nk)
     \/ \E nk        \in ActiveNavigations, nID \in ActiveNavigables,
           group    \in GroupIDs, cluster \in ClusterIDs,
           origin   \in OriginIDs, site \in SiteIDs :
              AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
     \/ \E navableID \in ActiveNavigables,
           nk        \in NkIDs,
-          outcome   \in {"Approved", "Aborted"}      : RunBeforeUnload(navableID, nk, outcome)
-    \/ \E nk        \in ActiveNavigations            : ContinueNavigation(nk)
+          outcome   \in {"Approved", "Aborted"}      : StepsToFireBeforeUnload(navableID, nk, outcome)
+    \/ \E nk        \in ActiveNavigations            : CheckIfUnloadingIsCanceled(nk)
     \/ Done
 
 Spec == Init /\ [][Next]_vars

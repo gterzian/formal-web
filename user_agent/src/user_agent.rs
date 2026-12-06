@@ -3419,7 +3419,7 @@ impl UserAgentWorker {
         let traversable_id = self.traversable_id_for_navigable(navigable_id)?;
         verification::tla_log!(
             self.tla_tracer,
-            "CreateNavigation",
+            "Navigate",
             navigation_id,
             navigable_id
         );
@@ -3429,11 +3429,11 @@ impl UserAgentWorker {
         // Step 21: "Set the ongoing navigation for navigable to navigationId."
         self.state
             .set_navigable_ongoing_navigation(traversable_id, Some(navigation_id));
-        verification::tla_log!(self.tla_tracer, "StartNavigating", navigation_id);
+        verification::tla_log!(self.tla_tracer, "SetOngoingNavigation", navigation_id);
 
         // Note: The implementation always runs the beforeunload check through content,
         // even for initial about:blank documents.  This ensures the trace always contains
-        // a content-side RunBeforeUnload event, making verification sensitive to whether
+        // a content-side StepsToFireBeforeUnload event, making verification sensitive to whether
         // the content process's beforeunload path is functioning.
 
         self.check_if_unloading_is_canceled(
@@ -4517,7 +4517,7 @@ impl UserAgentWorker {
             if pending.canceled {
                 verification::tla_log!(
                     self.tla_tracer,
-                    "ContinueNavigation",
+                    "CheckIfUnloadingIsCanceled",
                     pending.navigation_id,
                     "aborted"
                 );
@@ -4659,7 +4659,7 @@ impl UserAgentWorker {
         );
         verification::tla_log!(
             self.tla_tracer,
-            "ContinueNavigation",
+            "CheckIfUnloadingIsCanceled",
             pending.navigation_id,
             "finalized"
         );
@@ -5917,7 +5917,7 @@ impl UserAgentWorker {
             // The navigable left the user-agent state: no later navigation
             // can find it in its affected set, and its document was destroyed
             // above, so no beforeunload check can reach it either.
-            verification::tla_log!(self.tla_tracer, "RemoveNavigable", *traversable_id);
+            verification::tla_log!(self.tla_tracer, "DestroyChildNavigable", *traversable_id);
         }
 
         // Release the graphics-process state for the removed webviews
