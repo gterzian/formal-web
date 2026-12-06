@@ -98,9 +98,9 @@ UserAgentCompleteNavigableCreationTrace ==
        /\ Base!UserAgentCompleteNavigableCreation(nID, group, cluster)
        /\ Advance
 
-AssignDocumentTrace ==
+ObtainSimilarOriginWindowAgentTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "AssignDocument"
+    /\ CurrentEvent = "ObtainSimilarOriginWindowAgent"
     /\ Len(CurrentArgs) = 6
     /\ LET nk      == EventArg(1)
            nID     == EventArg(2)
@@ -109,7 +109,21 @@ AssignDocumentTrace ==
            origin  == EventArg(5)
            site    == EventArg(6)
        IN
-       /\ Base!AssignDocument(nk, nID, group, cluster, origin, site)
+       /\ Base!ObtainSimilarOriginWindowAgent(nk, nID, group, cluster, origin, site)
+       /\ Advance
+
+ReuseActiveWindowTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ReuseActiveWindow"
+    /\ Len(CurrentArgs) = 6
+    /\ LET nk      == EventArg(1)
+           nID     == EventArg(2)
+           group   == EventArg(3)
+           cluster == EventArg(4)
+           origin  == EventArg(5)
+           site    == EventArg(6)
+       IN
+       /\ Base!ReuseActiveWindow(nk, nID, group, cluster, origin, site)
        /\ Advance
 
 UserAgentCreateNavigableTrace ==
@@ -209,7 +223,8 @@ Next ==
     \/ ContentCreateTopLevelNavigableTrace
     \/ UserAgentCompleteNavigableCreationTrace
     \/ UserAgentCreateNavigableTrace
-    \/ AssignDocumentTrace
+    \/ ObtainSimilarOriginWindowAgentTrace
+    \/ ReuseActiveWindowTrace
     \/ ContentCompleteNavigableCreationTrace
     \/ RemoveNavigableTrace
     \/ CreateNavigationTrace

@@ -4390,7 +4390,7 @@ impl UserAgentWorker {
                 })?;
             verification::tla_log!(
                 self.tla_tracer,
-                "AssignDocument",
+                "ReuseActiveWindow",
                 navigation_id,
                 traversable_id,
                 group_id,
@@ -4427,7 +4427,7 @@ impl UserAgentWorker {
         self.reassign_traversable_event_loop(traversable_id, old_event_loop_id, new_event_loop_id);
         verification::tla_log!(
             self.tla_tracer,
-            "AssignDocument",
+            "ObtainSimilarOriginWindowAgent",
             navigation_id,
             traversable_id,
             browsing_context_group_id,

@@ -853,8 +853,9 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
             "ContentCompleteNavigableCreation" => {
                 insert_nav(0);
             }
-            // AssignDocument(navigation, navigable, group, cluster, origin, site)
-            "AssignDocument" => {
+            // ReuseActiveWindow(navigation, navigable, group, cluster, origin, site)
+            // ObtainSimilarOriginWindowAgent(navigation, navigable, group, cluster, origin, site)
+            "ReuseActiveWindow" | "ObtainSimilarOriginWindowAgent" => {
                 if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }

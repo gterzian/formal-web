@@ -20,7 +20,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`AssignDocument`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
@@ -50,12 +50,18 @@ command before the navigation, so the document exists in the agent's content
 process before any document the navigation creates, and the model records the
 code's order rather than gating navigation on the document step.
 
-`AssignDocument` is the placement half of `initialise the document object`:
-the user agent traces it where it fixes the destination document's agent
-(step 10's Window reuse keeps the navigable's current cluster), carrying the
-navigation, the navigable, the group, the cluster, the origin and the site.  A
-navigation to a cluster already in the group reuses it; the group does not
-change.
+The destination document's agent is fixed by two actions of
+[`initialise the document object`](https://html.spec.whatwg.org/#initialise-the-document-object),
+each carrying the navigation, the navigable, the group, the cluster, the origin
+and the site:
+
+- `ObtainSimilarOriginWindowAgent` is step 11.4: the origin's agent cluster is
+  obtained in the navigable's browsing context group, reusing a cluster the
+  group already has for the site.
+- `ReuseActiveWindow` is step 10: the initial `about:blank` document's Window is
+  reused, so the document keeps the navigable's current agent cluster.
+
+Neither changes the navigable's group.
 
 ### Browsing context groups and agent clusters in the model
 
@@ -64,8 +70,8 @@ keeps each group's top-level browsing context set and site→cluster map, and
 each cluster's site and group.  `UserAgentCreateNavigable` creates a group and
 its first cluster (when the user agent starts the creation),
 `UserAgentCompleteNavigableCreation` joins the creator's group and records the
-cluster the origin resolved to there, and `AssignDocument` places a later
-document on a cluster of the same group.  The group changes only for a COOP
+cluster the origin resolved to there, and the two placement actions above put a
+later document on a cluster of the same group.  The group changes only for a COOP
 enforcement result, which the code does not compute yet.
 
 Origins and sites are trace atoms.  Every opaque origin serializes as `null`,
@@ -84,6 +90,26 @@ A sandboxed creation is not modeled.  `ContentCreateChildNavigable` and
 creator's, so an opaque-origin (sandboxed) child or popup — a new agent cluster
 in its own process — has no base action, and a trace that records one fails
 validation.  The verification pages create same-origin children only.
+
+### Actions and their spec algorithms
+
+Each model action names the algorithm it runs and carries that algorithm's
+anchor as a comment above its definition.
+
+| Action | Spec algorithm |
+|---|---|
+| `ContentCreateChildNavigable` | `create a new child navigable` step 3, which runs the content half of `creating a new browsing context and document` |
+| `ContentCreateTopLevelNavigable` | `creating a new auxiliary browsing context and document` step 4, which runs the content half of `creating a new browsing context and document` |
+| `UserAgentCreateNavigable` | `creating a new browsing context group and document` |
+| `UserAgentCompleteNavigableCreation` | `creating a new browsing context and document` steps 1, 9 and 23 in the user agent |
+| `ContentCompleteNavigableCreation` | `creating a new browsing context and document` steps 10, 13, 15 and 22 in content |
+| `ObtainSimilarOriginWindowAgent` | `initialise the document object` step 11.4 |
+| `ReuseActiveWindow` | `initialise the document object` step 10 |
+| `RemoveNavigable` | `destroy a child navigable` |
+| `CreateNavigation` | `navigate` step 7, which creates the navigation id |
+| `StartNavigating` | `check if unloading is canceled` |
+| `RunBeforeUnload` | `steps to fire beforeunload` |
+| `ContinueNavigation` | `navigate` step 25.2, which continues unless the unload check aborts |
 
 ### MessagePort scope
 

@@ -92,6 +92,8 @@ Init ==
 \* Content creates the initial about:blank document of a child navigable in
 \* this process (the origin is the creator's, so the agent cluster is the
 \* creator's).  The user agent resolves and records the agent next.
+\* <https://html.spec.whatwg.org/#create-a-new-child-navigable>
+\* Step 3 runs the content half of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
 ContentCreateChildNavigable(nID, parentID, origin, site) ==
     /\ nID \in freeNavIDs
     /\ parentID \in ActiveNavigables
@@ -119,6 +121,8 @@ ContentCreateChildNavigable(nID, parentID, origin, site) ==
 \* Content creates a top-level browsing context's initial about:blank document
 \* in this process: an auxiliary one (opener non-null, in the opener's group)
 \* or one whose agent the user agent creates (no opener, a new group).
+\* <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>
+\* Step 4 runs the content half of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
 ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
     /\ nID \in freeNavIDs
     /\ openerID \in (ActiveNavigables \cup {NONE})
@@ -149,6 +153,7 @@ ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
 \* new group, the agent cluster for the origin, the browsing context set and
 \* the document, all in the one synchronous path
 \* (`create_a_new_browsing_context_group_and_document` plus the creation call).
+\* <https://html.spec.whatwg.org/#creating-a-new-browsing-context-group-and-document>
 UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
     /\ nID \in freeNavIDs
     /\ group \in GroupIDs
@@ -179,6 +184,8 @@ UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
 \* agent cluster for the navigable's origin in its group (the group's cluster
 \* map, keyed by site), appends a top-level browsing context to the group and
 \* records the document's agent.
+\* <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
+\* Steps 1, 9 and 23 run in the user agent.
 UserAgentCompleteNavigableCreation(nID, group, cluster) ==
     /\ nID \in ActiveNavigables
     /\ navigables[nID].creation = "content"
@@ -200,10 +207,10 @@ UserAgentCompleteNavigableCreation(nID, group, cluster) ==
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
                    nav_group, nav_opener>>
 
-\* The user agent places a navigation's document on the agent cluster the
-\* document's origin
-\* resolves to in the navigable's group, and replaced the navigable's document.
-AssignDocument(nk, nID, group, cluster, origin, site) ==
+\* <https://html.spec.whatwg.org/#initialise-the-document-object>
+\* Step 11.4: the agent the new document runs on is obtained for its origin in
+\* the navigable's browsing context group.
+ObtainSimilarOriginWindowAgent(nk, nID, group, cluster, origin, site) ==
     /\ nk \in ActiveNavigations
     /\ navigations[nk].navigable = nID
     /\ navigations[nk].status = "started"
@@ -223,10 +230,29 @@ AssignDocument(nk, nID, group, cluster, origin, site) ==
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
                    nav_group, nav_opener, group_contexts>>
 
+\* <https://html.spec.whatwg.org/#initialise-the-document-object>
+\* Step 10: the initial about:blank document's Window is reused, so the new
+\* document keeps the active document's agent cluster.
+ReuseActiveWindow(nk, nID, group, cluster, origin, site) ==
+    /\ nk \in ActiveNavigations
+    /\ navigations[nk].navigable = nID
+    /\ navigations[nk].status = "started"
+    /\ nID \in ActiveNavigables
+    /\ group = nav_group[nID]
+    /\ cluster = navigables[nID].cluster
+    /\ cluster_site[cluster] = site
+    /\ navigables' = [navigables EXCEPT
+                         ![nID].origin = origin,
+                         ![nID].site = site]
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster,
+                   cluster_site, cluster_group>>
+
 \* A child navigable is destroyed (destroy a child navigable): it and its
 \* descendants leave the user agent's navigable set.  A top-level browsing
 \* context that leaves the browsing context set empties its group, which the
 \* user agent removes with its clusters.
+\* <https://html.spec.whatwg.org/#destroy-a-child-navigable>
 RemoveNavigable(nID) ==
     /\ nID \in ActiveNavigables
     /\ LET removed == {nID} \cup Descendants(nID)
@@ -245,6 +271,8 @@ RemoveNavigable(nID) ==
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_cluster,
                    cluster_site, cluster_group>>
 
+\* <https://html.spec.whatwg.org/#navigate>
+\* Step 7 creates the navigation id and step 21 makes it the ongoing navigation.
 CreateNavigation(navableID) ==
     /\ freeNkIDs # {}
     /\ navableID \in ActiveNavigables
@@ -260,6 +288,7 @@ CreateNavigation(navableID) ==
     /\ UNCHANGED <<navigables, freeNavIDs, nav_group, nav_opener, group_contexts,
                    group_cluster, cluster_site, cluster_group>>
 
+\* <https://html.spec.whatwg.org/#checking-if-unloading-is-canceled>
 StartNavigating(nk) ==
     /\ LET nav       == navigations[nk]
            navableID == nav.navigable
@@ -285,6 +314,7 @@ StartNavigating(nk) ==
     /\ UNCHANGED <<freeNavIDs, freeNkIDs, nav_group, nav_opener, group_contexts,
                    group_cluster, cluster_site, cluster_group>>
 
+\* <https://html.spec.whatwg.org/#steps-to-fire-beforeunload>
 RunBeforeUnload(navableID, nk, outcome) ==
     /\ <<"Queued", nk>> \in navigables[navableID].before_unload_status
     /\ navigables' =
@@ -304,6 +334,8 @@ AnyAborted(navableSet, nk) ==
     \E n \in navableSet \cap ActiveNavigables :
         <<"Aborted", nk>> \in navigables[n].before_unload_status
 
+\* <https://html.spec.whatwg.org/#navigate>
+\* Step 25.2 continues unless checking if unloading is canceled aborts.
 ContinueNavigation(nk) ==
     /\ LET nav       == navigations[nk]
            navableID == nav.navigable
@@ -355,7 +387,11 @@ Next ==
     \/ \E nk        \in ActiveNavigations, nID \in ActiveNavigables,
           group    \in GroupIDs, cluster \in ClusterIDs,
           origin   \in OriginIDs, site \in SiteIDs :
-             AssignDocument(nk, nID, group, cluster, origin, site)
+             ObtainSimilarOriginWindowAgent(nk, nID, group, cluster, origin, site)
+    \/ \E nk        \in ActiveNavigations, nID \in ActiveNavigables,
+          group    \in GroupIDs, cluster \in ClusterIDs,
+          origin   \in OriginIDs, site \in SiteIDs :
+             ReuseActiveWindow(nk, nID, group, cluster, origin, site)
     \/ \E navableID \in ActiveNavigables,
           nk        \in NkIDs,
           outcome   \in {"Approved", "Aborted"}      : RunBeforeUnload(navableID, nk, outcome)
