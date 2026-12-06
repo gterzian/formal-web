@@ -420,6 +420,16 @@ DocumentClusterMatchesSite ==
         IF navigables[n].cluster = NONE THEN TRUE
         ELSE cluster_site[navigables[n].cluster] = navigables[n].site
 
+\* All documents in one similar-origin window agent (one agent cluster) are
+\* similar origin: their sites are equal.  Same origin holds only for an
+\* origin-keyed cluster (<https://html.spec.whatwg.org/#similar-origin-window-agent>),
+\* which this browser never requests.
+DocumentsInAClusterShareSite ==
+    \A n, m \in ActiveNavigables :
+        /\ navigables[n].cluster # NONE
+        /\ navigables[n].cluster = navigables[m].cluster
+        => navigables[n].site = navigables[m].site
+
 \* A cluster belongs to one group and sits in that group's map under its site.
 ClusterKeyedByClusterSite ==
     \A c \in ClusterIDs :

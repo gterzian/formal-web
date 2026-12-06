@@ -79,6 +79,10 @@ so the producers trace `partition_key()` and `identity_key()` instead and the
 model compares those strings.  A cluster is keyed by site (an origin-keyed
 cluster needs an `Origin-Agent-Cluster` request, which the code does not
 compute), so two same-site cross-origin documents share a cluster.
+`DocumentsInAClusterShareSite` states that guarantee: documents sharing an agent
+cluster share a site.  The spec makes them same origin only for an origin-keyed
+cluster, and two same-origin documents can still be in different agents when
+they are in different browsing context groups.
 
 `RemoveNavigable` empties a destroyed group's top-level browsing context set
 and keeps its site→cluster map, so the group is never reused.  The spec's agent
