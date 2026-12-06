@@ -64,7 +64,11 @@ pub(crate) type VideoPaintRegistry = HashMap<(DocumentId, NodeId), VideoPaintId>
 /// The media pipelines each document's `<video>` elements created.
 pub(crate) type MediaPipelineRegistry = HashMap<DocumentId, Vec<MediaPipelineId>>;
 
-/// Documents `window.open` created while JS runs, keyed by document id.
+/// Documents `window.open` created inside a script, keyed by document id.  The
+/// content process drains it after each event-loop iteration: `window.open`
+/// creates the popup's realm and document before it returns, while the
+/// content-process record that addresses the document is built in its own
+/// step.
 pub(crate) type NewDocumentRegistry =
     HashMap<DocumentId, (EnvironmentSettingsObject, Rc<RefCell<BaseDocument>>)>;
 
@@ -355,10 +359,8 @@ pub struct GlobalScope {
     owned_workers: GcCell<Vec<OwnedWorkerChannel>>,
 
     /// Shared registry for newly-created traversable documents (window.open).
-    /// Set by `ContentProcess` before running JS that may trigger
-    /// `the_rules_for_choosing_a_navigable`. Both GlobalScope (to insert)
-    /// and ContentProcess (to retrieve) share the same `Rc`, so no separate
-    /// flush step is needed.
+    /// Set by `ContentProcess` on every realm it creates; `GlobalScope` inserts
+    /// a document, the process drains it. Both share the same `Rc`.
     #[ignore_trace]
     new_document_registry: Rc<RefCell<Option<Rc<RefCell<NewDocumentRegistry>>>>>,
 
@@ -1325,10 +1327,10 @@ impl GlobalScope {
     ) -> Result<u32, String> {
         // Note: This helper continues the `timer initialization steps` algorithm at the `GlobalScope`-owned pieces. The mixin implementation already handled the preliminary timeout conversion, clamping, and task setup.
 
-        // Step 2: "If previousId was given, let id be previousId; otherwise, let id be an implementation-defined integer that is greater than zero and does not already exist in global's map of setTimeout and setInterval IDs."
+        // Step 3: "If previousId was given, let id be previousId; otherwise, let id be an implementation-defined integer that is greater than zero and does not already exist in global's map of setTimeout and setInterval IDs."
         let timer_id = previous_id.unwrap_or_else(|| self.next_timer_id(ec));
 
-        // Step 11: "Set uniqueHandle to the result of running steps after a timeout given global, \"setTimeout/setInterval\", timeout, and completionStep."
+        // Step 13: "Set uniqueHandle to the result of running steps after a timeout given global, \"setTimeout/setInterval\", timeout, and completionStep."
         // Note: The content process main thread runs the in-parallel steps of "run steps
         // after a timeout"; recording the expiry time here is what its main loop waits on.
         let timer_key = self.next_timer_key()?;
@@ -1350,7 +1352,7 @@ impl GlobalScope {
             nesting_level,
         );
 
-        // Step 12: "Set global's map of setTimeout and setInterval IDs[id] to uniqueHandle."
+        // Step 14: "Set global's map of setTimeout and setInterval IDs[id] to uniqueHandle."
         let mut timers = self.window_timers.borrow_mut(ec);
         if let Some(index) = timers.iter().position(|entry| entry.id == timer_id) {
             timers.remove(index);
@@ -1364,7 +1366,7 @@ impl GlobalScope {
             timeout_ms,
         });
 
-        // Step 13: "Return id."
+        // Step 15: "Return id."
         Ok(timer_id)
     }
 
@@ -1430,7 +1432,7 @@ impl GlobalScope {
             timer_id, timer_key, timer.repeat
         ));
 
-        // Step 12: "Otherwise, remove global's map of setTimeout and setInterval IDs[id]."
+        // Step 9.12: "Otherwise, remove global's map of setTimeout and setInterval IDs[id]."
         if !timer.repeat {
             self.window_timers
                 .borrow_mut(ec)
@@ -1438,7 +1440,7 @@ impl GlobalScope {
             return Ok(());
         }
 
-        // Step 11: "If repeat is true, then perform the timer initialization steps again, given global, handler, timeout, arguments, true, and id."
+        // Step 9.11: "If repeat is true, then perform the timer initialization steps again, given global, handler, timeout, arguments, true, and id."
         let next_nesting_level = self
             .current_timer_nesting_level()
             .unwrap_or(0)
@@ -1490,10 +1492,37 @@ impl GlobalScope {
         parent_engine: Option<&mut Engine>,
         new_traversable_id: NavigableId,
         target_name: Option<String>,
+        tracer: &mut verification::TLATracer,
     ) -> Result<CreatedBrowsingContextAndDocument, String> {
         let event_sender = self
             .event_sender()
             .ok_or_else(|| String::from("GlobalScope has no event sender"))?;
+        // Step 1: "Let openerTopLevelBrowsingContext be opener's top-level traversable's active
+        // browsing context."
+        // Step 2: "Let group be openerTopLevelBrowsingContext's group."
+        // Step 3: "Assert: group is non-null, as navigating invokes this directly."
+        // Note: Runs in the user agent, which the creation request asks for it.
+        // Step 4: "Let browsingContext and document be the result of creating a
+        // new browsing context and document with opener's active document, null,
+        // and group."
+        // Note: The creator is this realm's document and the embedder is null;
+        // step 7 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
+        // determines the origin below, and step 9 resolves the agent (in the user
+        // agent).  This process runs steps 10, 13, 15 and 22 when the origin is
+        // the opener's; otherwise the agent's content process runs them.
+        // Step 5: "Set browsingContext's is auxiliary to true."
+        // Step 6: "Append browsingContext to group."
+        // Note: Runs in the user agent, which the creation request asks for both.
+        // Step 7: "Set browsingContext's opener browsing context to opener."
+        // Step 8: "Set browsingContext's virtual browsing context group ID to
+        //         openerTopLevelBrowsingContext's virtual browsing context group ID."
+        // Step 9: "Set browsingContext's opener origin at creation to opener's active
+        //         document's origin."
+        // Step 10: "Return browsingContext and document."
+        // Note: Steps 7-10 run in the user agent, except that step 10's document is
+        // the one this process created; steps 8-9 are not implemented (virtual
+        // browsing context group ids and opener origins at creation are not
+        // tracked).
         // Step 7 of <https://html.spec.whatwg.org/#creating-a-new-browsing-context>:
         // "Let origin be the result of determining the origin given about:blank,
         // sandboxFlags, and creatorOrigin."
@@ -1501,14 +1530,6 @@ impl GlobalScope {
         // origin of this window.open), so the initial about:blank Window can be reused for
         // a later same-origin navigation (step 6 of `initialise-the-document-object`).
         let creator_origin = self.origin();
-        // Step 4: "Let browsingContext and document be the result of creating a
-        // new browsing context and document with opener's active document, null,
-        // and group."
-        // Note: The creator is this realm's document and the embedder is null.
-        // The creation runs in this process because the new browsing context's
-        // agent is the opener's; steps 1, 9 and 23 of
-        // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> run in
-        // the user agent, which the creation request asks for them.
         // Step 8.9 of <https://html.spec.whatwg.org/#the-rules-for-choosing-a-navigable>: "If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set."
         // Note: The popup sandboxing flag set is what the initial about:blank
         // document is created with, and it travels with the creation request
@@ -1534,19 +1555,20 @@ impl GlobalScope {
             creator_origin,
             active_sandboxing_flag_set,
             event_sender,
+            tracer,
         )
     }
 
     /// Set the shared new-document registry that both GlobalScope and
-    /// ContentProcess access.  ContentProcess sets this before running JS
-    /// that may trigger `the_rules_for_choosing_a_navigable`.
+    /// ContentProcess access.  ContentProcess sets this on every realm it
+    /// creates, so a script's `window.open` can register the popup it creates.
     pub(crate) fn set_new_document_registry(&self, registry: Rc<RefCell<NewDocumentRegistry>>) {
         *self.new_document_registry.borrow_mut() = Some(registry);
     }
 
-    /// Clear the shared registry after JS execution completes.
-    pub(crate) fn clear_new_document_registry(&self) {
-        *self.new_document_registry.borrow_mut() = None;
+    /// The registry this realm shares with its content process, when it has one.
+    pub(crate) fn new_document_registry(&self) -> Option<Rc<RefCell<NewDocumentRegistry>>> {
+        self.new_document_registry.borrow().clone()
     }
 
     /// Register a newly-created traversable document in the shared registry.

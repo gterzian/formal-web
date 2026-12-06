@@ -4,9 +4,11 @@ EXTENDS Naturals, FiniteSets, TLC, Sequences
 CONSTANTS
     NavIDs,
     NkIDs,
+    GroupIDs,
+    ClusterIDs,
+    SiteIDs,
+    OriginIDs,
     NONE
-
-Symmetry == Permutations(NavIDs) \cup Permutations(NkIDs)
 
 BeforeUnloadState  == {"Queued", "Approved", "Aborted"}
 NavigationStatus   == {"started", "finalized", "aborted"}
@@ -18,9 +20,17 @@ VARIABLES
     navigations,
     freeNavIDs,
     freeNkIDs,
-    navigationStartQueue
+    navigationStartQueue,
+    nav_group,
+    nav_opener,
+    group_contexts,
+    group_cluster,
+    cluster_site,
+    cluster_group
 
-vars == <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
+vars == <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+          nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+          cluster_group>>
 
 ActiveNavigables  == DOMAIN navigables
 ActiveNavigations == DOMAIN navigations
@@ -33,6 +43,13 @@ Descendants(nID) ==
     LET kids == Children(nID)
     IN  kids \cup UNION {Descendants(k) : k \in kids}
 
+\* A group is unused when it holds no top-level browsing context and no agent
+\* cluster; a cluster is unused when no site key names it.
+FreeGroup(g) ==
+    group_contexts[g] = {} /\ \A s \in SiteIDs : group_cluster[g][s] = NONE
+FreeCluster(c) ==
+    cluster_site[c] = NONE
+
 TypeOK ==
     /\ \A n \in ActiveNavigables :
         /\ navigables[n].parent \in (ActiveNavigables \cup {NONE})
@@ -41,6 +58,9 @@ TypeOK ==
         /\ navigables[n].before_unload_status \subseteq (BeforeUnloadState \X NkIDs)
         /\ navigables[n].nav_status \in NavigableNavStatus
         /\ navigables[n].ongoing_nav_id \in (NkIDs \cup {NONE})
+        /\ navigables[n].origin \in OriginIDs
+        /\ navigables[n].site \in SiteIDs
+        /\ navigables[n].cluster \in (ClusterIDs \cup {NONE})
     /\ \A nk \in ActiveNavigations :
         /\ navigations[nk].navigable \in NavIDs
         /\ navigations[nk].status \in NavigationStatus
@@ -49,6 +69,12 @@ TypeOK ==
     /\ freeNkIDs  \subseteq NkIDs
     /\ \A i \in 1..Len(navigationStartQueue) :
            navigationStartQueue[i] \in ActiveNavigations
+    /\ nav_group \in [NavIDs -> GroupIDs \cup {NONE}]
+    /\ nav_opener \in [NavIDs -> (NavIDs \cup {NONE})]
+    /\ group_contexts \in [GroupIDs -> SUBSET NavIDs]
+    /\ group_cluster \in [GroupIDs -> [SiteIDs -> ClusterIDs \cup {NONE}]]
+    /\ cluster_site \in [ClusterIDs -> SiteIDs \cup {NONE}]
+    /\ cluster_group \in [ClusterIDs -> GroupIDs \cup {NONE}]
 
 Init ==
     /\ navigables  = [x \in {} |-> 0]
@@ -56,65 +82,151 @@ Init ==
     /\ freeNavIDs  = NavIDs
     /\ freeNkIDs   = NkIDs
     /\ navigationStartQueue = <<>>
+    /\ nav_group = [n \in NavIDs |-> NONE]
+    /\ nav_opener = [n \in NavIDs |-> NONE]
+    /\ group_contexts = [g \in GroupIDs |-> {}]
+    /\ group_cluster = [g \in GroupIDs |-> [s \in SiteIDs |-> NONE]]
+    /\ cluster_site = [c \in ClusterIDs |-> NONE]
+    /\ cluster_group = [c \in ClusterIDs |-> NONE]
 
-ContentCreateChildNavigable(parentID) ==
-    /\ freeNavIDs # {}
-    /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
+\* Content creates the initial about:blank document of a child navigable in
+\* this process (the origin is the creator's, so the agent cluster is the
+\* creator's).  The user agent resolves and records the agent next.
+ContentCreateChildNavigable(nID, parentID, origin, site) ==
+    /\ nID \in freeNavIDs
+    /\ parentID \in ActiveNavigables
+    /\ nav_group[parentID] # NONE
+    /\ navigables[parentID].cluster # NONE
+    /\ origin = navigables[parentID].origin
+    /\ site = navigables[parentID].site
+    /\ LET record == [ parent               |-> parentID
+                     , creation             |-> "content"
+                     , doc_status           |-> "loaded"
+                     , before_unload_status |-> {}
+                     , nav_status           |-> "InitiallyFinalized"
+                     , ongoing_nav_id       |-> NONE
+                     , origin               |-> origin
+                     , site                 |-> site
+                     , cluster              |-> NONE ]
        IN
-       /\ navigables' = navigables @@
-              (nID :> [ parent               |-> parentID
-                      , creation             |-> "content"
-                      , doc_status           |-> "loaded"
-                      , before_unload_status |-> {}
-                      , nav_status           |-> "InitiallyFinalized"
-                      , ongoing_nav_id       |-> NONE ])
+       /\ navigables' = navigables @@ (nID :> record)
+       /\ nav_group' = [nav_group EXCEPT ![nID] = nav_group[parentID]]
+       /\ nav_opener' = [nav_opener EXCEPT ![nID] = NONE]
        /\ freeNavIDs' = freeNavIDs \ {nID}
+    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_contexts,
+                   group_cluster, cluster_site, cluster_group>>
+
+\* Content creates a top-level browsing context's initial about:blank document
+\* in this process: an auxiliary one (opener non-null, in the opener's group)
+\* or one whose agent the user agent creates (no opener, a new group).
+ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
+    /\ nID \in freeNavIDs
+    /\ openerID \in (ActiveNavigables \cup {NONE})
+    /\ IF openerID = NONE THEN TRUE
+       ELSE /\ nav_group[openerID] # NONE
+            /\ navigables[openerID].cluster # NONE
+            /\ origin = navigables[openerID].origin
+            /\ site = navigables[openerID].site
+    /\ LET record == [ parent               |-> NONE
+                     , creation             |-> "content"
+                     , doc_status           |-> "loaded"
+                     , before_unload_status |-> {}
+                     , nav_status           |-> "InitiallyFinalized"
+                     , ongoing_nav_id       |-> NONE
+                     , origin               |-> origin
+                     , site                 |-> site
+                     , cluster              |-> NONE ]
+       IN
+       /\ navigables' = navigables @@ (nID :> record)
+       /\ nav_group' = [nav_group EXCEPT ![nID] =
+              IF openerID = NONE THEN NONE ELSE nav_group[openerID]]
+       /\ nav_opener' = [nav_opener EXCEPT ![nID] = openerID]
+       /\ freeNavIDs' = freeNavIDs \ {nID}
+    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_contexts,
+                   group_cluster, cluster_site, cluster_group>>
+
+\* The user agent creates a top-level browsing context and document itself: a
+\* new group, the agent cluster for the origin, the browsing context set and
+\* the document, all in the one synchronous path
+\* (`create_a_new_browsing_context_group_and_document` plus the creation call).
+UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
+    /\ nID \in freeNavIDs
+    /\ group \in GroupIDs
+    /\ cluster \in ClusterIDs
+    /\ FreeGroup(group)
+    /\ FreeCluster(cluster)
+    /\ LET record == [ parent               |-> NONE
+                     , creation             |-> "user-agent"
+                     , doc_status           |-> "loaded"
+                     , before_unload_status |-> {}
+                     , nav_status           |-> "InitiallyFinalized"
+                     , ongoing_nav_id       |-> NONE
+                     , origin               |-> origin
+                     , site                 |-> site
+                     , cluster              |-> cluster ]
+       IN
+       /\ navigables' = navigables @@ (nID :> record)
+       /\ nav_group' = [nav_group EXCEPT ![nID] = group]
+       /\ nav_opener' = [nav_opener EXCEPT ![nID] = NONE]
+       /\ freeNavIDs' = freeNavIDs \ {nID}
+       /\ group_contexts' = [group_contexts EXCEPT ![group] = {nID}]
+       /\ group_cluster' = [group_cluster EXCEPT ![group][site] = cluster]
+       /\ cluster_site' = [cluster_site EXCEPT ![cluster] = site]
+       /\ cluster_group' = [cluster_group EXCEPT ![cluster] = group]
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
 
-ContentCreateTopLevelNavigable ==
-    /\ freeNavIDs # {}
-    /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
-       IN
-       /\ navigables' = navigables @@
-              (nID :> [ parent               |-> NONE
-                      , creation             |-> "content"
-                      , doc_status           |-> "loaded"
-                      , before_unload_status |-> {}
-                      , nav_status           |-> "InitiallyFinalized"
-                      , ongoing_nav_id       |-> NONE ])
-       /\ freeNavIDs' = freeNavIDs \ {nID}
-    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
-
-UserAgentCompleteNavigableCreation(nID) ==
+\* The user agent completes a content-initiated creation: it resolves the
+\* agent cluster for the navigable's origin in its group (the group's cluster
+\* map, keyed by site), appends a top-level browsing context to the group and
+\* records the document's agent.
+UserAgentCompleteNavigableCreation(nID, group, cluster) ==
     /\ nID \in ActiveNavigables
     /\ navigables[nID].creation = "content"
-    /\ navigables' = [navigables EXCEPT ![nID].creation = "created"]
-    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
+    /\ group = nav_group[nID]
+    /\ cluster \in ClusterIDs
+    /\ \/ group_cluster[group][navigables[nID].site] = cluster
+       \/ /\ group_cluster[group][navigables[nID].site] = NONE
+          /\ FreeCluster(cluster)
+    /\ navigables' = [navigables EXCEPT ![nID].creation = "created",
+                                        ![nID].cluster = cluster]
+    /\ group_cluster' = [group_cluster EXCEPT
+                            ![group][navigables[nID].site] = cluster]
+    /\ cluster_site' = [cluster_site EXCEPT
+                            ![cluster] = navigables[nID].site]
+    /\ cluster_group' = [cluster_group EXCEPT ![cluster] = group]
+    /\ group_contexts' = [group_contexts EXCEPT
+                            ![group] = IF navigables[nID].parent = NONE
+                                       THEN @ \cup {nID} ELSE @]
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener>>
 
-UserAgentCreateNavigable ==
-    /\ freeNavIDs # {}
-    /\ LET nID == CHOOSE x \in freeNavIDs : TRUE
-       IN
-       /\ navigables' = navigables @@
-              (nID :> [ parent               |-> NONE
-                      , creation             |-> "user-agent"
-                      , doc_status           |-> "loaded"
-                      , before_unload_status |-> {}
-                      , nav_status           |-> "InitiallyFinalized"
-                      , ongoing_nav_id       |-> NONE ])
-       /\ freeNavIDs' = freeNavIDs \ {nID}
-    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
-
-ContentCompleteNavigableCreation(nID) ==
+\* The user agent places a navigation's document on the agent cluster the
+\* document's origin
+\* resolves to in the navigable's group, and replaced the navigable's document.
+AssignDocument(nk, nID, group, cluster, origin, site) ==
+    /\ nk \in ActiveNavigations
+    /\ navigations[nk].navigable = nID
+    /\ navigations[nk].status = "started"
     /\ nID \in ActiveNavigables
-    /\ navigables[nID].creation = "user-agent"
-    /\ navigables' = [navigables EXCEPT ![nID].creation = "created"]
-    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
+    /\ group = nav_group[nID]
+    /\ cluster \in ClusterIDs
+    /\ \/ group_cluster[group][site] = cluster
+       \/ /\ group_cluster[group][site] = NONE
+          /\ FreeCluster(cluster)
+    /\ navigables' = [navigables EXCEPT
+                         ![nID].origin = origin,
+                         ![nID].site = site,
+                         ![nID].cluster = cluster]
+    /\ group_cluster' = [group_cluster EXCEPT ![group][site] = cluster]
+    /\ cluster_site' = [cluster_site EXCEPT ![cluster] = site]
+    /\ cluster_group' = [cluster_group EXCEPT ![cluster] = group]
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts>>
 
 \* A child navigable is destroyed (destroy a child navigable): it and its
-\* descendants leave the user agent's navigable set, so they are no longer part
-\* of any later navigation's affected set. Their documents were destroyed with
-\* them, so no beforeunload check can target any of them.
+\* descendants leave the user agent's navigable set.  A top-level browsing
+\* context that leaves the browsing context set empties its group, which the
+\* user agent removes with its clusters.
 RemoveNavigable(nID) ==
     /\ nID \in ActiveNavigables
     /\ LET removed == {nID} \cup Descendants(nID)
@@ -123,7 +235,15 @@ RemoveNavigable(nID) ==
               <<"Queued", nk>> \notin navigables[n].before_unload_status
        /\ navigables' = [n \in ActiveNavigables \ removed |-> navigables[n]]
        /\ freeNavIDs' = freeNavIDs \cup removed
-    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
+       /\ nav_group' = [n \in NavIDs |->
+              IF n \in removed THEN NONE ELSE nav_group[n]]
+       /\ nav_opener' = [n \in NavIDs |->
+              IF n \in removed \/ nav_opener[n] \in removed THEN NONE
+              ELSE nav_opener[n]]
+       /\ group_contexts' = [g \in GroupIDs |->
+              group_contexts[g] \ removed]
+    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_cluster,
+                   cluster_site, cluster_group>>
 
 CreateNavigation(navableID) ==
     /\ freeNkIDs # {}
@@ -137,7 +257,8 @@ CreateNavigation(navableID) ==
                       , affected  |-> {} ])
        /\ freeNkIDs' = freeNkIDs \ {nk}
        /\ navigationStartQueue' = Append(navigationStartQueue, nk)
-    /\ UNCHANGED <<navigables, freeNavIDs>>
+    /\ UNCHANGED <<navigables, freeNavIDs, nav_group, nav_opener, group_contexts,
+                   group_cluster, cluster_site, cluster_group>>
 
 StartNavigating(nk) ==
     /\ LET nav       == navigations[nk]
@@ -161,7 +282,8 @@ StartNavigating(nk) ==
                              ELSE navigables[n].ongoing_nav_id ]
                   ELSE navigables[n]]
     /\ navigationStartQueue' = Tail(navigationStartQueue)
-    /\ UNCHANGED <<freeNavIDs, freeNkIDs>>
+    /\ UNCHANGED <<freeNavIDs, freeNkIDs, nav_group, nav_opener, group_contexts,
+                   group_cluster, cluster_site, cluster_group>>
 
 RunBeforeUnload(navableID, nk, outcome) ==
     /\ <<"Queued", nk>> \in navigables[navableID].before_unload_status
@@ -169,7 +291,9 @@ RunBeforeUnload(navableID, nk, outcome) ==
            [navigables EXCEPT
                ![navableID].before_unload_status =
                    (@ \ {<<"Queued", nk>>}) \cup {<<outcome, nk>>}]
-    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster,
+                   cluster_site, cluster_group>>
 
 AllResolved(navableSet, nk) ==
     \A n \in navableSet \cap ActiveNavigables :
@@ -204,7 +328,9 @@ ContinueNavigation(nk) ==
                                 IF n = navableID THEN NONE
                                 ELSE navigables[n].ongoing_nav_id ]
                      ELSE navigables[n]]
-    /\ UNCHANGED <<freeNavIDs, freeNkIDs, navigationStartQueue>>
+    /\ UNCHANGED <<freeNavIDs, freeNkIDs, navigationStartQueue, nav_group,
+                   nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
 
 Done ==
     /\ \A nk \in ActiveNavigations :
@@ -212,14 +338,24 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E parentID  \in ActiveNavigables : ContentCreateChildNavigable(parentID)
-    \/ ContentCreateTopLevelNavigable
-    \/ \E nID       \in ActiveNavigables             : UserAgentCompleteNavigableCreation(nID)
-    \/ UserAgentCreateNavigable
-    \/ \E nID       \in ActiveNavigables             : ContentCompleteNavigableCreation(nID)
-    \/ \E navableID \in ActiveNavigables             : CreateNavigation(navableID)
+    \/ \E nID \in NavIDs, parentID \in ActiveNavigables,
+          origin \in OriginIDs, site \in SiteIDs :
+             ContentCreateChildNavigable(nID, parentID, origin, site)
+    \/ \E nID \in NavIDs, openerID \in ActiveNavigables \cup {NONE},
+          origin \in OriginIDs, site \in SiteIDs :
+             ContentCreateTopLevelNavigable(nID, openerID, origin, site)
+    \/ \E nID \in NavIDs, group \in GroupIDs, cluster \in ClusterIDs,
+          origin \in OriginIDs, site \in SiteIDs :
+             UserAgentCreateNavigable(nID, group, cluster, origin, site)
+    \/ \E nID \in ActiveNavigables, group \in GroupIDs, cluster \in ClusterIDs :
+             UserAgentCompleteNavigableCreation(nID, group, cluster)
+    \/ \E navableID \in ActiveNavigables : CreateNavigation(navableID)
     \/ \E nID       \in ActiveNavigables             : RemoveNavigable(nID)
     \/ \E nk        \in ActiveNavigations            : StartNavigating(nk)
+    \/ \E nk        \in ActiveNavigations, nID \in ActiveNavigables,
+          group    \in GroupIDs, cluster \in ClusterIDs,
+          origin   \in OriginIDs, site \in SiteIDs :
+             AssignDocument(nk, nID, group, cluster, origin, site)
     \/ \E navableID \in ActiveNavigables,
           nk        \in NkIDs,
           outcome   \in {"Approved", "Aborted"}      : RunBeforeUnload(navableID, nk, outcome)
@@ -238,5 +374,53 @@ FinalizedImpliesAllApproved ==
             IN
             \A n \in participating :
                 <<"Approved", nk>> \in navigables[n].before_unload_status
+
+\* ---- Agent cluster and browsing context group invariants ----
+
+\* Every document runs in the agent cluster its site key names: the cluster's
+\* site is the document's site, and the group's cluster map records it.
+DocumentClusterMatchesSite ==
+    \A n \in ActiveNavigables :
+        IF navigables[n].cluster = NONE THEN TRUE
+        ELSE cluster_site[navigables[n].cluster] = navigables[n].site
+
+\* A cluster belongs to one group and sits in that group's map under its site.
+ClusterKeyedByClusterSite ==
+    \A c \in ClusterIDs :
+        IF cluster_site[c] = NONE THEN TRUE
+        ELSE /\ cluster_group[c] # NONE
+             /\ group_cluster[cluster_group[c]][cluster_site[c]] = c
+
+\* A document's cluster is in its browsing context's group.
+DocumentClusterInItsGroup ==
+    \A n \in ActiveNavigables :
+        IF navigables[n].cluster = NONE THEN TRUE
+        ELSE cluster_group[navigables[n].cluster] = nav_group[n]
+
+\* A group's browsing context set holds top-level browsing contexts, and each
+\* such context is in the set of its group.
+GroupContextsAreTopLevel ==
+    /\ \A g \in GroupIDs :
+           \A n \in group_contexts[g] :
+               /\ navigables[n].parent = NONE
+               /\ nav_group[n] = g
+    /\ \A n \in ActiveNavigables :
+           IF navigables[n].parent = NONE /\ nav_group[n] # NONE
+              /\ navigables[n].creation = "created"
+           THEN n \in group_contexts[nav_group[n]]
+           ELSE TRUE
+
+\* An auxiliary browsing context runs in the opener's group, and on the
+\* opener's agent when it inherits the opener's origin.
+AuxiliaryInOpenerGroup ==
+    \A n \in ActiveNavigables :
+        IF nav_opener[n] = NONE \/ nav_opener[n] \notin ActiveNavigables
+        THEN TRUE
+        ELSE /\ nav_group[n] = nav_group[nav_opener[n]]
+             /\ IF navigables[n].site = navigables[nav_opener[n]].site
+                   /\ navigables[n].cluster # NONE
+                   /\ navigables[nav_opener[n]].cluster # NONE
+                THEN navigables[n].cluster = navigables[nav_opener[n]].cluster
+                ELSE TRUE
 
 =============================================================================

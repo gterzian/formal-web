@@ -20,7 +20,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`AssignDocument`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
@@ -49,6 +49,43 @@ document's content-side command is still in flight: the user agent queues that
 command before the navigation, so the document exists in the agent's content
 process before any document the navigation creates, and the model records the
 code's order rather than gating navigation on the document step.
+
+`AssignDocument` is the placement half of `initialise the document object`:
+the user agent traces it where it fixes the destination document's agent
+(step 10's Window reuse keeps the cluster the navigable already has) with the
+navigation, the navigable, the group, the cluster, the origin and the site.  A
+navigation that obtains an agent cluster already in the group reuses it, and
+`AssignDocument` moves the navigable's document to it without changing the
+navigable's group.
+
+### Browsing context groups and agent clusters in the model
+
+Each navigable carries its origin, site and agent cluster; the model also
+keeps each group's top-level browsing context set and site→cluster map, and
+each cluster's site and group.  `UserAgentCreateNavigable` creates a group and
+its first cluster (a creation the user agent starts),
+`UserAgentCompleteNavigableCreation` joins the creator's group and records the
+cluster the origin resolved to there, and `AssignDocument` places a later
+document on a cluster of the same group.  The group changes only for a COOP
+enforcement result, which the code does not compute yet.
+
+Origins and sites are atoms of the recording: every opaque origin serializes
+as `null`, so the producers trace `partition_key()` and `identity_key()` and
+the model compares those atoms.  A cluster is keyed by site (an origin-keyed
+cluster needs an `Origin-Agent-Cluster` request, which the code does not
+compute), so two same-site cross-origin documents share a cluster.
+
+A destroyed group keeps its site→cluster map: `RemoveNavigable` empties the
+group's top-level browsing context set and leaves the map, so the group is
+never free for reuse.  The spec's agent cluster map is a weak map whose
+entries disappear with their clusters; the model abstracts that as map
+entries that outlive their documents.
+
+A sandboxed creation is not modeled: `ContentCreateChildNavigable` and
+`ContentCreateTopLevelNavigable` require the creation origin to be the
+creator's, so an opaque-origin (sandboxed) child or popup — a new agent cluster
+in its own process — has no base action and a trace that records one fails
+validation.  The verification pages create same-origin children only.
 
 ### MessagePort scope
 
@@ -184,6 +221,15 @@ action, and is deferred.
   this README and the owning feature's README, not in the spec.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
+
+- TLC evaluates a module's **`Symmetry`** operator even when the config does not
+  select it, as part of instantiating the module (`Base == INSTANCE Navigation`).
+  `Permutations` over the trace model's atom sets — one atom per id, site and
+  origin in the recording — is then enumerated before the first step, and the
+  trace validation appears to hang (a recorded session's nine site atoms is
+  already hundreds of thousands of sequences). A model that a trace consumer
+  instantiates therefore carries no `Symmetry` operator; the base model's search
+  stays small without it (183k distinct states at the capped configuration).
 
 - The macOS `/usr/bin/java` stub may fail to locate an installed JVM (e.g. under a
   restrictive sandbox). The verifier resolves `$JAVA_HOME/bin/java` when `JAVA_HOME`

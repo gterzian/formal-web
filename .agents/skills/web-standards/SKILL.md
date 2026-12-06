@@ -82,6 +82,12 @@ A step comment of the form `// Step N of <spec-url#anchor>: …` quotes another
 algorithm's step; `verify` checks it against that anchor instead of the
 enclosing item's.
 
+An attribute whose getter and setter are separate algorithm containers sharing
+one dfn (`#dom-iframe-srcdoc`, `#dom-name`) has two step lists for the same
+numbers: `verify` reads the dfn's own list and the following container whose
+first paragraph links back to the anchor, and a comment matches when it matches
+either list.
+
 ```
 node scripts/spec.mjs verify content/src/dom/event.rs
 node scripts/spec.mjs verify content/src --refresh

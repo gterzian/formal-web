@@ -9,18 +9,17 @@ use blitz_traits::shell::ColorScheme;
 use channel_messaging::PortEvent;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use ipc_messages::content::{
-    AgentClusterId, AgentId, BeforeUnloadCheckId, BeforeUnloadResult,
-    BrowsingContextAgentSelection, BrowsingContextCreationKind, BrowsingContextCreationRequest,
-    BrowsingContextGroupId, BrowsingContextId, Command as ContentCommand, DispatchEventEntry,
-    DocumentFetchId, DocumentId, EmbedderSchemeFetchId, EmbedderSchemeFetchRequested,
-    Event as ContentEvent, EventLoopId, FetchRequest as ContentFetchRequest,
-    FetchResponse as ContentFetchResponse, FinalizeNavigation as ContentFinalizeNavigation,
-    FrameId, HostMessageRequested, LoadedDocumentResponse, NavigableId, NavigateRequest,
-    NavigationFetchId, NavigationId, UserNavigationInvolvement, UserScript, WebviewId, WorkerId,
-    WorkerOwner, iframe_target_name,
+    AgentClusterId, AgentId, BeforeUnloadCheckId, BeforeUnloadResult, BrowsingContextCreationKind,
+    BrowsingContextCreationRequest, BrowsingContextGroupId, BrowsingContextId,
+    Command as ContentCommand, DispatchEventEntry, DocumentFetchId, DocumentId,
+    EmbedderSchemeFetchId, EmbedderSchemeFetchRequested, Event as ContentEvent, EventLoopId,
+    FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse,
+    FinalizeNavigation as ContentFinalizeNavigation, FrameId, HostMessageRequested,
+    LoadedDocumentResponse, NavigableId, NavigateRequest, NavigationFetchId, NavigationId,
+    UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner, iframe_target_name,
 };
 use ipc_messages::graphics::GraphicsCommand;
-use ipc_messages::origin::Origin;
+use ipc_messages::origin::{Origin, determine_the_origin};
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use ipc_messages::sandboxing::SandboxingFlagSet;
 use log::{debug, error, info, trace};
@@ -1391,41 +1390,6 @@ fn target_name_keeps_browser_ui_focus(target_name: &str) -> bool {
     !target_name.starts_with("_iframe|")
 }
 
-/// <https://html.spec.whatwg.org/multipage/#determining-the-origin>
-fn determine_the_origin(
-    url: &str,
-    sandbox_flags: SandboxingFlagSet,
-    source_origin: Option<&Origin>,
-) -> Result<Origin, String> {
-    // Step 1: "If sandboxFlags has its sandboxed origin browsing context flag set, then return
-    // a new opaque origin."
-    if sandbox_flags.forces_opaque_origin() {
-        return Ok(Origin::opaque());
-    }
-    // Step 2: "If url is null, then return a new opaque origin."
-    // Note: Not performed: a navigation response always has a URL.
-    let parsed =
-        Url::parse(url).map_err(|error| format!("failed to parse URL {url:?}: {error}"))?;
-    // Step 3: "If url is about:srcdoc:"
-    // Step 3.1: "Assert: sourceOrigin is non-null."
-    // Step 3.2: "Return sourceOrigin."
-    if parsed.scheme() == "about" && parsed.path() == "srcdoc" {
-        return source_origin.cloned().ok_or_else(|| {
-            String::from("an about:srcdoc document was created without a source origin")
-        });
-    }
-    // Step 4: "If url matches about:blank and sourceOrigin is non-null, then return
-    // sourceOrigin."
-    if parsed.scheme() == "about"
-        && parsed.path() == "blank"
-        && let Some(source_origin) = source_origin
-    {
-        return Ok(source_origin.clone());
-    }
-    // Step 5: "Return url's origin."
-    Ok(Origin::from_url(&parsed))
-}
-
 fn child_navigable_ids_by_parent(state: &UserAgentState) -> HashMap<NavigableId, Vec<NavigableId>> {
     let mut children_by_parent = HashMap::new();
     for (candidate_id, navigable) in &state.navigables {
@@ -2288,10 +2252,6 @@ struct CreatedBrowsingContextAndDocument {
     browsing_context_id: BrowsingContextId,
     document_id: DocumentId,
     event_loop_id: EventLoopId,
-    /// Where the document's agent runs relative to the content process that
-    /// asked; `None` when the user agent started the creation and no process
-    /// waits for an answer.
-    agent_selection: Option<BrowsingContextAgentSelection>,
 }
 
 /// What a content process already created for a new top-level traversable
@@ -2301,7 +2261,6 @@ struct CreatedBrowsingContextAndDocument {
 /// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-traversable>.
 struct ContentCreatedTopLevelTraversable {
     document_id: DocumentId,
-    event_loop_id: EventLoopId,
 }
 
 /// The document state a navigable is initialized with: this codebase's
@@ -2469,13 +2428,33 @@ impl UserAgentWorker {
         })
     }
 
+    /// The agent cluster of a browsing context group that holds the window
+    /// agent running on `event_loop_id`.
+    fn agent_cluster_id_for_event_loop(
+        &self,
+        browsing_context_group_id: BrowsingContextGroupId,
+        event_loop_id: EventLoopId,
+    ) -> Option<AgentClusterId> {
+        let Agent::Window(window_agent) = self.state.agents.get(&event_loop_id)? else {
+            return None;
+        };
+        self.state
+            .browsing_context_group_set
+            .members
+            .get(&browsing_context_group_id)?
+            .agent_cluster_map
+            .values()
+            .find(|cluster| cluster.similar_origin_window_agent == window_agent.id)
+            .map(|cluster| cluster.id)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
     fn obtain_similar_origin_window_agent(
         &mut self,
         origin: &Origin,
         browsing_context_group_id: BrowsingContextGroupId,
         requests_oac: bool,
-    ) -> Result<EventLoopId, String> {
+    ) -> Result<(EventLoopId, AgentClusterId), String> {
         let group = self
             .state
             .browsing_context_group_set
@@ -2533,13 +2512,13 @@ impl UserAgentWorker {
                     Agent::Window(window_agent)
                         if window_agent.id == cluster.similar_origin_window_agent =>
                     {
-                        Some(window_agent.event_loop.event_loop_id)
+                        Some((window_agent.event_loop.event_loop_id, cluster.id))
                     }
                     _ => None,
                 })
             });
-        let event_loop_id = if let Some(event_loop_id) = recorded_agent_event_loop {
-            event_loop_id
+        let (event_loop_id, cluster_id) = if let Some(found) = recorded_agent_event_loop {
+            found
         } else {
             // Step 6.1: Let agentCluster be a new agent cluster.
             // Step 6.2: Set agentCluster's cross-origin isolation mode to
@@ -2578,30 +2557,33 @@ impl UserAgentWorker {
                 );
             }
             let is_origin_keyed = matches!(key, AgentClusterKey::Origin(_));
+            let cluster_id = AgentClusterId::new();
             group.agent_cluster_map.insert(
                 key,
                 AgentCluster {
-                    id: AgentClusterId::new(),
+                    id: cluster_id,
                     cross_origin_isolation_mode: group.cross_origin_isolation_mode,
                     is_origin_keyed,
                     similar_origin_window_agent: agent_id,
                 },
             );
-            event_loop_id
+            (event_loop_id, cluster_id)
         };
         // Step 7: Return the single similar-origin window agent contained in
         // group's agent cluster map[key].
-        Ok(event_loop_id)
+        Ok((event_loop_id, cluster_id))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-browsing-context>
     fn create_a_new_top_level_browsing_context(
         &mut self,
         traversable_id: NavigableId,
+        sandboxing_flags: SandboxingFlagSet,
     ) -> Result<CreatedBrowsingContextAndDocument, String> {
         // Step 1: Let group and document be the result of creating a new
         //         browsing context group and document.
-        let created = self.create_a_new_browsing_context_group_and_document(traversable_id)?;
+        let created = self
+            .create_a_new_browsing_context_group_and_document(traversable_id, sandboxing_flags)?;
         // Step 2: Return group's browsing context set[0] and document.
         // Note: The group is created empty, so the browsing context created by
         // step 1 is its first and only member.
@@ -2612,6 +2594,7 @@ impl UserAgentWorker {
     fn create_a_new_browsing_context_group_and_document(
         &mut self,
         traversable_id: NavigableId,
+        sandboxing_flags: SandboxingFlagSet,
     ) -> Result<CreatedBrowsingContextAndDocument, String> {
         // Step 1: Let group be a new browsing context group.
         let browsing_context_group_id = self.state.browsing_context_group_set.next_group_id();
@@ -2643,13 +2626,21 @@ impl UserAgentWorker {
         let browsing_context_id = BrowsingContextId::new();
         let document_id = DocumentId::new();
         let origin = Origin::opaque();
-        let event_loop_id =
+        let (event_loop_id, cluster_id) =
             self.obtain_similar_origin_window_agent(&origin, browsing_context_group_id, false)?;
         // The user agent starts the creation: it created this navigable's
         // agent above and now asks that agent's content process to run the
         // document-owning half of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>.
-        verification::tla_log!(self.tla_tracer, "UserAgentCreateNavigable", traversable_id);
+        verification::tla_log!(
+            self.tla_tracer,
+            "UserAgentCreateNavigable",
+            traversable_id,
+            browsing_context_group_id,
+            cluster_id,
+            origin.partition_key(),
+            origin.site().identity_key()
+        );
         if startup_debug_enabled() {
             trace!(
                 "[startup-debug][user-agent] create_a_new_browsing_context_group_and_document sending CreateBrowsingContextDocument traversable={} document={} event_loop={}",
@@ -2663,7 +2654,7 @@ impl UserAgentWorker {
             None,
             None,
             &origin,
-            SandboxingFlagSet::default(),
+            sandboxing_flags,
             true,
         )?;
         if startup_debug_enabled() {
@@ -2697,7 +2688,6 @@ impl UserAgentWorker {
             browsing_context_id,
             document_id,
             event_loop_id,
-            agent_selection: None,
         })
     }
 
@@ -2708,6 +2698,8 @@ impl UserAgentWorker {
         opener_navigable_id: NavigableId,
         content_created: ContentCreatedTopLevelTraversable,
         origin: &Origin,
+        sandboxing_flags: SandboxingFlagSet,
+        document_created: bool,
     ) -> Result<CreatedBrowsingContextAndDocument, String> {
         // Step 1: Let openerTopLevelBrowsingContext be opener's top-level
         //         traversable's active browsing context.
@@ -2725,7 +2717,6 @@ impl UserAgentWorker {
         let browsing_context_group_id =
             self.browsing_context_group_id_for(opener_browsing_context_id)?;
         let browsing_context_id = BrowsingContextId::new();
-        let requesting_event_loop_id = content_created.event_loop_id;
 
         // Step 4: Let browsingContext and document be the result of creating a
         //         new browsing context and document with opener's active
@@ -2736,9 +2727,8 @@ impl UserAgentWorker {
         // agent when the initial document inherits the opener's origin, and its
         // own agent cluster when the popup sandboxing flag set made the origin
         // opaque.
-        let resolved_event_loop_id =
+        let (resolved_event_loop_id, resolved_cluster_id) =
             self.obtain_similar_origin_window_agent(origin, browsing_context_group_id, false)?;
-        let creates_the_document_here = resolved_event_loop_id == requesting_event_loop_id;
         // Step 5: Set browsingContext's is auxiliary to true.
         // Step 6: Append browsingContext to group.
         // Note: `create_a_new_browsing_context_and_document` inserts the
@@ -2756,6 +2746,41 @@ impl UserAgentWorker {
             true,
             origin,
         )?;
+        verification::tla_log!(
+            self.tla_tracer,
+            "UserAgentCompleteNavigableCreation",
+            traversable_id,
+            browsing_context_group_id,
+            resolved_cluster_id
+        );
+        // Steps 10, 13, 15 and 22 create the popup's document on the agent's
+        // content process.  The content process created it itself when the
+        // creation origin is the opener's origin, whose agent cluster is the
+        // opener's; otherwise (a new opaque origin) the agent's process is
+        // asked for it.
+        let opener_event_loop_id = self
+            .state
+            .traversable_handles
+            .get(&opener_navigable_id)
+            .copied();
+        if document_created {
+            if opener_event_loop_id != Some(resolved_event_loop_id) {
+                error!(
+                    "the content process created the initial document of auxiliary navigable {traversable_id}, but its origin's agent runs on event loop {resolved_event_loop_id}"
+                );
+            }
+        } else {
+            self.send_create_browsing_context_document(
+                resolved_event_loop_id,
+                traversable_id,
+                content_created.document_id,
+                None,
+                None,
+                origin,
+                sandboxing_flags,
+                false,
+            )?;
+        }
 
         // Step 7: Set browsingContext's opener browsing context to opener.
         // Note: Set by `create_a_new_top_level_traversable` after this
@@ -2772,11 +2797,6 @@ impl UserAgentWorker {
             browsing_context_id,
             document_id: content_created.document_id,
             event_loop_id: resolved_event_loop_id,
-            agent_selection: Some(if creates_the_document_here {
-                BrowsingContextAgentSelection::Local
-            } else {
-                BrowsingContextAgentSelection::Remote
-            }),
         })
     }
 
@@ -2852,14 +2872,15 @@ impl UserAgentWorker {
         //         sandboxing flags given browsingContext and embedder.
         // Step 7: Let origin be the result of determining the origin given
         //         about:blank, sandboxFlags, and creatorOrigin.
-        // Note: The caller determined the origin (the content process for a
-        // content-initiated creation, this process for a user-agent-initiated
-        // one) and passes it as `origin`.
+        // Note: The caller determined the origin and the sandboxing flags (the
+        // content process for a content-initiated creation, this process for a
+        // user-agent-initiated one) and passes them on: `origin` here, the flags
+        // with the document-owning command.
         // Step 8: Let permissionsPolicy be the result of creating a permissions
         //         policy given embedder and origin.
-        // Note: Steps 2-8 are not implemented beyond the caller's origin:
-        // creation time, creator base URL and permissions policy are not
-        // tracked.
+        // Note: Steps 2-8 are not implemented beyond the caller's origin and
+        // sandboxing flags: creation time, creator base URL and permissions
+        // policy are not tracked.
         // Step 9: Let agent be the result of obtaining a similar-origin window
         //         agent given origin, group, and false.
         // Note: The caller resolved the agent's event loop: a new agent cluster
@@ -2986,7 +3007,7 @@ impl UserAgentWorker {
         target_name: Option<String>,
         active_sandboxing_flags: SandboxingFlagSet,
         origin: &Origin,
-        agent_selection: Option<ipc::IpcSender<BrowsingContextAgentSelection>>,
+        document_created: bool,
     ) -> Result<NavigableId, String> {
         // Step 1: Let parentNavigable be element's node navigable.
         // Note: Ran in content: the iframe element's node navigable, passed as
@@ -3002,14 +3023,6 @@ impl UserAgentWorker {
         let target_name =
             iframe_target_name(parent_navigable_id, content_navigable_id, content_frame_id);
         if let Some(navigable_id) = find_navigable_by_target_name(&self.state, &target_name) {
-            // A creation request names a fresh synthetic target, so an existing
-            // navigable here is a duplicate request whose document already
-            // exists; answer so the caller does not wait for a selection.
-            if let Some(agent_selection) = agent_selection
-                && let Err(error) = agent_selection.send(BrowsingContextAgentSelection::Remote)
-            {
-                error!("failed to answer the browsing context agent selection: {error}");
-            }
             return Ok(navigable_id);
         }
 
@@ -3042,10 +3055,11 @@ impl UserAgentWorker {
         // new browsing context and document given element's node document,
         // element, and group.
         // Note: The user-agent portion of this step is the group membership,
-        // the agent selection and the document state (steps 1, 9 and 23 of
+        // the agent cluster and the document state (steps 1, 9 and 23 of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>).
-        // Step 9 runs here, before the content process creates the realm, so a
-        // child whose origin belongs to another agent cluster gets its document
+        // Step 9 runs here: a child whose origin is its creator's inherited the
+        // creator's cluster, so the content process created the realm already;
+        // a child whose origin is a new opaque origin gets its document created
         // in that cluster's process.
         let group_id = self
             .state
@@ -3057,9 +3071,8 @@ impl UserAgentWorker {
                     "missing browsing context group for top-level browsing context {top_level_browsing_context_id}"
                 )
             })?;
-        let resolved_event_loop_id =
+        let (resolved_event_loop_id, resolved_cluster_id) =
             self.obtain_similar_origin_window_agent(origin, group_id, false)?;
-        let creates_the_document_here = resolved_event_loop_id == parent_event_loop_id;
 
         // Step 6: Let documentState be a new document state, with document,
         //         initiator origin, origin, navigable target name, and about base
@@ -3173,31 +3186,32 @@ impl UserAgentWorker {
         verification::tla_log!(
             self.tla_tracer,
             "UserAgentCompleteNavigableCreation",
-            traversable_id
+            traversable_id,
+            group_id,
+            resolved_cluster_id
         );
-        // The content process waits for the agent selection before creating the
-        // child's document; answer once the navigable exists, and ask the child
-        // agent's process for the document when it is not the requesting one.
-        if let Some(agent_selection) = agent_selection {
-            if creates_the_document_here {
-                if let Err(error) = agent_selection.send(BrowsingContextAgentSelection::Local) {
-                    error!("failed to answer the browsing context agent selection: {error}");
-                }
-            } else {
-                self.send_create_browsing_context_document(
-                    resolved_event_loop_id,
-                    traversable_id,
-                    document_id,
-                    Some(content_frame_id),
-                    Some(parent_navigable_id),
-                    origin,
-                    active_sandboxing_flags,
-                    false,
-                )?;
-                if let Err(error) = agent_selection.send(BrowsingContextAgentSelection::Remote) {
-                    error!("failed to answer the browsing context agent selection: {error}");
-                }
+        // Steps 10, 13, 15 and 22 create the child's document on the agent's
+        // content process.  The content process created it itself when the
+        // creation origin is its creator's origin, whose agent cluster is this
+        // process's; otherwise (a new opaque origin) the agent's process is
+        // asked for it.
+        if document_created {
+            if resolved_event_loop_id != parent_event_loop_id {
+                error!(
+                    "the content process created the initial document of child navigable {traversable_id}, but its origin's agent runs on event loop {resolved_event_loop_id}"
+                );
             }
+        } else {
+            self.send_create_browsing_context_document(
+                resolved_event_loop_id,
+                traversable_id,
+                document_id,
+                Some(content_frame_id),
+                Some(parent_navigable_id),
+                origin,
+                active_sandboxing_flags,
+                false,
+            )?;
         }
         Ok(traversable_id)
     }
@@ -3593,7 +3607,7 @@ impl UserAgentWorker {
             (!noopener).then_some(source_navigable_id),
             &Origin::opaque(),
             SandboxingFlagSet::default(),
-            None,
+            false,
         )
     }
 
@@ -3822,7 +3836,7 @@ impl UserAgentWorker {
                     None,
                     &Origin::opaque(),
                     SandboxingFlagSet::default(),
-                    None,
+                    false,
                 )
                 .inspect_err(|_| {
                     self.state.user_scripts.remove(&traversable_id);
@@ -3897,11 +3911,8 @@ impl UserAgentWorker {
             kind,
             origin,
             sandboxing_flags,
-            agent_selection,
+            document_created,
         } = request;
-        // The content process waits for the agent selection before creating the
-        // document, so every failure path must answer it too.
-        let answer_on_failure = agent_selection.clone();
         let result: Result<(), String> = (|| {
             match kind {
                 BrowsingContextCreationKind::Child {
@@ -3918,7 +3929,7 @@ impl UserAgentWorker {
                         target_name,
                         sandboxing_flags,
                         &origin,
-                        agent_selection,
+                        document_created,
                     )?;
                 }
                 BrowsingContextCreationKind::Auxiliary {
@@ -3926,27 +3937,14 @@ impl UserAgentWorker {
                     document_id,
                     target_name,
                 } => {
-                    let event_loop_id = self
-                        .state
-                        .traversable_handles
-                        .get(&opener_navigable_id)
-                        .copied()
-                        .ok_or_else(|| {
-                            format!(
-                                "creation request: opener navigable {opener_navigable_id} has no event loop"
-                            )
-                        })?;
                     self.create_a_new_top_level_traversable(
                         navigable_id,
                         target_name.unwrap_or_default(),
-                        Some(ContentCreatedTopLevelTraversable {
-                            document_id,
-                            event_loop_id,
-                        }),
+                        Some(ContentCreatedTopLevelTraversable { document_id }),
                         Some(opener_navigable_id),
                         &origin,
                         sandboxing_flags,
-                        agent_selection,
+                        document_created,
                     )?;
                 }
                 BrowsingContextCreationKind::TopLevel {
@@ -3960,7 +3958,7 @@ impl UserAgentWorker {
                         opener_navigable_id,
                         &origin,
                         sandboxing_flags,
-                        agent_selection,
+                        document_created,
                     )?;
                 }
             }
@@ -3971,12 +3969,6 @@ impl UserAgentWorker {
         })();
         if let Err(error) = result {
             error!("failed to create browsing context {navigable_id}: {error}");
-            if let Some(agent_selection) = answer_on_failure
-                && let Err(send_error) =
-                    agent_selection.send(BrowsingContextAgentSelection::Failed(error.clone()))
-            {
-                error!("failed to answer the browsing context agent selection: {send_error}");
-            }
         }
     }
 
@@ -3990,7 +3982,7 @@ impl UserAgentWorker {
         opener_navigable_id: Option<NavigableId>,
         creation_origin: &Origin,
         sandboxing_flags: SandboxingFlagSet,
-        agent_selection: Option<ipc::IpcSender<BrowsingContextAgentSelection>>,
+        document_created: bool,
     ) -> Result<NavigableId, String> {
         // Step 1: Let document be null.
         // Step 2: If opener is null, then set document to the second return
@@ -3999,14 +3991,16 @@ impl UserAgentWorker {
         // Step 3: Otherwise, set document to the second return value of
         //         creating a new auxiliary browsing context and document given
         //         opener.
-        // Note: `opener_document` carries the document the content process
-        // already created for a non-null opener, because a `window.open`
-        // document's realm has to be reachable from the opener's realm; with a
-        // null opener the user agent creates the browsing context and document
-        // itself, which spawns the content process that runs them.
-        let content_created_document = opener_document.is_some();
+        // Note: `opener_document` carries the document id the content process
+        // reserved for a non-null opener, so the popup's document and the
+        // WindowProxy the opener holds name the same document.  With a null
+        // opener the user agent creates the group, its agent and the reserved
+        // document id itself; either way the document-owning steps run on the
+        // agent's content process, which both branches ask for it.
         let created = match opener_document {
-            None => self.create_a_new_top_level_browsing_context(traversable_id)?,
+            None => {
+                self.create_a_new_top_level_browsing_context(traversable_id, sandboxing_flags)?
+            }
             Some(content_created) => self.create_a_new_auxiliary_browsing_context_and_document(
                 traversable_id,
                 opener_navigable_id.ok_or_else(|| {
@@ -4014,6 +4008,8 @@ impl UserAgentWorker {
                 })?,
                 content_created,
                 creation_origin,
+                sandboxing_flags,
+                document_created,
             )?,
         };
 
@@ -4105,13 +4101,6 @@ impl UserAgentWorker {
         // document and asked for the creation; the user agent's half of
         // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> ran
         // above.
-        if content_created_document {
-            verification::tla_log!(
-                self.tla_tracer,
-                "UserAgentCompleteNavigableCreation",
-                traversable_id
-            );
-        }
 
         // Step 12: Invoke WebDriver BiDi navigable created with traversable and
         //          openerNavigableForWebDriver.
@@ -4135,28 +4124,6 @@ impl UserAgentWorker {
             error!("failed to register webview with graphics process: {error}");
         }
         // Step 13: Return traversable.
-        // The content process waits for the agent selection before creating the
-        // popup's document; answer once the navigable and its browsing context
-        // exist.
-        if let Some(agent_selection) = agent_selection
-            && let Some(selection) = created.agent_selection
-        {
-            if matches!(&selection, BrowsingContextAgentSelection::Remote) {
-                self.send_create_browsing_context_document(
-                    created.event_loop_id,
-                    traversable_id,
-                    created.document_id,
-                    None,
-                    None,
-                    creation_origin,
-                    sandboxing_flags,
-                    false,
-                )?;
-            }
-            if let Err(error) = agent_selection.send(selection) {
-                error!("failed to answer the browsing context agent selection: {error}");
-            }
-        }
         Ok(traversable_id)
     }
 
@@ -4358,6 +4325,7 @@ impl UserAgentWorker {
     fn initialise_the_document_object(
         &mut self,
         traversable_id: NavigableId,
+        navigation_id: NavigationId,
         destination_origin: &Origin,
     ) -> Result<Option<BrowsingContextId>, String> {
         // Step 1: "Let unsafeNavigationStartTime be the unsafe shared current time."
@@ -4405,6 +4373,33 @@ impl UserAgentWorker {
             .as_ref()
             .is_some_and(|origin| origin.same_origin(destination_origin))
         {
+            // The document keeps its agent: the Window is reused, so the
+            // placement decision is the cluster the navigable's agent already
+            // belongs to.
+            let group_id = self.browsing_context_group_id_for(browsing_context_id)?;
+            let event_loop_id = self
+                .state
+                .navigables
+                .get(&traversable_id)
+                .and_then(|navigable| navigable.event_loop_id)
+                .ok_or_else(|| format!("traversable {traversable_id} has no event loop"))?;
+            let cluster_id = self
+                .agent_cluster_id_for_event_loop(group_id, event_loop_id)
+                .ok_or_else(|| {
+                    format!(
+                        "no agent cluster in browsing context group {group_id} holds the window agent for event loop {event_loop_id}"
+                    )
+                })?;
+            verification::tla_log!(
+                self.tla_tracer,
+                "AssignDocument",
+                navigation_id,
+                traversable_id,
+                group_id,
+                cluster_id,
+                destination_origin.partition_key(),
+                destination_origin.site().identity_key()
+            );
             return Ok(Some(browsing_context_id));
         }
 
@@ -4426,12 +4421,22 @@ impl UserAgentWorker {
         // `CreateLoadedDocument` is dispatched.
         let browsing_context_group_id = self.browsing_context_group_id_for(browsing_context_id)?;
         let old_event_loop_id = self.state.traversable_handles.get(&traversable_id).copied();
-        let new_event_loop_id = self.obtain_similar_origin_window_agent(
+        let (new_event_loop_id, cluster_id) = self.obtain_similar_origin_window_agent(
             destination_origin,
             browsing_context_group_id,
             requests_oac,
         )?;
         self.reassign_traversable_event_loop(traversable_id, old_event_loop_id, new_event_loop_id);
+        verification::tla_log!(
+            self.tla_tracer,
+            "AssignDocument",
+            navigation_id,
+            traversable_id,
+            browsing_context_group_id,
+            cluster_id,
+            destination_origin.partition_key(),
+            destination_origin.site().identity_key()
+        );
         // Step 11.5: "Let realmExecutionContext be the result of creating a new realm given
         // agent and the following customizations:"
         // Step 11.6: "Set window to the global object of realmExecutionContext's Realm
@@ -5670,9 +5675,11 @@ impl UserAgentWorker {
 
         // Note: `initialise_the_document_object` selects the browsing context and event loop for
         // the new document from the destination origin.
-        let browsing_context_id = match self
-            .initialise_the_document_object(pending.traversable_id, &destination_origin)
-        {
+        let browsing_context_id = match self.initialise_the_document_object(
+            pending.traversable_id,
+            pending.navigation_id,
+            &destination_origin,
+        ) {
             Ok(browsing_context_id) => browsing_context_id,
             Err(error) => {
                 self.state

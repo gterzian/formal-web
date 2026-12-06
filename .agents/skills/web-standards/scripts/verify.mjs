@@ -180,6 +180,15 @@ function stepTextMatches(comment, renderedStep) {
   return firstWords(quoted, 6) === firstWords(renderedStep, 6);
 }
 
+function addStepText(map, number, text) {
+  const variants = map.get(number);
+  if (variants === undefined) {
+    map.set(number, [text]);
+  } else if (!variants.includes(text)) {
+    variants.push(text);
+  }
+}
+
 function collectAlgorithmSteps($, $orderedList, parentNumber, map) {
   $orderedList.children("li").each((index, listItem) => {
     const $listItem = $(listItem);
@@ -191,17 +200,15 @@ function collectAlgorithmSteps($, $orderedList, parentNumber, map) {
     $clone.find("ol").remove();
     $clone.find("dl").remove();
     $clone.find("div.dfn-panel").remove();
-    if (!map.has(fullNumber)) {
-      map.set(fullNumber, $clone.text().trim());
-    }
+    addStepText(map, fullNumber, $clone.text().trim());
 
     // Some generated specs (bikeshed) keep nested numbering as literal text
     // in separate paragraphs of the same list item, e.g. "2.1 Run ...".
     $listItem.find("p").each((_paragraphIndex, paragraph) => {
       const paragraphText = $(paragraph).text().trim();
       const embedded = /^(\d+(?:\.\d+)+)\.?\s+([\s\S]*)$/.exec(paragraphText);
-      if (embedded && !map.has(embedded[1])) {
-        map.set(embedded[1], embedded[2]);
+      if (embedded) {
+        addStepText(map, embedded[1], embedded[2]);
       }
     });
 
@@ -265,6 +272,25 @@ function collectStepsForAnchor($, anchor) {
   const enclosing = findRenderableContainer($, $element);
   if (enclosing?.type === "algorithm") {
     collectFromAlgorithmContainer($, enclosing.container, map);
+    // A getter and a setter (an attribute's define and get, a method's
+    // overloads) are separate algorithm containers that share one dfn: the
+    // following container whose prose links back to this anchor holds the
+    // other one's steps.
+    const $container =
+      $(enclosing.container).closest("div[data-algorithm]").length > 0
+        ? $(enclosing.container).closest("div[data-algorithm]")
+        : $(enclosing.container);
+    let $next = $container.nextAll("div[data-algorithm]").first();
+    while (
+        $next.length &&
+        $next
+          .children("p")
+          .first()
+          .find(`a[href="#${anchor}"]`).length > 0
+      ) {
+      collectFromAlgorithmContainer($, $next, map);
+      $next = $next.nextAll("div[data-algorithm]").first();
+    }
     return map;
   }
 
@@ -302,6 +328,23 @@ function collectStepsForAnchor($, anchor) {
     if ($followingList.length) {
       collectAlgorithmSteps($, $followingList, "", map);
     }
+    // The definition's paragraph sits in an algorithm container; a sibling
+    // container whose prose links back to the same anchor is the other half of
+    // a getter/setter pair.
+    const $blockAlgorithm = $block.closest("div[data-algorithm]");
+    if ($blockAlgorithm.length) {
+      let $next = $blockAlgorithm.nextAll("div[data-algorithm]").first();
+      while (
+        $next.length &&
+        $next
+          .children("p")
+          .first()
+          .find(`a[href="#${anchor}"]`).length > 0
+      ) {
+        collectFromAlgorithmContainer($, $next, map);
+        $next = $next.nextAll("div[data-algorithm]").first();
+      }
+    }
     return map;
   }
 
@@ -334,14 +377,14 @@ function compareStep($, anchor, step) {
   // An anchor defined in prose (an IDL attribute or method, a concept) has
   // no numbered algorithm, so only the anchor itself is checked.
   if (stepMap.size === 0) return null;
-  const rendered = stepMap.get(step.number);
-  if (rendered === undefined) {
+  const variants = stepMap.get(step.number);
+  if (variants === undefined) {
     return { message: `step ${step.number} not found in the spec algorithm` };
   }
-  if (!stepTextMatches(step.text, rendered)) {
+  if (!variants.some((rendered) => stepTextMatches(step.text, rendered))) {
     return {
       message: `step ${step.number} text does not match the spec`,
-      expected: rendered,
+      expected: variants[0],
       actual: step.text,
     };
   }

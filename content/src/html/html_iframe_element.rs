@@ -358,34 +358,27 @@ fn create_a_new_child_navigable(
     // Note: Runs after steps 4-5 because the creation request carries the
     // embedder's target name to the user agent, which records it in the
     // navigable's document state at step 6.  The parent document is the creator
-    // (`parent_origin`) and this iframe element the embedder; the algorithm
-    // creates the realm, Window and document in this process (steps 10, 13, 15
-    // and 22 of
-    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context>) and asks
-    // the user agent for the browsing context, group membership, agent and
+    // (`parent_origin`) and this iframe element the embedder.  An inherited
+    // origin's agent cluster is the creator's, so steps 10, 13, 15 and 22 of
+    // <https://html.spec.whatwg.org/#creating-a-new-browsing-context> create the
+    // realm, Window and document here; a sandboxed opaque origin belongs to a
+    // new agent cluster, so the user agent asks that agent's content process for
+    // the document and this process keeps a cross-process WindowProxy.  Either
+    // way the user agent owns the browsing context, group membership, agent and
     // session-history steps (`UserAgent::create_a_new_child_navigable`).  The
     // content navigable's id is allocated first because the request and this
     // process's document state name the same browsing context.
     let content_navigable = process.allocate_navigable_id()?;
     let content_frame_id = process.allocate_child_frame_id();
-    let top_level_traversable_id = process
+    let (parent_origin, top_level_traversable_id) = process
         .documents
         .get(&parent_document_id)
-        .map(|doc| doc.top_level_traversable_id)
-        .unwrap_or(parent_navigable);
-    let parent_origin = process
-        .documents
-        .get(&parent_document_id)
-        .map(|doc| doc.settings.origin.clone());
+        .map(|doc| (doc.settings.origin.clone(), doc.top_level_traversable_id))
+        .map(|(origin, top_level)| (Some(origin), top_level))
+        .unwrap_or((None, parent_navigable));
 
-    let task_sources = process.event_loop_task_sources();
     let event_sender = process.event_sender.clone();
-    verification::tla_log!(
-        process.tla_tracer,
-        "ContentCreateChildNavigable",
-        content_navigable,
-        parent_navigable
-    );
+    let task_sources = process.event_loop_task_sources();
     let parent_engine = &mut process
         .documents
         .get_mut(&parent_document_id)
@@ -404,16 +397,15 @@ fn create_a_new_child_navigable(
         parent_origin,
         sandboxing_flag_set,
         event_sender,
+        &mut process.tla_tracer,
     )?;
     let local_realm = match created.document {
         Some(created_document) => {
             let new_document_id = created_document.document_id;
             let (global_object, window, settings, new_document) = created_document.realm;
-
             // Register the document in ContentProcess immediately. A fresh dirty
             // flag: this child navigable's render is driven by content command
-            // handlers (event/script dispatch); resource-load re-notes via the
-            // shell provider are not connected for dynamically-created documents.
+            // handlers (event/script dispatch).
             let paint_dirty = Rc::new(PaintDirty::default());
             process.documents.insert(
                 new_document_id,
@@ -441,24 +433,23 @@ fn create_a_new_child_navigable(
                 .insert(content_navigable, new_document_id);
             Some((window, global_object))
         }
-        // The user agent obtained the agent in another content process and asks
-        // that process for the document (`Command::CreateBrowsingContextDocument`),
-        // so this process has no realm to back the contentWindow with and the
-        // WindowProxy is cross-process.
+        // The creation origin is a new opaque origin, so the child's agent is
+        // another content process's; the user agent asks that process for the
+        // document and this one keeps a cross-process WindowProxy.
         None => None,
     };
 
     // Step 6: "Let documentState be a new document state, with document, initiator origin,
     // origin, navigable target name, and about base URL."
-    // Note: The document state fields that live in content (document reference, origin) are
-    // already satisfied by the document created above. The UA-side document state (navigable
-    // tree registration, session history) is set up in the creation request's handler.
+    // Note: The document lives in the agent's content process; the user agent creates it
+    // when it handles the creation request and sends
+    // `Command::CreateBrowsingContextDocument` to that process.  This process records the
+    // element state and the WindowProxy that stands in for the child navigable until then.
     // Step 7: "Let navigable be a new navigable."
     // Note: `content_navigable` names it.
 
     // Step 8: "Initialize the navigable navigable given documentState and parentNavigable."
     // Note: The UA initializes its navigable state upon receiving the creation request.
-    // The content side already has the document created and registered.
     // Step 9: "Set element's content navigable to navigable."
     if let Some(content_document) = process.documents.get_mut(&parent_document_id) {
         content_document.navigable_container_states.insert(

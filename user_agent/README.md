@@ -42,15 +42,14 @@ enforcement result, `Origin-Agent-Cluster` request, or cross-origin isolation
 mode is computed (`swapGroup` is always false and `requestsOAC` always false).
 
 The same agent resolution places a new browsing context.  The content process
-determines its initial document's origin and asks the user agent where that
-origin's agent is before creating the realm (`BrowsingContextCreationRequest`,
-answered with `BrowsingContextAgentSelection`), because
-`creating a new browsing context and document` step 9 precedes the steps that
-create its realm.  When the agent is the requesting process's, that process
-creates the realm; otherwise the user agent sends
-`CreateBrowsingContextDocument` to the agent's process, which creates the
-document there and the requesting process keeps a cross-process WindowProxy
-for it.
+determines the initial document's origin (steps 5-7 of `creating a new
+browsing context and document`) and creates the realm itself when that origin
+is its creator's: the agent cluster is then the creator's, whose agent is this
+process.  A creation whose origin is a new opaque origin leaves the realm to
+the agent's process: the creation request carries the origin and the
+sandboxing flags, the user agent resolves the origin's agent cluster in the
+group and sends `CreateBrowsingContextDocument` to that agent's process, and
+the requesting process keeps a cross-process WindowProxy for the navigable.
 
 ### The traversable's event-loop binding
 
@@ -103,13 +102,14 @@ from the opener's realm.  A caller that already holds the document passes it
 The same holds for creation itself: a browsing context is created by whichever
 process started the flow.  `handle_create_browsing_context_requested` runs the
 user-agent half for a request a content process sent with the initial
-document's origin.  When the origin's agent is the requesting process's, the
-content process creates the realm after the answer; otherwise the user agent
-creates the agent (or reuses the group's cluster) and sends
-`CreateBrowsingContextDocument` to that agent's process, so the
-process runs the document-owning half.  Creation and navigation travel on
-separate messages, so a navigation of the new navigable can only be handled
-after its creation was (there is no creation folded into `NavigateRequest`).
+document's origin and whether it created the document.  When the origin's
+agent is the requesting process's, the content process created the realm
+before sending the request; otherwise the user agent creates the agent (or
+reuses the group's cluster) and sends `CreateBrowsingContextDocument` to that
+agent's process, so that process runs the document-owning half.  Creation and
+navigation travel on separate messages, so a navigation of the new navigable
+can only be handled after its creation was (there is no creation folded into
+`NavigateRequest`).
 
 ## Document destruction
 

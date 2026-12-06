@@ -256,29 +256,12 @@ pub struct BrowsingContextCreationRequest {
     /// (<https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>).
     #[serde(default)]
     pub sandboxing_flags: SandboxingFlagSet,
-    /// Where the user agent places the document's agent.  The content process
-    /// waits for the answer before it creates the document, because
-    /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context> step 9
-    /// (obtaining the agent) precedes the steps that create the realm.  `None`
-    /// for a `TopLevel` request, where the user agent creates the document
-    /// itself.
-    #[serde(default)]
-    pub agent_selection: Option<ipc::IpcSender<BrowsingContextAgentSelection>>,
-}
-
-/// Where the user agent placed a browsing context's document agent, answered
-/// to the content process that asked.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum BrowsingContextAgentSelection {
-    /// The agent runs on the requesting content process's event loop, so the
-    /// content process creates the document.
-    Local,
-    /// The user agent obtained the agent in another process and asks that
-    /// process to create the document.
-    Remote,
-    /// The user agent could not create the browsing context; the content
-    /// process must not create a document.
-    Failed(String),
+    /// Whether the requesting content process created the initial `about:blank`
+    /// document itself.  It does so when the creation origin is the creator's
+    /// origin (so the agent cluster is the creator's, whose agent is that
+    /// process's); the user agent must then not create a document for the
+    /// browsing context.
+    pub document_created: bool,
 }
 
 /// Which creation algorithm a `BrowsingContextCreationRequest` runs, and

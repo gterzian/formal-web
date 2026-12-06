@@ -163,6 +163,17 @@ adding work to the loop:
   (`verification/verify-specs.sh`, roughly one run in five).  The pipeline
   itself is documented in `user_agent/README.md` ("Rendering pipeline").
 
+`window.open` is the one creation path that cannot wait for the content
+process's own record: the window open steps return the popup's WindowProxy, so
+the realm and document exist before the call returns.  Content creates them in
+the running script's engine and leaves only the record to the process: the new
+realm's GlobalScope shares the process's new-document registry (inherited from
+the creator realm by `create_a_new_realm`), and `run_content_message_loop`
+drains it at the top of each iteration, before a command about the popup can be
+read.  A creation whose origin is a new opaque origin (the popup sandboxing flag
+set) belongs to another agent, so the user agent asks that agent's content
+process for the document instead.
+
 ## Fetch
 
 `content/src/fetch.rs` holds the event-loop side of the Fetch spec, including

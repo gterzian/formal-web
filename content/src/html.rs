@@ -1,6 +1,11 @@
 use js_engine::{Completion, ExecutionContext, JsTypes};
+use std::{cell::RefCell, rc::Rc};
+use url::Url;
 
+use crate::js::platform_objects::with_global_scope;
 use crate::js::{Engine, Types};
+use environment_settings_object::RealmWiring;
+use event_loop::EventLoopTaskSources;
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -41,15 +46,12 @@ mod window_or_worker_global_scope;
 pub(crate) mod windowproxy;
 pub(crate) mod workers;
 
+use blitz_dom::{BaseDocument, DocumentConfig};
 use ipc::IpcSender;
 use ipc_messages::content::{
-    BrowsingContextAgentSelection, BrowsingContextCreationKind, BrowsingContextCreationRequest,
-    DocumentId, Event as ContentEvent, FrameId, NavigableId, NavigateRequest, NavigationId,
-    UserNavigationInvolvement,
+    BrowsingContextCreationKind, BrowsingContextCreationRequest, DocumentId, Event as ContentEvent,
+    FrameId, NavigableId, NavigateRequest, NavigationId, UserNavigationInvolvement,
 };
-
-use environment_settings_object::RealmWiring;
-use event_loop::EventLoopTaskSources;
 
 pub(crate) use activation_behavior::ActivationBehavior;
 pub use canvas::CanvasRenderingContext2D;
@@ -99,10 +101,6 @@ pub(crate) use workers::{
     WorkerType,
 };
 
-use blitz_dom::{BaseDocument, DocumentConfig};
-use std::{cell::RefCell, rc::Rc};
-use url::Url;
-
 /// The realm state `creating a new browsing context and document` creates: the
 /// realm's global object, its Window, its settings object, and its document.
 pub(crate) type NewRealmDocument = (
@@ -125,16 +123,16 @@ pub(crate) struct CreatedDocument {
 pub(crate) struct CreatedBrowsingContextAndDocument {
     /// The browsing context, identified by the navigable it runs as.
     pub(crate) navigable_id: NavigableId,
-    /// The document step 15 creates.  `None` when the user agent creates it,
-    /// because a top-level browsing context's agent does not exist yet, so its
-    /// own content process runs steps 10, 13, 15 and 22.
+    /// The document step 15 creates.  `None` when the creation origin is a new
+    /// opaque origin: its agent cluster is not this process's, so the user agent
+    /// asks the agent's content process for the document with
+    /// `Command::CreateBrowsingContextDocument`.
     pub(crate) document: Option<CreatedDocument>,
 }
 
 /// The `creator`, `embedder`, and `group` arguments of
 /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context>, and the
-/// event loop whose agent runs the new document's realm when that agent is one
-/// of this process's.
+/// realm the new document is created in when it is this process's.
 pub(crate) enum BrowsingContextCreation<'a> {
     /// `creator` is the parent document, `embedder` is the iframe element, and
     /// `group` is the creator document's top-level browsing context's group
@@ -143,6 +141,7 @@ pub(crate) enum BrowsingContextCreation<'a> {
         parent_traversable_id: NavigableId,
         content_frame_id: FrameId,
         target_name: Option<String>,
+        /// The creator document's realm, which the child's realm derives from.
         parent_engine: Option<&'a mut Engine>,
         task_sources: EventLoopTaskSources,
     },
@@ -153,6 +152,7 @@ pub(crate) enum BrowsingContextCreation<'a> {
     Auxiliary {
         opener_navigable_id: NavigableId,
         target_name: Option<String>,
+        /// The creator document's realm, which the popup's realm derives from.
         parent_engine: Option<&'a mut Engine>,
         task_sources: EventLoopTaskSources,
     },
@@ -220,13 +220,14 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     creator_origin: Option<environment_settings_object::Origin>,
     sandboxing_flag_set: SandboxingFlagSet,
     event_sender: IpcSender<ContentEvent>,
+    mut tracer: &mut verification::TLATracer,
 ) -> Result<CreatedBrowsingContextAndDocument, String> {
     // Step 1: "Let browsingContext be a new browsing context."
     // Note: Runs in the user agent, which creates the browsing context and
     // registers it in its browsing context group when it handles the creation
-    // request this function sends at step 25.  The caller allocates
-    // `navigable_id` first, so the request and every later message about the
-    // browsing context name the same id.
+    // request this function sends.  The caller allocates `navigable_id` first,
+    // so the request and every later message about the browsing context name
+    // the same id.
     // Step 2: "Let unsafeContextCreationTime be the unsafe shared current time."
     // Note: Not implemented: document load timing info (step 14) is not created.
     // Step 3: "Let creatorOrigin be null."
@@ -249,14 +250,49 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // are not tracked.
     // Step 7: "Let origin be the result of determining the origin given
     //         about:blank, sandboxFlags, and creatorOrigin."
-    let origin = if sandboxing_flag_set.forces_opaque_origin() {
-        environment_settings_object::Origin::opaque()
-    } else {
-        creator_origin.unwrap_or_else(environment_settings_object::Origin::opaque)
-    };
+    let origin = ipc_messages::origin::determine_the_origin(
+        "about:blank",
+        sandboxing_flag_set,
+        creator_origin.as_ref(),
+    )?;
     // Note: The inherited origin is what lets the initial about:blank Window be
     // reused for a same-origin first navigation (step 10 of
     // `initialise-the-document-object`).
+    match &creation {
+        BrowsingContextCreation::Child {
+            parent_traversable_id,
+            ..
+        } => verification::tla_log!(
+            tracer,
+            "ContentCreateChildNavigable",
+            navigable_id,
+            *parent_traversable_id,
+            origin.partition_key(),
+            origin.site().identity_key()
+        ),
+        BrowsingContextCreation::Auxiliary {
+            opener_navigable_id,
+            ..
+        } => verification::tla_log!(
+            tracer,
+            "ContentCreateTopLevelNavigable",
+            navigable_id,
+            opener_navigable_id,
+            origin.partition_key(),
+            origin.site().identity_key()
+        ),
+        BrowsingContextCreation::TopLevel {
+            opener_navigable_id,
+            ..
+        } => verification::tla_log!(
+            tracer,
+            "ContentCreateTopLevelNavigable",
+            navigable_id,
+            opener_navigable_id.map_or_else(|| String::from("none"), |id| id.to_string()),
+            origin.partition_key(),
+            origin.site().identity_key()
+        ),
+    }
     // Step 8: "Let permissionsPolicy be the result of creating a permissions
     //         policy given embedder and origin."
     // Note: Not implemented.
@@ -266,82 +302,26 @@ pub(crate) fn create_a_new_browsing_context_and_document(
     // origin and the browsing context group: a new agent cluster and agent for a
     // top-level traversable (via
     // `UserAgent::obtain_similar_origin_window_agent`), or the group's existing
-    // cluster for the origin.  Steps 10, 13, 15 and 22 then run on that agent,
-    // so this function asks where the agent is and waits for the answer before
-    // creating the realm: the content process creates it when the agent is this
-    // process's, and the user agent sends `Command::CreateBrowsingContextDocument`
-    // to the agent's process otherwise.
+    // cluster for the origin.  Steps 10, 13, 15 and 22 then run on that agent:
+    // this process runs them when the agent is its own, and the user agent asks
+    // another process for them with `Command::CreateBrowsingContextDocument`
+    // otherwise.
     let document_id = match &creation {
         BrowsingContextCreation::Child { .. } | BrowsingContextCreation::Auxiliary { .. } => {
             Some(DocumentId::new())
         }
         BrowsingContextCreation::TopLevel { .. } => None,
     };
-    let kind = match &creation {
-        BrowsingContextCreation::Child {
-            parent_traversable_id,
-            content_frame_id,
-            target_name,
-            ..
-        } => BrowsingContextCreationKind::Child {
-            parent_traversable_id: *parent_traversable_id,
-            content_frame_id: *content_frame_id,
-            document_id: document_id.ok_or_else(|| {
-                String::from("child navigable browsing context created without a document id")
-            })?,
-            target_name: target_name.clone(),
-        },
-        BrowsingContextCreation::Auxiliary {
-            opener_navigable_id,
-            target_name,
-            ..
-        } => BrowsingContextCreationKind::Auxiliary {
-            opener_navigable_id: *opener_navigable_id,
-            document_id: document_id.ok_or_else(|| {
-                String::from("auxiliary browsing context created without a document id")
-            })?,
-            target_name: target_name.clone(),
-        },
-        BrowsingContextCreation::TopLevel {
-            opener_navigable_id,
-            target_name,
-        } => BrowsingContextCreationKind::TopLevel {
-            opener_navigable_id: *opener_navigable_id,
-            target_name: target_name.clone(),
-        },
-    };
-    let (agent_selection, selection_receiver) = if document_id.is_some() {
-        let (selection_sender, selection_receiver) =
-            ipc::channel::<BrowsingContextAgentSelection>().map_err(|error| error.to_string())?;
-        (Some(selection_sender), Some(selection_receiver))
-    } else {
-        (None, None)
-    };
-    let request = BrowsingContextCreationRequest {
-        navigable_id,
-        kind,
-        origin: origin.clone(),
-        sandboxing_flags: sandboxing_flag_set,
-        agent_selection,
-    };
-    event_sender
-        .send(ContentEvent::CreateBrowsingContextRequested(request))
-        .map_err(|error| format!("failed to send browsing context creation request: {error}"))?;
-    let creates_the_document_here = match selection_receiver {
-        Some(selection_receiver) => match selection_receiver.recv() {
-            Ok(incoming) => match incoming.payload {
-                BrowsingContextAgentSelection::Local => true,
-                BrowsingContextAgentSelection::Remote => false,
-                BrowsingContextAgentSelection::Failed(error) => return Err(error),
-            },
-            Err(error) => {
-                return Err(format!(
-                    "failed to read the browsing context agent selection: {error}"
-                ));
-            }
-        },
-        None => false,
-    };
+    // Note: Step 9 runs in the user agent, but its answer differs from this process only when
+    // the creation origin is a new opaque origin: an inherited origin's agent cluster is the
+    // creator's, whose agent is this process's.  So a child or auxiliary context whose origin is
+    // the creator's origin creates its document here, and one whose origin is a sandboxed opaque
+    // origin leaves the document to the agent's process, which the user agent asks for it.
+    let document_is_created_here = matches!(
+        &creation,
+        BrowsingContextCreation::Child { .. } | BrowsingContextCreation::Auxiliary { .. }
+    ) && !sandboxing_flag_set.forces_opaque_origin()
+        && creator_origin.is_some();
     let created_document = match &mut creation {
         BrowsingContextCreation::Child {
             parent_engine,
@@ -352,7 +332,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
             parent_engine,
             task_sources,
             ..
-        } if creates_the_document_here => {
+        } if document_is_created_here => {
             let parent_engine = parent_engine.as_deref_mut();
             let task_sources = task_sources.clone();
             // Step 15: "Let document be a new Document, with: type "html";
@@ -454,14 +434,61 @@ pub(crate) fn create_a_new_browsing_context_and_document(
         | BrowsingContextCreation::Child { .. }
         | BrowsingContextCreation::Auxiliary { .. } => None,
     };
+    let document_id = created_document
+        .as_ref()
+        .map(|created_document| created_document.document_id)
+        .or(document_id);
+    let kind = match &creation {
+        BrowsingContextCreation::Child {
+            parent_traversable_id,
+            content_frame_id,
+            target_name,
+            ..
+        } => BrowsingContextCreationKind::Child {
+            parent_traversable_id: *parent_traversable_id,
+            content_frame_id: *content_frame_id,
+            document_id: document_id.ok_or_else(|| {
+                String::from("child navigable browsing context created without a document id")
+            })?,
+            target_name: target_name.clone(),
+        },
+        BrowsingContextCreation::Auxiliary {
+            opener_navigable_id,
+            target_name,
+            ..
+        } => BrowsingContextCreationKind::Auxiliary {
+            opener_navigable_id: *opener_navigable_id,
+            document_id: document_id.ok_or_else(|| {
+                String::from("auxiliary browsing context created without a document id")
+            })?,
+            target_name: target_name.clone(),
+        },
+        BrowsingContextCreation::TopLevel {
+            opener_navigable_id,
+            target_name,
+        } => BrowsingContextCreationKind::TopLevel {
+            opener_navigable_id: *opener_navigable_id,
+            target_name: target_name.clone(),
+        },
+    };
+    let request = BrowsingContextCreationRequest {
+        navigable_id,
+        kind,
+        origin,
+        sandboxing_flags: sandboxing_flag_set,
+        document_created: created_document.is_some(),
+    };
+    event_sender
+        .send(ContentEvent::CreateBrowsingContextRequested(request))
+        .map_err(|error| format!("failed to send browsing context creation request: {error}"))?;
 
     // Step 23: "Make active document."
     // Note: Runs in the user agent; the caller records the returned document in
     // `active_documents_by_traversable`.
     // Step 24: "Completely finish loading document."
-    // Note: Not run here: `Command::CreateBrowsingContextDocument` runs the
-    // parser-discovered scripts and keeps parser-discovered scripts of the
-    // initial about:blank document in content/src/main.rs.
+    // Note: The document-owning half runs in a content process: this process
+    // for an inline creation (the caller finishes the load) and
+    // `Command::CreateBrowsingContextDocument` for an opaque-origin document.
     // Step 25: "Return browsingContext and document."
     // Note: `document` is `None` when the agent is another content process's;
     // the user agent creates the document there with
@@ -477,7 +504,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
 
 /// <https://html.spec.whatwg.org/#creating-a-new-javascript-realm>
 pub(crate) fn create_a_new_realm(
-    parent_engine: Option<&mut Engine>,
+    mut parent_engine: Option<&mut Engine>,
     document: Rc<RefCell<BaseDocument>>,
     creator_origin: Option<environment_settings_object::Origin>,
     active_sandboxing_flag_set: SandboxingFlagSet,
@@ -516,7 +543,19 @@ pub(crate) fn create_a_new_realm(
     // window environment settings object) is performed by the same call, which
     // is why this function returns the settings object rather than a bare realm
     // execution context.
-    let settings = EnvironmentSettingsObject::new_in_realm(
+    let new_document_registry = match parent_engine.as_mut() {
+        Some(engine) => with_global_scope(&mut **engine, |global_scope, _ec| {
+            Ok(global_scope.new_document_registry())
+        })
+        .map_err(|error| {
+            format!(
+                "failed to read the creator realm's document registry: {}",
+                error.display()
+            )
+        })?,
+        None => None,
+    };
+    let mut settings = EnvironmentSettingsObject::new_in_realm(
         parent_engine,
         document,
         Url::parse("about:blank").map_err(|error| error.to_string())?,
@@ -535,6 +574,18 @@ pub(crate) fn create_a_new_realm(
         .with_object_any(&global_object)
         .and_then(|data| data.downcast_ref::<Window>().cloned())
         .ok_or_else(|| String::from("realm global object is not a Window"))?;
+    // The new realm shares the creator realm's document registry, so a popup
+    // its scripts open is registered where the content process drains it.
+    if let Some(registry) = new_document_registry {
+        with_global_scope(
+            &mut settings.realm_execution_context,
+            |global_scope, _ec| {
+                global_scope.set_new_document_registry(registry);
+                Ok(())
+            },
+        )
+        .map_err(|error| format!("failed to share the document registry: {}", error.display()))?;
+    }
     Ok((global_object, window, settings))
 }
 
@@ -654,27 +705,24 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
         //             traversable given currentNavigable's active browsing
         //             context, targetName, and currentNavigable."
         // <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>
-        // Note: The auxiliary browsing context reuses the opener's group and
-        // agent, so its document is created in the opener's realm, in this
-        // process; the popup sandboxing flag set (step 8.9) travels with the
-        // creation request.
+        // Note: The auxiliary browsing context reuses the opener's group.  When
+        // the initial document inherits the opener's origin its agent cluster is
+        // the opener's, so `window.open` creates the realm here and returns that
+        // WindowProxy (step 19 of the window open steps); a popup sandboxing flag
+        // set (step 8.9) that forces a new opaque origin leaves the document to
+        // the agent's content process.  The flags travel with the creation
+        // request either way.
         if !noopener && window_global.is_some() {
-            if let Some(trace_sender) = global_scope.trace_sender() {
-                let mut tracer = verification::TLATracer::new(
-                    "Navigation",
-                    "formal-web:content",
-                    Some(trace_sender),
-                );
-                verification::tla_log!(
-                    tracer,
-                    "ContentCreateTopLevelNavigable",
-                    new_traversable_id
-                );
-            }
+            let mut tracer = verification::TLATracer::new(
+                "Navigation",
+                "formal-web:content",
+                global_scope.trace_sender(),
+            );
             let created = match global_scope.create_auxiliary_context_document(
                 parent_engine,
                 new_traversable_id,
                 Some(target_name.to_owned()),
+                &mut tracer,
             ) {
                 Ok(created) => created,
                 Err(error) => {
@@ -707,9 +755,11 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
                         return_window: Some((window, global_object)),
                     }
                 }
-                // The user agent obtained the popup's agent in another content
-                // process, so this realm has no Window for it: `window.open`
-                // returns a cross-process WindowProxy.
+                // The popup's initial document has a new opaque origin (the
+                // popup sandboxing flag set), so its agent belongs to another
+                // content process: the user agent asks that process for the
+                // document and `window.open` returns this realm's
+                // cross-process WindowProxy for the navigable.
                 None => ChosenNavigableResult {
                     chosen_navigable_id: Some(created.navigable_id),
                     new_traversable: true,
@@ -742,7 +792,7 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
             } else {
                 SandboxingFlagSet::default()
             };
-        let created = match create_a_new_browsing_context_and_document(
+        let navigable_id = match create_a_new_browsing_context_and_document(
             new_traversable_id,
             BrowsingContextCreation::TopLevel {
                 opener_navigable_id,
@@ -751,8 +801,15 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
             None,
             popup_sandboxing_flag_set,
             event_sender.clone(),
-        ) {
-            Ok(created) => created,
+            &mut verification::TLATracer::new(
+                "Navigation",
+                "formal-web:content",
+                global_scope.trace_sender(),
+            ),
+        )
+        .map(|created| created.navigable_id)
+        {
+            Ok(navigable_id) => navigable_id,
             Err(error) => {
                 error!("the_rules_for_choosing_a_navigable: {error}");
                 return ChosenNavigableResult {
@@ -763,7 +820,7 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
             }
         };
         return ChosenNavigableResult {
-            chosen_navigable_id: Some(created.navigable_id),
+            chosen_navigable_id: Some(navigable_id),
             new_traversable: true,
             return_window: None,
         };

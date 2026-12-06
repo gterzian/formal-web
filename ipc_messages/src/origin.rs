@@ -1,5 +1,6 @@
 //! <https://html.spec.whatwg.org/#sites>
 
+use crate::sandboxing::SandboxingFlagSet;
 use serde::{Deserialize, Serialize};
 use url::{Origin as UrlOrigin, Url};
 use uuid::Uuid;
@@ -50,13 +51,24 @@ impl Origin {
 
     /// <https://html.spec.whatwg.org/#ascii-serialisation-of-an-origin>
     pub fn serialization(&self) -> String {
-        match self {
-            Self::Opaque(_) => String::from("null"),
-            Self::Tuple { scheme, host, port } => match port {
-                Some(port) => format!("{scheme}://{host}:{port}"),
-                None => format!("{scheme}://{host}"),
-            },
+        // Step 1: "If origin is an opaque origin, then return "null"."
+        let Self::Tuple { scheme, host, port } = self else {
+            // Steps 2-6 run only for a tuple origin.
+            return String::from("null");
+        };
+        // Step 2: "Otherwise, let result be origin's scheme."
+        // Step 3: "Append "://" to result."
+        let mut result = format!("{scheme}://");
+        // Step 4: "Append origin's host, serialized, to result."
+        result.push_str(host);
+        // Step 5: "If origin's port is non-null, append a U+003A COLON character (:), and
+        //         origin's port, serialized, to result."
+        if let Some(port) = port {
+            result.push(':');
+            result.push_str(&port.to_string());
         }
+        // Step 6: "Return result."
+        result
     }
 
     /// <https://html.spec.whatwg.org/#same-origin>
@@ -98,6 +110,41 @@ impl Origin {
             Self::Tuple { .. } => self.serialization(),
         }
     }
+}
+
+/// <https://html.spec.whatwg.org/#determining-the-origin>
+pub fn determine_the_origin(
+    url: &str,
+    sandbox_flags: SandboxingFlagSet,
+    source_origin: Option<&Origin>,
+) -> Result<Origin, String> {
+    // Step 1: "If sandboxFlags has its sandboxed origin browsing context flag set, then return
+    // a new opaque origin."
+    if sandbox_flags.forces_opaque_origin() {
+        return Ok(Origin::opaque());
+    }
+    // Step 2: "If url is null, then return a new opaque origin."
+    // Note: Not performed: a navigation response always has a URL.
+    let parsed =
+        Url::parse(url).map_err(|error| format!("failed to parse URL {url:?}: {error}"))?;
+    // Step 3: "If url is about:srcdoc:"
+    // Step 3.1: "Assert: sourceOrigin is non-null."
+    // Step 3.2: "Return sourceOrigin."
+    if parsed.scheme() == "about" && parsed.path() == "srcdoc" {
+        return source_origin.cloned().ok_or_else(|| {
+            String::from("an about:srcdoc document was created without a source origin")
+        });
+    }
+    // Step 4: "If url matches about:blank and sourceOrigin is non-null, then return
+    // sourceOrigin."
+    if parsed.scheme() == "about"
+        && parsed.path() == "blank"
+        && let Some(source_origin) = source_origin
+    {
+        return Ok(source_origin.clone());
+    }
+    // Step 5: "Return url's origin."
+    Ok(Origin::from_url(&parsed))
 }
 
 /// <https://url.spec.whatwg.org/#concept-host>
@@ -154,11 +201,29 @@ impl Site {
         }
     }
 
-    /// <https://html.spec.whatwg.org/#sites>
+    /// <https://html.spec.whatwg.org/#serialization-of-a-site>
     pub fn serialization(&self) -> String {
+        // Step 1: "If site is an opaque origin, then return "null"."
+        let Self::SchemeAndHost { scheme, host } = self else {
+            // Steps 2-5 run only for a scheme-and-host site.
+            return String::from("null");
+        };
+        // Step 2: "Let result be site[0]."
+        // Step 3: "Append "://" to result."
+        let mut result = format!("{scheme}://");
+        // Step 4: "Append site[1], serialized, to result."
+        result.push_str(host);
+        // Step 5: "Return result."
+        result
+    }
+
+    /// The site as an identity: the serialization for a scheme-and-host site,
+    /// and a distinct string per opaque site (every opaque site serializes as
+    /// "null", but each is a different site).
+    pub fn identity_key(&self) -> String {
         match self {
-            Self::Opaque(_) => String::from("null"),
-            Self::SchemeAndHost { scheme, host } => format!("{scheme}://{host}"),
+            Self::Opaque(identity) => format!("opaque:{identity}"),
+            Self::SchemeAndHost { .. } => self.serialization(),
         }
     }
 }
