@@ -279,7 +279,7 @@ fn navigate_an_iframe_or_frame(
         None,
         None,
         srcdoc_html,
-        Some(sandboxing_flags.wire_names()),
+        Some(sandboxing_flags),
     )
 }
 
@@ -402,46 +402,51 @@ fn create_a_new_child_navigable(
             task_sources,
         },
         parent_origin,
-        sandboxing_flag_set.clone(),
+        sandboxing_flag_set,
         event_sender,
     )?;
-    let Some(created_document) = created.document else {
-        return Err(format!(
-            "child navigable browsing context {content_navigable} was created without a document"
-        ));
-    };
-    let new_document_id = created_document.document_id;
-    let (global_object, window, settings, new_document) = created_document.realm;
+    let local_realm = match created.document {
+        Some(created_document) => {
+            let new_document_id = created_document.document_id;
+            let (global_object, window, settings, new_document) = created_document.realm;
 
-    // Register the document in ContentProcess immediately. A fresh dirty
-    // flag: this child navigable's render is driven by content command
-    // handlers (event/script dispatch); resource-load re-notes via the
-    // shell provider are not connected for dynamically-created documents.
-    let paint_dirty = Rc::new(PaintDirty::default());
-    process.documents.insert(
-        new_document_id,
-        ContentDocument {
-            render_cycle: 0,
-            traversable_id: content_navigable,
-            parent_traversable_id: Some(parent_navigable),
-            top_level_traversable_id,
-            frame_id: content_frame_id,
-            document: new_document,
-            settings,
-            providers: None,
-            pending_document_load: None,
-            navigable_container_states: HashMap::new(),
-            viewport_offset_x: 0.0,
-            viewport_offset_y: 0.0,
-            paint_dirty,
-            ui_state_update_noted: Cell::new(false),
-            last_scene: None,
-            last_composition: None,
-        },
-    );
-    process
-        .active_documents_by_traversable
-        .insert(content_navigable, new_document_id);
+            // Register the document in ContentProcess immediately. A fresh dirty
+            // flag: this child navigable's render is driven by content command
+            // handlers (event/script dispatch); resource-load re-notes via the
+            // shell provider are not connected for dynamically-created documents.
+            let paint_dirty = Rc::new(PaintDirty::default());
+            process.documents.insert(
+                new_document_id,
+                ContentDocument {
+                    render_cycle: 0,
+                    traversable_id: content_navigable,
+                    parent_traversable_id: Some(parent_navigable),
+                    top_level_traversable_id,
+                    frame_id: content_frame_id,
+                    document: new_document,
+                    settings,
+                    providers: None,
+                    pending_document_load: None,
+                    navigable_container_states: HashMap::new(),
+                    viewport_offset_x: 0.0,
+                    viewport_offset_y: 0.0,
+                    paint_dirty,
+                    ui_state_update_noted: Cell::new(false),
+                    last_scene: None,
+                    last_composition: None,
+                },
+            );
+            process
+                .active_documents_by_traversable
+                .insert(content_navigable, new_document_id);
+            Some((window, global_object))
+        }
+        // The user agent obtained the agent in another content process and asks
+        // that process for the document (`Command::CreateBrowsingContextDocument`),
+        // so this process has no realm to back the contentWindow with and the
+        // WindowProxy is cross-process.
+        None => None,
+    };
 
     // Step 6: "Let documentState be a new document state, with document, initiator origin,
     // origin, navigable target name, and about base URL."
@@ -463,20 +468,21 @@ fn create_a_new_child_navigable(
                 content_frame_id,
                 current_key: String::new(),
                 child_document_loaded: false,
-                sandboxing_flag_set: sandboxing_flag_set.clone(),
+                sandboxing_flag_set,
             },
         );
         // Register the iframe node -> content navigable mapping on the
         // parent realm's GlobalScope so the contentWindow binding can hand
         // out the child navigable's WindowProxy, backed by the child
-        // document's Window created in this process.
+        // document's Window when this process created it and by a
+        // cross-process proxy otherwise.
         with_global_scope(
             &mut content_document.settings.realm_execution_context,
             |global_scope, ec| {
                 global_scope.register_iframe_content_navigable(
                     iframe_node_id,
                     content_navigable,
-                    Some((window.clone(), global_object.clone())),
+                    local_realm.clone(),
                     ec,
                 )
             },
@@ -837,13 +843,13 @@ pub(crate) fn process_iframe_attributes(
             .navigable_container_states
             .get_mut(&iframe_node_id)
     {
-        state.sandboxing_flag_set = sandboxing_flag_set.clone();
+        state.sandboxing_flag_set = sandboxing_flag_set;
         if let Some(navigable_id) = state.content_navigable {
             process
                 .event_sender
                 .send(ContentEvent::IframeSandboxingFlagsUpdated {
                     navigable_id,
-                    sandboxing_flags: sandboxing_flag_set.wire_names(),
+                    sandboxing_flags: sandboxing_flag_set,
                 })
                 .map_err(|error| {
                     format!("failed to send iframe sandboxing flag update: {error}")

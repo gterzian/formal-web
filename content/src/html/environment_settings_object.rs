@@ -6,8 +6,8 @@ use ipc::IpcSender;
 use ipc_messages::content::{
     DocumentId, Event as ContentEvent, NavigableId, WindowTimerKey, WorkerId,
 };
-use url::{Origin as UrlOrigin, Url};
-use uuid::Uuid;
+pub use ipc_messages::origin::Origin;
+use url::Url;
 
 use crate::html::event_loop::EventLoopTaskSources;
 use crate::html::{SandboxingFlagSet, TimerHandler, Window};
@@ -31,68 +31,6 @@ fn timer_debug_enabled() -> bool {
 fn log_timer_debug(message: impl AsRef<str>) {
     if timer_debug_enabled() {
         debug!("[timer-debug][settings] {}", message.as_ref());
-    }
-}
-
-/// <https://html.spec.whatwg.org/#concept-settings-object-origin>
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct Origin {
-    /// <https://html.spec.whatwg.org/#ascii-serialisation-of-an-origin>
-    pub serialized: String,
-    identity: UrlOrigin,
-    partition_key: String,
-}
-
-impl Origin {
-    /// <https://html.spec.whatwg.org/#concept-origin>
-    pub(crate) fn from_url(url: &Url) -> Self {
-        Self::from_url_origin(url.origin())
-    }
-
-    /// Build a settings-object origin from a URL origin, keeping its identity
-    /// (so two opaque origins stay distinguishable) and its serialization.
-    pub(crate) fn from_url_origin(identity: UrlOrigin) -> Self {
-        let serialized = identity.unicode_serialization();
-        let partition_key = if matches!(identity, UrlOrigin::Opaque(_)) {
-            format!("opaque:{}", Uuid::new_v4())
-        } else {
-            serialized.clone()
-        };
-        Self {
-            serialized,
-            identity,
-            partition_key,
-        }
-    }
-
-    /// <https://html.spec.whatwg.org/#concept-origin-opaque>
-    pub(crate) fn opaque() -> Self {
-        Self::from_url_origin(UrlOrigin::new_opaque())
-    }
-
-    /// <https://html.spec.whatwg.org/#same-origin>
-    pub(crate) fn same_origin(&self, other: &Self) -> bool {
-        // Step 1: "If A and B are the same opaque origin, then return true."
-        // Step 2: "If A and B are both tuple origins, their schemes and ports
-        //           are identical, and their hosts are equal, then return
-        //           true."
-        // Step 3: "Return false."
-        // Note: `url::Origin`'s equality is this comparison: an opaque origin
-        // equals only itself (its identity), a tuple origin equals a tuple
-        // origin with the same scheme, host, and port.
-        self.identity == other.identity
-    }
-
-    /// <https://html.spec.whatwg.org/#concept-origin-opaque>
-    pub(crate) fn is_opaque(&self) -> bool {
-        matches!(self.identity, UrlOrigin::Opaque(_))
-    }
-
-    /// The resource partition key: the serialization, except that every opaque
-    /// origin gets its own identifier so opaque-origin documents never share a
-    /// subresource partition.
-    pub(crate) fn partition_key(&self) -> &str {
-        &self.partition_key
     }
 }
 
@@ -212,7 +150,7 @@ impl EnvironmentSettingsObject {
         let origin = creator_origin.unwrap_or_else(|| Origin::from_url(&creation_url));
         with_global_scope(&mut engine, |global_scope, _ec| {
             global_scope.set_origin(origin.clone());
-            global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set.clone());
+            global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set);
             Ok(())
         })
         .map_err(|error| {
@@ -440,7 +378,7 @@ impl EnvironmentSettingsObject {
                 origin.clone(),
                 ec,
             );
-            global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set.clone());
+            global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set);
             Ok(())
         })
         .map_err(|error| {
@@ -770,8 +708,8 @@ mod tests {
         let second =
             Origin::from_url(&Url::parse("data:text/plain,second").expect("data URL must parse"));
 
-        assert_eq!(first.serialized, "null");
-        assert_eq!(second.serialized, "null");
+        assert_eq!(first.serialization(), "null");
+        assert_eq!(second.serialization(), "null");
         assert_ne!(first.partition_key(), second.partition_key());
         assert!(!first.same_origin(&second));
         assert!(first.same_origin(&first.clone()));

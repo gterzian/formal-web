@@ -161,6 +161,16 @@ OutOfBandComputedTrace ==
        /\ Base!OutOfBandComputed(f)
        /\ Advance
 
+RenderStartedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "RenderStarted"
+    /\ Len(CurrentArgs) = 1
+    /\ LET f == EventArg(1)
+       IN
+       /\ f \in live
+       /\ Base!RenderStarted(f)
+       /\ Advance
+
 Done ==
     /\ trace_index > TraceLength
     /\ UNCHANGED vars
@@ -173,6 +183,7 @@ Next ==
     \/ FrameStoredTrace
     \/ GraphicsComputedTrace
     \/ DeadlineTrace
+    \/ RenderStartedTrace
     \/ OutOfBandComputedTrace
     \/ FrameDroppedTrace
     \/ MissedFrameTrace

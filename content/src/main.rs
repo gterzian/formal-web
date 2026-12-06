@@ -1310,6 +1310,7 @@ impl ContentProcess {
     }
 
     /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
+    #[allow(clippy::too_many_arguments)]
     fn create_a_new_browsing_context_document(
         &mut self,
         traversable_id: NavigableId,
@@ -1318,16 +1319,18 @@ impl ContentProcess {
         parent_traversable_id: Option<NavigableId>,
         top_level_traversable_id: NavigableId,
         user_scripts: Vec<UserScript>,
+        origin: SettingsOrigin,
+        sandboxing_flags: SandboxingFlagSet,
+        completes_user_agent_creation: bool,
     ) -> Result<(), String> {
         let viewport_state = self.document_viewport_state(traversable_id);
         let frame_id = frame_id.unwrap_or_default();
         let paint_dirty = Rc::new(PaintDirty::default());
-        let origin = SettingsOrigin::opaque();
         let (document_config, providers) = self.document_config(
             traversable_id,
             top_level_traversable_id,
             None,
-            origin.partition_key().to_owned(),
+            origin.partition_key(),
             Rc::clone(&paint_dirty),
             document_id,
         );
@@ -1336,7 +1339,7 @@ impl ContentProcess {
             Rc::clone(&document),
             Url::parse("about:blank").map_err(|error| error.to_string())?,
             origin,
-            SandboxingFlagSet::default(),
+            sandboxing_flags,
             traversable_id,
             document_id,
         )?;
@@ -1430,17 +1433,21 @@ impl ContentProcess {
         // Step 25: "Return browsingContext and document."
         // Note: The user agent created the navigable and the document id before
         // this command was sent; this event records that the document-owning
-        // half of the creation ran.
-        verification::tla_log!(
-            self.tla_tracer,
-            "ContentCompleteNavigableCreation",
-            traversable_id
-        );
+        // half of the creation ran, which only completes the pair of creation
+        // events when the user agent started the creation.
+        if completes_user_agent_creation {
+            verification::tla_log!(
+                self.tla_tracer,
+                "ContentCompleteNavigableCreation",
+                traversable_id
+            );
+        }
         Ok(())
     }
 
     /// <https://html.spec.whatwg.org/#initialise-the-document-object>
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn initialise_the_document_object(
         &mut self,
         traversable_id: NavigableId,
@@ -1448,6 +1455,7 @@ impl ContentProcess {
         top_level_traversable_id: NavigableId,
         final_url: &str,
         parent_traversable_id: Option<NavigableId>,
+        origin: SettingsOrigin,
         active_sandboxing_flag_set: SandboxingFlagSet,
     ) -> Result<
         (
@@ -1478,16 +1486,13 @@ impl ContentProcess {
         // Step 8: "If navigationParams's fetch controller is not null, then set fetchTimingInfo to the result of extracting the full timing info from navigationParams's fetch controller."
         // TODO: Not implemented.
         // Step 9: "Let window be null."
-        // Navigation params: the destination origin and base URL.  They are
-        // inputs to this algorithm (step 6 compares the origin with the active
-        // document's, and step 9 builds the Document from it; the document's
-        // providers resolve subresource URLs against the base URL).  An
-        // `about:blank` or `about:srcdoc` document inherits the parent
-        // document's origin and base URL; every other destination uses its
-        // URL's origin and itself as the base URL.
-        // Note: When the parent document is not in this process, a child
-        // navigating itself to an inherited-origin URL uses its active
-        // document's settings origin. A fresh URL origin is otherwise used.
+        // Note: Steps 1-9 ran in the user agent when it created the
+        // navigation params; the origin they fixed is `origin`, and this
+        // process creates the document with it.  The base URL follows the same
+        // creator-origin rule: an about:blank or about:srcdoc document
+        // resolves subresource URLs against its parent's base URL; every other
+        // destination is its own base URL.
+        let creation_url = Url::parse(final_url).map_err(|error| error.to_string())?;
         let parent_document = parent_traversable_id
             .and_then(|parent_id| {
                 self.active_documents_by_traversable
@@ -1500,12 +1505,6 @@ impl ContentProcess {
             .get(&traversable_id)
             .copied()
             .and_then(|document_id| self.documents.get(&document_id));
-        let creation_url = Url::parse(final_url).map_err(|error| error.to_string())?;
-        let inherited_origin = is_creator_origin_url(final_url).then(|| {
-            parent_document
-                .map(|document| document.settings.origin.clone())
-                .or_else(|| active_document.map(|document| document.settings.origin.clone()))
-        });
         let inherited_base_url = is_creator_origin_url(final_url).then(|| {
             parent_document
                 .and_then(|document| {
@@ -1519,21 +1518,9 @@ impl ContentProcess {
                     active_document.map(|document| document.settings.creation_url.to_string())
                 })
         });
-        let (base_url, mut origin) = match inherited_origin.flatten() {
-            Some(origin) => (
-                inherited_base_url
-                    .flatten()
-                    .or_else(|| Some(final_url.to_string())),
-                origin,
-            ),
-            None => (
-                Some(final_url.to_string()),
-                SettingsOrigin::from_url(&creation_url),
-            ),
-        };
-        if active_sandboxing_flag_set.forces_opaque_origin() {
-            origin = SettingsOrigin::opaque();
-        }
+        let base_url = inherited_base_url
+            .flatten()
+            .or_else(|| Some(final_url.to_string()));
 
         // Step 10: "If browsingContext's active document's is initial about:blank is true, and browsingContext's active document's origin is same origin-domain with navigationParams's origin, then set window to browsingContext's active window."
         // Note: Implemented here: when the traversable's active document is the initial
@@ -1600,7 +1587,7 @@ impl ContentProcess {
             traversable_id,
             top_level_traversable_id,
             base_url,
-            origin.partition_key().to_owned(),
+            origin.partition_key(),
             Rc::clone(&paint_dirty),
             document_id,
         );
@@ -1614,7 +1601,7 @@ impl ContentProcess {
                     Rc::clone(&document),
                     creation_url,
                     origin.clone(),
-                    active_sandboxing_flag_set.clone(),
+                    active_sandboxing_flag_set,
                     document_id,
                 )?;
                 reused
@@ -1697,7 +1684,8 @@ impl ContentProcess {
         parent_traversable_id: Option<NavigableId>,
         top_level_traversable_id: NavigableId,
         user_scripts: Vec<UserScript>,
-        sandboxing_flags: Vec<String>,
+        origin: SettingsOrigin,
+        sandboxing_flags: SandboxingFlagSet,
     ) -> Result<(), String> {
         let LoadedDocumentResponse {
             final_url,
@@ -1705,7 +1693,7 @@ impl ContentProcess {
             content_type: _,
             body,
         } = response;
-        let active_sandboxing_flag_set = SandboxingFlagSet::from_wire_names(&sandboxing_flags)?;
+        let active_sandboxing_flag_set = sandboxing_flags;
         let viewport_state = self.document_viewport_state(traversable_id);
         let frame_id = frame_id.unwrap_or_default();
         // This block continues <https://html.spec.whatwg.org/#navigate-html>.
@@ -1722,6 +1710,7 @@ impl ContentProcess {
                 top_level_traversable_id,
                 &final_url,
                 parent_traversable_id,
+                origin,
                 active_sandboxing_flag_set,
             )?;
 
@@ -2365,7 +2354,7 @@ impl ContentProcess {
             .map(|document| document.settings.origin.clone())
             .ok_or_else(|| format!("postMessage: unknown target document {target_document_id}"))?;
         if request.target_origin != "*"
-            && (target_origin.is_opaque() || request.target_origin != target_origin.serialized)
+            && (target_origin.is_opaque() || request.target_origin != target_origin.serialization())
         {
             return Ok(());
         }
@@ -5247,6 +5236,9 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts,
+                origin,
+                sandboxing_flags,
+                completes_user_agent_creation,
             } => {
                 self.create_a_new_browsing_context_document(
                     traversable_id,
@@ -5255,6 +5247,9 @@ impl ContentProcess {
                     parent_traversable_id,
                     top_level_traversable_id,
                     user_scripts,
+                    origin,
+                    sandboxing_flags,
+                    completes_user_agent_creation,
                 )?;
                 Ok(true)
             }
@@ -5266,6 +5261,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts,
+                origin,
                 sandboxing_flags,
             } => {
                 self.create_loaded_document(
@@ -5276,6 +5272,7 @@ impl ContentProcess {
                     parent_traversable_id,
                     top_level_traversable_id,
                     user_scripts,
+                    origin,
                     sandboxing_flags,
                 )?;
                 Ok(true)

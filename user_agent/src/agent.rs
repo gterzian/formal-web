@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 
 use ipc_messages::content::{AgentClusterId, AgentId, NavigableId, WorkerId, WorkerOwner};
+use ipc_messages::origin::{Origin, Site};
 
 use crate::event_loops::{WindowEventLoop, WorkerEventLoop};
 
@@ -27,13 +28,22 @@ pub enum CrossOriginIsolationMode {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#agent-cluster-key>
-///
-/// Origins are stored as serialized strings here until the dedicated origin
-/// model is shared across all browser components.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum AgentClusterKey {
-    Site(String),
-    Origin(String),
+    /// <https://html.spec.whatwg.org/#sites>
+    Site(Site),
+    /// <https://html.spec.whatwg.org/#concept-origin>
+    Origin(Origin),
+}
+
+impl AgentClusterKey {
+    /// The serialization the agent cluster's content process is labelled with.
+    pub fn serialization(&self) -> String {
+        match self {
+            Self::Site(site) => site.serialization(),
+            Self::Origin(origin) => origin.serialization(),
+        }
+    }
 }
 
 /// The HTML agents this user agent records: the similar-origin window

@@ -1888,7 +1888,7 @@ impl GlobalScope {
 
     /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
     pub(crate) fn active_sandboxing_flag_set(&self) -> SandboxingFlagSet {
-        self.active_sandboxing_flag_set.borrow().clone()
+        *self.active_sandboxing_flag_set.borrow()
     }
 
     /// Set the shared canvas registry that both GlobalScope and
