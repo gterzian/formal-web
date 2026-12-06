@@ -574,8 +574,8 @@ pub(crate) fn create_a_new_realm(
         .with_object_any(&global_object)
         .and_then(|data| data.downcast_ref::<Window>().cloned())
         .ok_or_else(|| String::from("realm global object is not a Window"))?;
-    // The new realm shares the creator realm's document registry, so a popup
-    // its scripts open is registered where the content process drains it.
+    // The new realm registers `window.open` documents in the creator's
+    // registry, which the content process drains.
     if let Some(registry) = new_document_registry {
         with_global_scope(
             &mut settings.realm_execution_context,
@@ -705,13 +705,12 @@ pub(crate) fn the_rules_for_choosing_a_navigable(
         //             traversable given currentNavigable's active browsing
         //             context, targetName, and currentNavigable."
         // <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>
-        // Note: The auxiliary browsing context reuses the opener's group.  When
-        // the initial document inherits the opener's origin its agent cluster is
-        // the opener's, so `window.open` creates the realm here and returns that
-        // WindowProxy (step 19 of the window open steps); a popup sandboxing flag
-        // set (step 8.9) that forces a new opaque origin leaves the document to
-        // the agent's content process.  The flags travel with the creation
-        // request either way.
+        // Note: The auxiliary browsing context reuses the opener's group.  An
+        // inherited origin's agent cluster is the opener's, so `window.open`
+        // creates the realm here and returns that WindowProxy (step 19 of the
+        // window open steps).  A popup sandboxing flag set (step 8.9) that
+        // forces a new opaque origin leaves the document to the agent's content
+        // process.  The flags travel with the creation request either way.
         if !noopener && window_global.is_some() {
             let mut tracer = verification::TLATracer::new(
                 "Navigation",

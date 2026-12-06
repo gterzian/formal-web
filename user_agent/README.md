@@ -43,13 +43,13 @@ mode is computed (`swapGroup` is always false and `requestsOAC` always false).
 
 The same agent resolution places a new browsing context.  The content process
 determines the initial document's origin (steps 5-7 of `creating a new
-browsing context and document`) and creates the realm itself when that origin
-is its creator's: the agent cluster is then the creator's, whose agent is this
-process.  A creation whose origin is a new opaque origin leaves the realm to
-the agent's process: the creation request carries the origin and the
-sandboxing flags, the user agent resolves the origin's agent cluster in the
-group and sends `CreateBrowsingContextDocument` to that agent's process, and
-the requesting process keeps a cross-process WindowProxy for the navigable.
+browsing context and document`).  When that origin is the creator's, the agent
+cluster is the creator's and this process owns the agent, so content creates
+the realm itself.  A new opaque origin belongs to a new agent cluster: the user
+agent resolves it in the group, sends `CreateBrowsingContextDocument` to that
+agent's content process, and the requesting process keeps a cross-process
+WindowProxy for the navigable.  The creation request carries the origin, the
+sandboxing flags and whether the content process created the document.
 
 ### The traversable's event-loop binding
 

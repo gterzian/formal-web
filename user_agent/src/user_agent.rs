@@ -2428,8 +2428,8 @@ impl UserAgentWorker {
         })
     }
 
-    /// The agent cluster of a browsing context group that holds the window
-    /// agent running on `event_loop_id`.
+    /// The agent cluster in `browsing_context_group_id` whose window agent runs
+    /// on `event_loop_id`.
     fn agent_cluster_id_for_event_loop(
         &self,
         browsing_context_group_id: BrowsingContextGroupId,
@@ -2753,11 +2753,10 @@ impl UserAgentWorker {
             browsing_context_group_id,
             resolved_cluster_id
         );
-        // Steps 10, 13, 15 and 22 create the popup's document on the agent's
-        // content process.  The content process created it itself when the
-        // creation origin is the opener's origin, whose agent cluster is the
-        // opener's; otherwise (a new opaque origin) the agent's process is
-        // asked for it.
+        // Steps 10, 13, 15 and 22 run on the agent's content process.  When the
+        // origin is the opener's, its agent cluster is the opener's and the
+        // content process created the document already; a new opaque origin is
+        // asked for the document here.
         let opener_event_loop_id = self
             .state
             .traversable_handles
@@ -3190,11 +3189,10 @@ impl UserAgentWorker {
             group_id,
             resolved_cluster_id
         );
-        // Steps 10, 13, 15 and 22 create the child's document on the agent's
-        // content process.  The content process created it itself when the
-        // creation origin is its creator's origin, whose agent cluster is this
-        // process's; otherwise (a new opaque origin) the agent's process is
-        // asked for it.
+        // Steps 10, 13, 15 and 22 run on the agent's content process.  When the
+        // origin is its creator's, its agent cluster is the creator's and the
+        // content process created the document already; a new opaque origin is
+        // asked for the document here.
         if document_created {
             if resolved_event_loop_id != parent_event_loop_id {
                 error!(

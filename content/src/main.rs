@@ -1056,10 +1056,10 @@ impl ContentProcess {
         FrameId::new()
     }
 
-    /// Addresses the traversable documents a script created with `window.open`
-    /// (their realms exist already; this builds the content-process record for
-    /// each).  Runs once per event-loop iteration, so the popup's document is
-    /// addressable before any command about it is handled.
+    /// Builds the content-process record for each document `window.open`
+    /// created.  The realm and document exist already; this makes them
+    /// addressable.  Runs once per event-loop iteration, before a command about
+    /// the new navigable is read.
     fn drain_new_traversable_documents(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut *self.new_document_registry.borrow_mut());
         if pending.is_empty() {
@@ -1069,9 +1069,9 @@ impl ContentProcess {
             if self.documents.contains_key(&document_id) {
                 continue;
             }
-            // The new document's own GlobalScope names the traversable it runs
-            // as; an auxiliary browsing context is a top-level traversable, so
-            // that id is also its top-level id.
+            // The new GlobalScope records the navigable id it was created for.
+            // An auxiliary browsing context is a top-level traversable, so that
+            // id is also its top-level id.
             let traversable_id = with_global_scope(settings.ec(), |global_scope, _ec| {
                 Ok(global_scope.source_navigable_id())
             })
@@ -1263,8 +1263,8 @@ impl ContentProcess {
         // Step 13: "Set up a window environment settings object with about:blank, realm execution
         // context, null, topLevelCreationURL, and topLevelOrigin."
         // Note: The user agent sends this command only for a document whose origin is a new
-        // opaque origin, which always obtains a new agent cluster and its content process, so
-        // the creator document never lives here.
+        // opaque origin.  That origin always obtains a new agent cluster and content process,
+        // so the creator document is never in this one.
         let creator_traversable_id = parent_traversable_id;
         let mut settings = self.create_environment_settings_object(
             Rc::clone(&document),
@@ -5381,10 +5381,8 @@ fn run_content_message_loop(
     process: &mut ContentProcess,
 ) -> Result<(), String> {
     loop {
-        // A script that ran in the previous iteration may have created a popup
-        // with `window.open`: its realm exists already and only the
-        // content-process record that addresses it is built here, before any
-        // later command about the navigable is read.
+        // `window.open` created a popup's realm and document during the previous
+        // iteration; record them before the next command addresses them.
         if let Err(error) = process.drain_new_traversable_documents() {
             error!("failed to drain new traversable documents: {error}");
         }

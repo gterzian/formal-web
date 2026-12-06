@@ -64,11 +64,9 @@ pub(crate) type VideoPaintRegistry = HashMap<(DocumentId, NodeId), VideoPaintId>
 /// The media pipelines each document's `<video>` elements created.
 pub(crate) type MediaPipelineRegistry = HashMap<DocumentId, Vec<MediaPipelineId>>;
 
-/// Documents `window.open` created inside a script, keyed by document id.  The
-/// content process drains it after each event-loop iteration: `window.open`
-/// creates the popup's realm and document before it returns, while the
-/// content-process record that addresses the document is built in its own
-/// step.
+/// Documents created by `window.open`, keyed by document id.  The realm and
+/// document exist before `window.open` returns; the content process drains this
+/// map to build its own records for them.
 pub(crate) type NewDocumentRegistry =
     HashMap<DocumentId, (EnvironmentSettingsObject, Rc<RefCell<BaseDocument>>)>;
 
@@ -358,9 +356,9 @@ pub struct GlobalScope {
     /// HashMap.
     owned_workers: GcCell<Vec<OwnedWorkerChannel>>,
 
-    /// Shared registry for newly-created traversable documents (window.open).
-    /// Set by `ContentProcess` on every realm it creates; `GlobalScope` inserts
-    /// a document, the process drains it. Both share the same `Rc`.
+    /// Registry of documents created by `window.open`.  `ContentProcess` sets
+    /// one `Rc` on every realm it creates; `GlobalScope` inserts, the process
+    /// drains.
     #[ignore_trace]
     new_document_registry: Rc<RefCell<Option<Rc<RefCell<NewDocumentRegistry>>>>>,
 
