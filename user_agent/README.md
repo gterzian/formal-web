@@ -20,18 +20,37 @@ The `user_agent` crate owns all browser-global coordination: navigables and trav
 
 ## Content-process placement for navigations
 
-`initialise_the_document_object` resolves the destination's similar-origin
-window agent from the destination origin's site.  A child navigable whose
-destination is `about:blank` or `about:srcdoc` inherits the parent document's
-origin, so it reuses the parent's agent and event loop; any other same-site
-destination reuses the agent already recorded for that site in the browsing
-context group; a cross-site destination obtains a new agent, which spawns its
-content process.  That is the only difference between a same-origin and a
-cross-origin iframe document.  When a navigation keeps the traversable on its
-current event loop, `record_agent_cluster_for_site` records the destination
-site against that agent in the group's agent cluster map, so a later
-same-site navigation (a same-origin iframe, say) finds it instead of spawning
-a process.
+The user agent determines each destination document's origin
+(`determining the origin`: an opaque origin under the sandboxed-origin flag,
+the initiator origin for `about:blank` and `about:srcdoc`, otherwise the
+response URL's origin) and resolves its similar-origin window agent from the
+origin's agent cluster key in the browsing context group.  A child navigable
+whose destination is `about:blank` or `about:srcdoc` inherits the parent
+document's origin, so it resolves to the parent's agent and event loop; a
+destination whose agent cluster already exists in the group reuses that agent;
+any other destination obtains a new agent, which spawns its content process.
+A `file:` document's origin is opaque, so each such document gets its own
+agent cluster.
+
+The browsing context group stays the same unless `obtain a browsing context to
+use for a navigation response` finds `swapGroup` set from a COOP enforcement
+result; a cross-site navigation therefore creates a new agent cluster inside
+the existing group rather than a new group.
+
+Known gaps: response headers do not reach the user agent, so no COOP
+enforcement result, `Origin-Agent-Cluster` request, or cross-origin isolation
+mode is computed (`swapGroup` is always false and `requestsOAC` always false).
+
+The same agent resolution places a new browsing context.  The content process
+determines its initial document's origin and asks the user agent where that
+origin's agent is before creating the realm (`BrowsingContextCreationRequest`,
+answered with `BrowsingContextAgentSelection`), because
+`creating a new browsing context and document` step 9 precedes the steps that
+create its realm.  When the agent is the requesting process's, that process
+creates the realm; otherwise the user agent sends
+`CreateBrowsingContextDocument` to the agent's process, which creates the
+document there and the requesting process keeps a cross-process WindowProxy
+for it.
 
 ### The traversable's event-loop binding
 
@@ -43,11 +62,13 @@ agent's `traversable_ids` — because a command about a traversable has to name
 the content process that owns its current document.  It is a cache of "the
 active document's relevant agent's event loop", refreshed by
 `reassign_traversable_event_loop` at the point where the spec fixes the
-destination's agent: after step 7.4 and before `CreateLoadedDocument` is
-dispatched.  The destination agent differs from the current one in two cases
-only — a child navigable, whose destination site resolves to another agent of
-the same group, and a top-level navigation that switches browsing context
-group.
+destination's agent: after step 11.4 and before `CreateLoadedDocument` is
+dispatched.  The destination agent differs from the current one whenever the
+obtained agent cluster is not the traversable's current agent — a child
+navigable whose origin's cluster is another agent of the same group, or a
+top-level navigation to a destination whose agent cluster is not its current
+agent (a cross-site destination, or an opaque-origin one such as a `file:`
+document).
 
 What follows from the binding being a cache:
 
@@ -55,9 +76,9 @@ What follows from the binding being a cache:
   active document is still the outgoing one (see "Cross-origin navigation and
   rendering").  Commands for the outgoing document route by document id
   (`command_sender_for_document`), never through the binding.
-- A traversable that keeps its event loop still needs the destination site
-  recorded against that agent (`record_agent_cluster_for_site`), or the next
-  same-site navigation spawns a process.
+- A traversable that keeps its event loop needs no agent-cluster record of its
+own: the group's agent cluster map already contains the key `obtain a
+similar-origin window agent` resolved for the destination origin.
 - The old event loop is stopped only when its agent has no traversables left:
   the process hosts every traversable of the cluster, not just the one that
   moved.  HTML's counterpart is that the abandoned browsing context "might" be
@@ -81,9 +102,11 @@ from the opener's realm.  A caller that already holds the document passes it
 
 The same holds for creation itself: a browsing context is created by whichever
 process started the flow.  `handle_create_browsing_context_requested` runs the
-user-agent half for a request a content process sent after creating the
-document; when the new browsing context's agent does not exist yet, the user
-agent creates the agent and sends `CreateBrowsingContextDocument` to it so that
+user-agent half for a request a content process sent with the initial
+document's origin.  When the origin's agent is the requesting process's, the
+content process creates the realm after the answer; otherwise the user agent
+creates the agent (or reuses the group's cluster) and sends
+`CreateBrowsingContextDocument` to that agent's process, so the
 process runs the document-owning half.  Creation and navigation travel on
 separate messages, so a navigation of the new navigable can only be handled
 after its creation was (there is no creation folded into `NavigateRequest`).

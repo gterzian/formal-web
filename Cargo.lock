@@ -2871,8 +2871,10 @@ dependencies = [
  "ipc-channel",
  "peniko",
  "postcard",
+ "psl",
  "serde",
  "serde_json",
+ "url",
  "uuid",
  "verification",
 ]

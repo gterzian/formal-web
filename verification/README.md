@@ -21,7 +21,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
 | `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators |
-| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`, content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
+| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
 ### Navigation scope
@@ -128,12 +128,15 @@ is what keeps them within `CommandDepth` across a long trace.
 
 What graphics composes out of band depends on environment state the model does
 not carry: `Deadline` needs a changed out-of-band layer (a video frame or a
-worker's canvas commit) and `OutOfBandComputed` needs one to present, so
-`OutOfBandComputed` is gated on the model's own condition (no content cycle in
-flight) and `Deadline` carries no guard of its own: graphics decides it when a
-deadline expires and delivers it once the frames it waits on are stored, which
-can be after the update it was decided for was released, and the trace carries
-only the delivery.
+worker's canvas commit) and `OutOfBandComputed` needs one to present.  The
+model's cycle flag is arm-and-clear: `RenderStarted` arms it and `FrameStored`
+or a composition clears it.  Neither `Deadline` nor `OutOfBandComputed` carries
+a state guard: graphics decides the composition when its trigger arrives (a
+deadline expiring, a `ComposeOutOfBand` command with no deadline armed) and
+delivers it once the GPU finishes, which can be after the trigger's state
+changed — a deadline composition can follow the update it was decided for, and
+an out-of-band composition decided before `RenderStarted` can be traced after
+it.  The trace carries only the delivery.
 
 The recorded session's pages do not miss a frame, so `MissedFrame` is only
 checked by the base model. A miss needs a cycle's wait to stay unserved for the
@@ -228,10 +231,12 @@ These hold for every action added to a trace model:
   is real, and the model rejected it while it treated `UpdateTheRendering` as
   the end of the wait.
 - **A composition can be delivered later than it was decided.** Graphics marks
-  a deadline composition when the deadline expires and delivers it once the
-  frames it waits on are stored, so `Deadline` carries no state guard; its
-  effects are gated the way the user agent gates them (an update it released is
-  what leaves batched notes to service).
+  a deadline composition when the deadline expires — and an out-of-band
+  composition when `ComposeOutOfBand` arrives with no deadline armed — and
+  delivers it once the GPU finishes, so `Deadline` and `OutOfBandComputed`
+  carry no state guard; their effects are gated the way the user agent gates
+  them (an update a composition released is what leaves batched notes to
+  service).
 - **Follow the code's order when a navigable is destroyed.** The user agent
   removes the traversable it was told about and destroys the document (and its
   descendants) from there, so `RemoveNavigable` removes the subtree and the

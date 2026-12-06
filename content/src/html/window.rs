@@ -6,6 +6,7 @@ use ipc_messages::content::{
     Event as ContentEvent, HostMessageRequested, NavigableId, UserNavigationInvolvement,
 };
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
+use ipc_messages::sandboxing::SandboxingFlagSet;
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use url::Url;
@@ -430,7 +431,7 @@ pub(crate) fn window_post_message_steps(
     // Step 4: If targetOrigin is a single U+002F SOLIDUS character (/), then
     //         set targetOrigin to incumbentSettings's origin.
     if target_origin == "/" {
-        target_origin = source_origin.serialized.clone();
+        target_origin = source_origin.serialization();
     } else if target_origin != "*" {
         // Step 5: Otherwise, if targetOrigin is not a single U+002A ASTERISK
         //         character (*):
@@ -462,7 +463,7 @@ pub(crate) fn window_post_message_steps(
             target_navigable_id,
             target_origin,
             source_navigable_id,
-            source_origin: source_origin.serialized,
+            source_origin: source_origin.serialization(),
             serialized: serialize_result.serialized,
             transfer_data_holders: serialize_result.transfer_data_holders,
         }))
@@ -636,9 +637,9 @@ pub(crate) fn window_open_steps(
         let sandboxing_flags = is_new_navigable.then(|| {
             let flags = global_scope.active_sandboxing_flag_set();
             if flags.propagates_to_auxiliary_contexts() {
-                flags.wire_names()
+                flags
             } else {
-                Vec::new()
+                SandboxingFlagSet::default()
             }
         });
         if let Err(error) = super::navigate(

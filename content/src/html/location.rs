@@ -84,7 +84,7 @@ impl Location {
         Ok(self
             .relevant_document_origin
             .as_ref()
-            .map(|origin| origin.serialized.clone())
+            .map(|origin| origin.serialization())
             .unwrap_or_else(|| self.url.origin().unicode_serialization()))
     }
 

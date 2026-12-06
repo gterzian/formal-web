@@ -129,13 +129,11 @@ RenderingOpportunity(top) ==
      /\ rendering_updated' = rendered_after
      /\ pending_update' = [g \in Frame |->
           IF queues_update(g) THEN TRUE ELSE pending_update[g]]
-     /\ cycle' = [g \in Frame |->
-          IF queues_update(g) THEN TRUE ELSE cycle[g]]
      /\ rendering_opportunity' = [rendering_opportunity EXCEPT ![top] =
           IF any THEN FALSE ELSE TRUE]
      /\ ui_state_update_count' = [g \in Frame |->
           IF queues_update(g) THEN 0 ELSE ui_state_update_count[g]]
-     /\ UNCHANGED <<dropped, live, parent>>
+     /\ UNCHANGED <<dropped, live, parent, cycle>>
 
 \* The UA noted a UI state update for f (input, navigation, viewport change,
 \* content request, the graphics process reporting a changed embedded layer, or
@@ -163,12 +161,10 @@ NoteUiStateUpdate(f) ==
                queued[g] + IF queues_update(g) THEN 1 ELSE 0]
           /\ pending_update' = [g \in Frame |->
                IF queues_update(g) THEN TRUE ELSE pending_update[g]]
-          /\ cycle' = [g \in Frame |->
-               IF queues_update(g) THEN TRUE ELSE cycle[g]]
           /\ rendering_opportunity' = [rendering_opportunity EXCEPT ![top] = FALSE]
           /\ ui_state_update_count' = [g \in Frame |->
                IF queues_update(g) THEN 0 ELSE ui_state_update_count[g]]
-          /\ UNCHANGED <<rendering_updated, composed, dropped, live, parent>>
+          /\ UNCHANGED <<rendering_updated, composed, dropped, live, parent, cycle>>
 
 \* Content runs one queued update the rendering: one queued command becomes one
 \* render, which is on its way to the graphics process — the cycle's deadline is
@@ -228,9 +224,7 @@ GraphicsComputed(top) ==
           ELSE IF g \in hierarchy /\ released THEN FALSE
           ELSE pending_update[g]]
      /\ cycle' = [g \in Frame |->
-          IF queues_update(g) THEN TRUE
-          ELSE IF g \in hierarchy THEN FALSE
-          ELSE cycle[g]]
+          IF g \in hierarchy THEN FALSE ELSE cycle[g]]
      /\ rendering_opportunity' = [rendering_opportunity EXCEPT ![top] =
           IF any THEN FALSE ELSE rendering_opportunity[top]]
      /\ ui_state_update_count' = [g \in Frame |->
@@ -271,9 +265,7 @@ Deadline(top) ==
           ELSE IF g \in hierarchy /\ released THEN FALSE
           ELSE pending_update[g]]
      /\ cycle' = [g \in Frame |->
-          IF queues_update(g) THEN TRUE
-          ELSE IF g \in hierarchy /\ released THEN FALSE
-          ELSE cycle[g]]
+          IF g \in hierarchy /\ released THEN FALSE ELSE cycle[g]]
      /\ rendering_opportunity' = [rendering_opportunity EXCEPT ![top] =
           IF any THEN FALSE ELSE rendering_opportunity[top]]
      /\ ui_state_update_count' = [g \in Frame |->
@@ -313,16 +305,30 @@ MissedFrame(top) ==
      /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
                     rendering_opportunity>>
 
+\* The UA queued update the rendering for the top-level and armed graphics'
+\* deadline for the cycle (`RenderStarted`): the cycle is now in flight at
+\* graphics, and an out-of-band composition must wait for its frame.
+RenderStarted(top) ==
+  /\ top \in live
+  /\ IsTopLevel(top)
+  /\ pending_update[top]
+  /\ queued[top] > composed[top]
+  /\ ~cycle[top]
+  /\ cycle' = [cycle EXCEPT ![top] = TRUE]
+  /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
+                 pending_update, ui_state_update_count, rendering_opportunity>>
+
 \* Graphics presented an out-of-band layer — a video frame — against the
 \* committed root. Content is not involved: the document's own scene is
 \* unchanged, so no counter and no flag moves, and the user agent keeps waiting
-\* for the update in flight. Graphics composes it while `cycle` is FALSE, i.e.
-\* while content produced every queued update's frame; whether an out-of-band
-\* layer actually changed is environment state the model does not track.
+\* for the update in flight. The action has no guard of its own: graphics decides
+\* the composition when `ComposeOutOfBand` arrives (with no deadline armed) and
+\* delivers it when the GPU finishes, which can be after `RenderStarted` armed the
+\* cycle, so the trace carries only the delivery. Whether an out-of-band layer
+\* actually changed is environment state the model does not track.
 OutOfBandComputed(top) ==
   /\ top \in live
   /\ IsTopLevel(top)
-  /\ ~cycle[top]
   /\ UNCHANGED vars
 
 \* ---- Next-state relation ----
@@ -345,6 +351,7 @@ Next ==
   \/ \E f \in live: IsTopLevel(f) /\ Deadline(f)
   \/ \E f \in live: IsTopLevel(f) /\ FrameDropped(f)
   \/ \E f \in live: IsTopLevel(f) /\ MissedFrame(f)
+  \/ \E f \in live: IsTopLevel(f) /\ RenderStarted(f)
   \/ \E f \in live: IsTopLevel(f) /\ OutOfBandComputed(f)
   \/ Done
 
