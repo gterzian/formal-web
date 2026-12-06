@@ -790,48 +790,100 @@ fn collect_message_port_trace_ids(
 fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String, BTreeSet<String>> {
     let mut nav_ids = BTreeSet::new();
     let mut nk_ids = BTreeSet::new();
+    let mut group_ids = BTreeSet::new();
+    let mut cluster_ids = BTreeSet::new();
+    let mut site_ids = BTreeSet::new();
+    let mut origin_ids = BTreeSet::new();
 
     for event in trace_events {
+        let args = &event.event_args;
+        let mut insert_nav = |position: usize| {
+            if let Some(value) = args.get(position) {
+                nav_ids.insert(value.clone());
+            }
+        };
+        let mut insert_group = |position: usize| {
+            if let Some(value) = args.get(position) {
+                group_ids.insert(value.clone());
+            }
+        };
+        let mut insert_cluster = |position: usize| {
+            if let Some(value) = args.get(position) {
+                cluster_ids.insert(value.clone());
+            }
+        };
+        let mut insert_site = |position: usize| {
+            if let Some(value) = args.get(position) {
+                site_ids.insert(value.clone());
+            }
+        };
+        let mut insert_origin = |position: usize| {
+            if let Some(value) = args.get(position) {
+                origin_ids.insert(value.clone());
+            }
+        };
         match event.event.as_str() {
+            // ContentCreateChildNavigable(navigable, parent, origin, site)
             "ContentCreateChildNavigable" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
-                if let Some(parent_id) = event.event_args.get(1) {
-                    nav_ids.insert(parent_id.clone());
-                }
+                insert_nav(0);
+                insert_nav(1);
+                insert_origin(2);
+                insert_site(3);
             }
-            "ContentCreateTopLevelNavigable"
-            | "UserAgentCompleteNavigableCreation"
-            | "UserAgentCreateNavigable"
-            | "ContentCompleteNavigableCreation" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
+            // ContentCreateTopLevelNavigable(navigable, opener-or-none, origin, site)
+            "ContentCreateTopLevelNavigable" => {
+                insert_nav(0);
+                insert_origin(2);
+                insert_site(3);
             }
-            "CreateNavigation" => {
-                if let Some(navigation_id) = event.event_args.first() {
+            // UserAgentCreateNavigable(navigable, group, cluster, origin, site)
+            "UserAgentCreateNavigable" => {
+                insert_nav(0);
+                insert_group(1);
+                insert_cluster(2);
+                insert_origin(3);
+                insert_site(4);
+            }
+            // UserAgentCompleteNavigableCreation(navigable, group, cluster)
+            "UserAgentCompleteNavigableCreation" => {
+                insert_nav(0);
+                insert_group(1);
+                insert_cluster(2);
+            }
+            "ContentCompleteNavigableCreation" => {
+                insert_nav(0);
+            }
+            // ReuseActiveWindow(navigation, navigable, group, cluster, origin, site)
+            // ObtainSimilarOriginWindowAgent(navigation, navigable, group, cluster, origin, site)
+            "ReuseActiveWindow" | "ObtainSimilarOriginWindowAgent" => {
+                if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
-                if let Some(navigable_id) = event.event_args.get(1) {
-                    nav_ids.insert(navigable_id.clone());
-                }
+                insert_nav(1);
+                insert_group(2);
+                insert_cluster(3);
+                insert_origin(4);
+                insert_site(5);
             }
-            "StartNavigating" => {
-                if let Some(navigation_id) = event.event_args.first() {
+            "Navigate" => {
+                if let Some(navigation_id) = args.first() {
+                    nk_ids.insert(navigation_id.clone());
+                }
+                insert_nav(1);
+            }
+            "SetOngoingNavigation" => {
+                if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
             }
-            "RunBeforeUnload" => {
-                if let Some(navigable_id) = event.event_args.first() {
-                    nav_ids.insert(navigable_id.clone());
-                }
-                if let Some(navigation_id) = event.event_args.get(1) {
+            "StepsToFireBeforeUnload" => {
+                insert_nav(0);
+                if let Some(navigation_id) = args.get(1) {
                     nk_ids.insert(navigation_id.clone());
                 }
             }
-            "ContinueNavigation" => {
-                if let Some(navigation_id) = event.event_args.first() {
+            "CheckIfUnloadingIsCanceled" => {
+                if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
             }
@@ -842,6 +894,10 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
     let mut sets = BTreeMap::new();
     sets.insert(String::from("TraceNavIDs"), nav_ids);
     sets.insert(String::from("TraceNkIDs"), nk_ids);
+    sets.insert(String::from("TraceGroupIDs"), group_ids);
+    sets.insert(String::from("TraceClusterIDs"), cluster_ids);
+    sets.insert(String::from("TraceSiteIDs"), site_ids);
+    sets.insert(String::from("TraceOriginIDs"), origin_ids);
     sets
 }
 
@@ -868,6 +924,7 @@ fn collect_rendering_opportunity_trace_ids(
             }
             "NoteUiStateUpdate"
             | "RenderingOpportunity"
+            | "RenderStarted"
             | "UpdateTheRendering"
             | "FrameStored"
             | "GraphicsComputed"
@@ -930,17 +987,20 @@ fn render_navigation_trace_module(
     trace_entries: &str,
     named_sets: &BTreeMap<String, BTreeSet<String>>,
 ) -> String {
-    let nav_ids = named_sets
-        .get("TraceNavIDs")
-        .map(render_string_set)
-        .unwrap_or_else(|| String::from("{}"));
-    let nk_ids = named_sets
-        .get("TraceNkIDs")
-        .map(render_string_set)
-        .unwrap_or_else(|| String::from("{}"));
-
+    let render = |name: &str| {
+        named_sets
+            .get(name)
+            .map(render_string_set)
+            .unwrap_or_else(|| String::from("{}"))
+    };
     format!(
-        "------------------------- MODULE {module_name} -------------------------\n\\* Generated by verification from the current NDJSON trace.\nTrace == {trace_entries}\n\nTraceNavIDs == {nav_ids}\n\nTraceNkIDs == {nk_ids}\n\n=============================================================================\n",
+        "------------------------- MODULE {module_name} -------------------------\n\\* Generated by verification from the current NDJSON trace.\nTrace == {trace_entries}\n\nTraceNavIDs == {}\n\nTraceNkIDs == {}\n\nTraceGroupIDs == {}\n\nTraceClusterIDs == {}\n\nTraceSiteIDs == {}\n\nTraceOriginIDs == {}\n\n=============================================================================\n",
+        render("TraceNavIDs"),
+        render("TraceNkIDs"),
+        render("TraceGroupIDs"),
+        render("TraceClusterIDs"),
+        render("TraceSiteIDs"),
+        render("TraceOriginIDs"),
     )
 }
 
@@ -1244,29 +1304,29 @@ creation but no free IDs were available. "
             "The model tried to complete a navigable creation whose first step has \
 not run, or whose navigable does not exist. "
         }
-        "CreateNavigation" => {
+        "Navigate" => {
             "The model tried to create a new navigation but no free navigation IDs were \
 available, or the navigable's user-agent creation has not run. This is unlikely to be the root cause \u{2014} a preceding event probably failed first, leaving the model stuck before reaching this entry. "
         }
-        "StartNavigating" => {
+        "SetOngoingNavigation" => {
             "The model tried to start a navigation by queueing beforeunload for all \
 affected navigables. The navigation start queue must be non-empty with this \
-navigation at the head. A missing or out-of-order CreateNavigation event is \
+navigation at the head. A missing or out-of-order Navigate event is \
 the most common cause. "
         }
-        "RunBeforeUnload" => {
+        "StepsToFireBeforeUnload" => {
             "The model tried to record a beforeunload outcome for a navigable \
 (Approved or Aborted). The navigable's beforeunload status must be set to \
-'Queued' for this navigation ID first (by the preceding StartNavigating). \
-A missing StartNavigating event, or a navigable that was not included in \
+'Queued' for this navigation ID first (by the preceding SetOngoingNavigation). \
+A missing SetOngoingNavigation event, or a navigable that was not included in \
 the affected set, prevents this step. "
         }
-        "ContinueNavigation" => {
+        "CheckIfUnloadingIsCanceled" => {
             "The model tried to finalize or abort a navigation, but not all affected \
 navigables have resolved their beforeunload status. Every navigable in the \
-affected set must have a RunBeforeUnload event (outcome \"Approved\" or \
-\"Aborted\") before ContinueNavigation can proceed. A missing \
-RunBeforeUnload event for one or more affected navigables is the most \
+affected set must have a StepsToFireBeforeUnload event (outcome \"Approved\" or \
+\"Aborted\") before CheckIfUnloadingIsCanceled can proceed. A missing \
+StepsToFireBeforeUnload event for one or more affected navigables is the most \
 common cause. "
         }
         "NoteUiStateUpdate" => {

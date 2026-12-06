@@ -163,6 +163,13 @@ adding work to the loop:
   (`verification/verify-specs.sh`, roughly one run in five).  The pipeline
   itself is documented in `user_agent/README.md` ("Rendering pipeline").
 
+`window.open` returns the popup's WindowProxy, so its realm and document exist
+before the call returns; content creates them in the running script's engine and
+defers only the content-process record.  That record is built at the end of the
+same event-loop iteration, before the next command can address the popup.  A
+popup whose origin is a new opaque origin (the popup sandboxing flag set)
+belongs to another agent.
+
 ## Fetch
 
 `content/src/fetch.rs` holds the event-loop side of the Fetch spec, including

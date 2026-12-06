@@ -553,9 +553,9 @@ pub(crate) struct ContentProcess {
     /// dispatched.
     clipboard_request: ClipboardRequest,
     /// Shared registry for traversable documents created during JS execution
-    /// (window.open).  ContentProcess holds one Rc, and before running JS it
-    /// sets a clone on the source document's GlobalScope so that
-    /// `register_new_traversable_document` can insert directly into this map.
+    /// (window.open).  ContentProcess holds one Rc and sets it on every realm
+    /// it creates, so `register_new_traversable_document` inserts directly into
+    /// this map and `drain_new_traversable_documents` addresses the document.
     new_document_registry: Rc<RefCell<NewDocumentRegistry>>,
 
     /// Consolidated wasm content-process state (worker + pending tracking).
@@ -671,6 +671,7 @@ impl ContentProcess {
     /// unit: steps 11.5, 11.6 and 11.10 of
     /// <https://html.spec.whatwg.org/#initialise-the-document-object>, with the
     /// creation URL and the document's active sandboxing flag set.
+    #[allow(clippy::too_many_arguments)]
     fn create_environment_settings_object(
         &mut self,
         document: Rc<RefCell<BaseDocument>>,
@@ -679,11 +680,23 @@ impl ContentProcess {
         active_sandboxing_flag_set: SandboxingFlagSet,
         traversable_id: NavigableId,
         document_id: DocumentId,
+        creator_traversable_id: Option<NavigableId>,
     ) -> Result<EnvironmentSettingsObject, String> {
         let event_sender = self.event_sender.clone();
         let task_sources = self.event_loop_task_sources();
+        let realm_parent = match creator_traversable_id
+            .and_then(|creator_traversable_id| {
+                self.active_documents_by_traversable
+                    .get(&creator_traversable_id)
+                    .copied()
+            })
+            .and_then(|creator_document_id| self.documents.get_mut(&creator_document_id))
+        {
+            Some(creator) => &mut creator.settings.realm_execution_context,
+            None => &mut self.realm_parent,
+        };
         let mut settings = EnvironmentSettingsObject::new_in_realm(
-            Some(&mut self.realm_parent),
+            Some(realm_parent),
             document,
             creation_url,
             Some(origin),
@@ -704,6 +717,7 @@ impl ContentProcess {
         let trace_sender = self.trace_sender.clone();
         let worker_event_sender = self.worker_event_sender.clone();
         let network_extension_sender = self.network_extension_sender.clone();
+        let new_document_registry = Rc::clone(&self.new_document_registry);
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
@@ -713,6 +727,7 @@ impl ContentProcess {
                 global_scope.set_network_partition_event_loop_id(self.event_loop_id);
                 global_scope.set_network_extension_sender(network_extension_sender.clone());
                 global_scope.set_image_registry(Rc::clone(&self.image_registry));
+                global_scope.set_new_document_registry(new_document_registry.clone());
                 Ok(())
             },
         )
@@ -1041,96 +1056,34 @@ impl ContentProcess {
         FrameId::new()
     }
 
-    /// Set the shared new-document registry on the source document's GlobalScope
-    /// so that `the_rules_for_choosing_a_navigable` can register documents created
-    /// during JS execution (window.open).
-    fn set_up_new_document_registry(&mut self, traversable_id: NavigableId) -> Result<(), String> {
-        let document_id = *self
-            .active_documents_by_traversable
-            .get(&traversable_id)
-            .ok_or_else(|| format!("unknown traversable {traversable_id}"))?;
-        let registry = Rc::clone(&self.new_document_registry);
-        let content_document = self
-            .documents
-            .get_mut(&document_id)
-            .ok_or_else(|| format!("unknown document {document_id}"))?;
-        with_global_scope(content_document.settings.ec(), |global_scope, _ec| {
-            global_scope.set_new_document_registry(registry);
-            Ok(())
-        })
-        .map_err(|error| format!("failed to set new document registry: {}", error.display()))
-    }
-
-    /// Clear the shared new-document registry from the source document's
-    /// GlobalScope after JS execution completes.
-    fn tear_down_new_document_registry(
-        &mut self,
-        traversable_id: NavigableId,
-    ) -> Result<(), String> {
-        let document_id = *self
-            .active_documents_by_traversable
-            .get(&traversable_id)
-            .ok_or_else(|| format!("unknown traversable {traversable_id}"))?;
-        let content_document = self
-            .documents
-            .get_mut(&document_id)
-            .ok_or_else(|| format!("unknown document {document_id}"))?;
-        with_global_scope(content_document.settings.ec(), |global_scope, _ec| {
-            global_scope.clear_new_document_registry();
-            Ok(())
-        })
-        .map_err(|error| format!("failed to clear new document registry: {}", error.display()))
-    }
-
-    /// Drain any newly-created traversable documents from the shared registry
-    /// into `self.documents`.  Called after each JS execution that may have
-    /// invoked window.open.
-    ///
-    /// <https://html.spec.whatwg.org/#creating-a-new-auxiliary-browsing-context>
+    /// Builds the content-process record for each document `window.open`
+    /// created.  The realm and document exist already; this makes them
+    /// addressable.  Runs once per event-loop iteration, before a command about
+    /// the new navigable is read.
     fn drain_new_traversable_documents(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut *self.new_document_registry.borrow_mut());
         if pending.is_empty() {
             return Ok(());
         }
-        let frame_id = FrameId::new();
-        let parent_traversable_id = None;
-        let top_level_traversable_id = NavigableId::new();
-
         for (document_id, (mut settings, document)) in pending {
             if self.documents.contains_key(&document_id) {
                 continue;
             }
-            // Read the traversable_id from the new document's own GlobalScope.
-            let new_traversable_id = with_global_scope(settings.ec(), |global_scope, _ec| {
+            // The new GlobalScope records the navigable id it was created for.
+            // An auxiliary browsing context is a top-level traversable, so that
+            // id is also its top-level id.
+            let traversable_id = with_global_scope(settings.ec(), |global_scope, _ec| {
                 Ok(global_scope.source_navigable_id())
             })
             .map_err(|error| format!("failed to read new traversable id: {}", error.display()))?
-            .unwrap_or_else(NavigableId::new);
-            // The new realm shares this process's event loop and trace
-            // sender (channel messaging needs both), the window agent's worker
-            // inbox (its worker-owner inbox), the network partition key and
-            // the net extension sender (the Worker constructor).
-            let trace_sender = self.trace_sender.clone();
-            let worker_event_sender = self.worker_event_sender.clone();
-            let network_extension_sender = self.network_extension_sender.clone();
-            with_global_scope(settings.ec(), |global_scope, _ec| {
-                global_scope.set_event_loop_id(self.event_loop_id);
-                global_scope.set_trace_sender(trace_sender.clone());
-                global_scope.set_worker_owner_inbox(worker_event_sender.clone());
-                global_scope.set_network_partition_event_loop_id(self.event_loop_id);
-                global_scope.set_network_extension_sender(network_extension_sender.clone());
-                global_scope.set_image_registry(Rc::clone(&self.image_registry));
-                Ok(())
-            })
-            .map_err(|error| format!("failed to set event loop id: {}", error.display()))?;
-
+            .ok_or_else(|| String::from("a created traversable document has no navigable id"))?;
             self.documents.insert(
                 document_id,
                 ContentDocument {
-                    traversable_id: new_traversable_id,
-                    parent_traversable_id,
-                    top_level_traversable_id,
-                    frame_id,
+                    traversable_id,
+                    parent_traversable_id: None,
+                    top_level_traversable_id: traversable_id,
+                    frame_id: FrameId::default(),
                     render_cycle: 0,
                     document,
                     settings,
@@ -1146,12 +1099,7 @@ impl ContentProcess {
                 },
             );
             self.active_documents_by_traversable
-                .insert(new_traversable_id, document_id);
-            // Set up the shared registry so window.open calls made by this
-            // new traversable's scripts can register further documents.
-            if let Err(error) = self.set_up_new_document_registry(new_traversable_id) {
-                warn!("failed to set up new document registry: {error}");
-            }
+                .insert(traversable_id, document_id);
         }
         Ok(())
     }
@@ -1160,19 +1108,6 @@ impl ContentProcess {
     /// script arrives, finishing the load when no critical resource and no
     /// deferred script is pending.
     fn continue_document_load(&mut self, document_id: DocumentId) -> Result<(), String> {
-        // Set up the shared registry so window.open calls made by the inline
-        // and deferred scripts running during the load can register new
-        // traversable documents.
-        let load_traversable_id = self
-            .documents
-            .get(&document_id)
-            .map(|document| document.traversable_id);
-        if let Some(traversable_id) = load_traversable_id
-            && let Err(error) = self.set_up_new_document_registry(traversable_id)
-        {
-            warn!("failed to set up new document registry: {error}");
-        }
-
         let (ready_to_finish, traversable_id, resources_ready, scripts_ready) = {
             let content_document = self
                 .documents
@@ -1244,16 +1179,6 @@ impl ContentProcess {
             }
         }
 
-        // Tear down the shared registry and drain any traversable documents
-        // created by the load's scripts (window.open) into this process's
-        // document tables so the user agent's navigation continuations can
-        // address them.
-        if let Err(error) = self.tear_down_new_document_registry(traversable_id) {
-            warn!("failed to tear down new document registry: {error}");
-        }
-        if let Err(error) = self.drain_new_traversable_documents() {
-            warn!("failed to drain new traversable documents: {error}");
-        }
         // The same scripts may have inserted, changed or removed an iframe.
         self.drain_dom_hook_steps();
         self.drain_detached_nodes();
@@ -1310,6 +1235,7 @@ impl ContentProcess {
     }
 
     /// <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
+    #[allow(clippy::too_many_arguments)]
     fn create_a_new_browsing_context_document(
         &mut self,
         traversable_id: NavigableId,
@@ -1318,30 +1244,38 @@ impl ContentProcess {
         parent_traversable_id: Option<NavigableId>,
         top_level_traversable_id: NavigableId,
         user_scripts: Vec<UserScript>,
+        origin: SettingsOrigin,
+        sandboxing_flags: SandboxingFlagSet,
+        completes_user_agent_creation: bool,
     ) -> Result<(), String> {
         let viewport_state = self.document_viewport_state(traversable_id);
         let frame_id = frame_id.unwrap_or_default();
         let paint_dirty = Rc::new(PaintDirty::default());
-        let origin = SettingsOrigin::opaque();
         let (document_config, providers) = self.document_config(
             traversable_id,
             top_level_traversable_id,
             None,
-            origin.partition_key().to_owned(),
+            origin.partition_key(),
             Rc::clone(&paint_dirty),
             document_id,
         );
         let document = Rc::new(RefCell::new(BaseDocument::new(document_config)));
+        // Step 13: "Set up a window environment settings object with about:blank, realm execution
+        // context, null, topLevelCreationURL, and topLevelOrigin."
+        // Note: The user agent sends this command only for a document whose origin is a new
+        // opaque origin.  That origin always obtains a new agent cluster and content process,
+        // so the creator document is never in this one.
+        let creator_traversable_id = parent_traversable_id;
         let mut settings = self.create_environment_settings_object(
             Rc::clone(&document),
             Url::parse("about:blank").map_err(|error| error.to_string())?,
             origin,
-            SandboxingFlagSet::default(),
+            sandboxing_flags,
             traversable_id,
             document_id,
+            creator_traversable_id,
         )?;
         self.wire_document_providers(&mut settings, &providers)?;
-
         // Set the video-paint registry on GlobalScope so that
         // resource_selection_algorithm can register paint IDs.
         if let Err(error) = with_global_scope(settings.ec(), |global_scope, _ec| {
@@ -1413,12 +1347,6 @@ impl ContentProcess {
         // can resolve `_parent`/`_top` targets.
         self.set_navigable_hierarchy_on_global_scope(document_id)?;
 
-        // Set up the shared registry so window.open calls made by the parser
-        // scripts can register new traversable documents.
-        if let Err(error) = self.set_up_new_document_registry(traversable_id) {
-            warn!("failed to set up new document registry: {error}");
-        }
-
         run_dom_post_connection_steps_for_document(self, document_id)?;
         let content_document = self
             .documents
@@ -1430,17 +1358,21 @@ impl ContentProcess {
         // Step 25: "Return browsingContext and document."
         // Note: The user agent created the navigable and the document id before
         // this command was sent; this event records that the document-owning
-        // half of the creation ran.
-        verification::tla_log!(
-            self.tla_tracer,
-            "ContentCompleteNavigableCreation",
-            traversable_id
-        );
+        // half of the creation ran, which only completes the pair of creation
+        // events when the user agent started the creation.
+        if completes_user_agent_creation {
+            verification::tla_log!(
+                self.tla_tracer,
+                "ContentCompleteNavigableCreation",
+                traversable_id
+            );
+        }
         Ok(())
     }
 
     /// <https://html.spec.whatwg.org/#initialise-the-document-object>
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn initialise_the_document_object(
         &mut self,
         traversable_id: NavigableId,
@@ -1448,6 +1380,7 @@ impl ContentProcess {
         top_level_traversable_id: NavigableId,
         final_url: &str,
         parent_traversable_id: Option<NavigableId>,
+        origin: SettingsOrigin,
         active_sandboxing_flag_set: SandboxingFlagSet,
     ) -> Result<
         (
@@ -1478,16 +1411,13 @@ impl ContentProcess {
         // Step 8: "If navigationParams's fetch controller is not null, then set fetchTimingInfo to the result of extracting the full timing info from navigationParams's fetch controller."
         // TODO: Not implemented.
         // Step 9: "Let window be null."
-        // Navigation params: the destination origin and base URL.  They are
-        // inputs to this algorithm (step 6 compares the origin with the active
-        // document's, and step 9 builds the Document from it; the document's
-        // providers resolve subresource URLs against the base URL).  An
-        // `about:blank` or `about:srcdoc` document inherits the parent
-        // document's origin and base URL; every other destination uses its
-        // URL's origin and itself as the base URL.
-        // Note: When the parent document is not in this process, a child
-        // navigating itself to an inherited-origin URL uses its active
-        // document's settings origin. A fresh URL origin is otherwise used.
+        // Note: Steps 1-9 ran in the user agent when it created the
+        // navigation params; the origin they fixed is `origin`, and this
+        // process creates the document with it.  The base URL follows the same
+        // creator-origin rule: an about:blank or about:srcdoc document
+        // resolves subresource URLs against its parent's base URL; every other
+        // destination is its own base URL.
+        let creation_url = Url::parse(final_url).map_err(|error| error.to_string())?;
         let parent_document = parent_traversable_id
             .and_then(|parent_id| {
                 self.active_documents_by_traversable
@@ -1500,12 +1430,6 @@ impl ContentProcess {
             .get(&traversable_id)
             .copied()
             .and_then(|document_id| self.documents.get(&document_id));
-        let creation_url = Url::parse(final_url).map_err(|error| error.to_string())?;
-        let inherited_origin = is_creator_origin_url(final_url).then(|| {
-            parent_document
-                .map(|document| document.settings.origin.clone())
-                .or_else(|| active_document.map(|document| document.settings.origin.clone()))
-        });
         let inherited_base_url = is_creator_origin_url(final_url).then(|| {
             parent_document
                 .and_then(|document| {
@@ -1519,21 +1443,9 @@ impl ContentProcess {
                     active_document.map(|document| document.settings.creation_url.to_string())
                 })
         });
-        let (base_url, mut origin) = match inherited_origin.flatten() {
-            Some(origin) => (
-                inherited_base_url
-                    .flatten()
-                    .or_else(|| Some(final_url.to_string())),
-                origin,
-            ),
-            None => (
-                Some(final_url.to_string()),
-                SettingsOrigin::from_url(&creation_url),
-            ),
-        };
-        if active_sandboxing_flag_set.forces_opaque_origin() {
-            origin = SettingsOrigin::opaque();
-        }
+        let base_url = inherited_base_url
+            .flatten()
+            .or_else(|| Some(final_url.to_string()));
 
         // Step 10: "If browsingContext's active document's is initial about:blank is true, and browsingContext's active document's origin is same origin-domain with navigationParams's origin, then set window to browsingContext's active window."
         // Note: Implemented here: when the traversable's active document is the initial
@@ -1600,7 +1512,7 @@ impl ContentProcess {
             traversable_id,
             top_level_traversable_id,
             base_url,
-            origin.partition_key().to_owned(),
+            origin.partition_key(),
             Rc::clone(&paint_dirty),
             document_id,
         );
@@ -1614,7 +1526,7 @@ impl ContentProcess {
                     Rc::clone(&document),
                     creation_url,
                     origin.clone(),
-                    active_sandboxing_flag_set.clone(),
+                    active_sandboxing_flag_set,
                     document_id,
                 )?;
                 reused
@@ -1626,6 +1538,7 @@ impl ContentProcess {
                 active_sandboxing_flag_set,
                 traversable_id,
                 document_id,
+                parent_traversable_id,
             )?,
         };
         self.wire_document_providers(&mut settings, &providers)?;
@@ -1697,7 +1610,8 @@ impl ContentProcess {
         parent_traversable_id: Option<NavigableId>,
         top_level_traversable_id: NavigableId,
         user_scripts: Vec<UserScript>,
-        sandboxing_flags: Vec<String>,
+        origin: SettingsOrigin,
+        sandboxing_flags: SandboxingFlagSet,
     ) -> Result<(), String> {
         let LoadedDocumentResponse {
             final_url,
@@ -1705,16 +1619,16 @@ impl ContentProcess {
             content_type: _,
             body,
         } = response;
-        let active_sandboxing_flag_set = SandboxingFlagSet::from_wire_names(&sandboxing_flags)?;
+        let active_sandboxing_flag_set = sandboxing_flags;
         let viewport_state = self.document_viewport_state(traversable_id);
         let frame_id = frame_id.unwrap_or_default();
         // This block continues <https://html.spec.whatwg.org/#navigate-html>.
         // Step 1: "Let document be the result of creating and initializing a `Document` object
         // given `html`, `text/html`, and navigationParams."
         // Note: The content-side steps of `initialise-the-document-object` run in
-        // `Self::initialise_the_document_object`; the user-agent-side steps (browsing context
-        // and agent selection) ran in `UserAgent::initialise_the_document_object` before this
-        // command was dispatched.
+        // `Self::initialise_the_document_object`; the user-agent-side steps (the browsing
+        // context and the document's agent) ran in `UserAgent::initialise_the_document_object`
+        // before this command was dispatched.
         let (document, mut settings, paint_dirty, providers) = self
             .initialise_the_document_object(
                 traversable_id,
@@ -1722,6 +1636,7 @@ impl ContentProcess {
                 top_level_traversable_id,
                 &final_url,
                 parent_traversable_id,
+                origin,
                 active_sandboxing_flag_set,
             )?;
 
@@ -1885,11 +1800,6 @@ impl ContentProcess {
         traversable_id: NavigableId,
         source: String,
     ) -> Result<serde_json::Value, String> {
-        // Set up shared registry so window.open can register new documents.
-        if let Err(error) = self.set_up_new_document_registry(traversable_id) {
-            warn!("failed to set up new document registry: {error}");
-        }
-
         // Note: the document needs no mark here. Every DOM mutation goes through
         // blitz's mutator, which reaches this document's mutation hooks (a
         // hard repaint) or the text-node data setter (`Node::run_set_text_content`,
@@ -1905,13 +1815,6 @@ impl ContentProcess {
             .ok_or_else(|| format!("unknown document id: {document_id}"))?;
         let result = document.settings.evaluate_script_to_json(&source);
 
-        // Tear down and drain any documents created during JS execution.
-        if let Err(error) = self.tear_down_new_document_registry(traversable_id) {
-            warn!("failed to tear down new document registry: {error}");
-        }
-        if let Err(error) = self.drain_new_traversable_documents() {
-            warn!("failed to drain new traversable documents: {error}");
-        }
         // The same scripts may have inserted, changed or removed an iframe.
         self.drain_dom_hook_steps();
         self.drain_detached_nodes();
@@ -1924,11 +1827,6 @@ impl ContentProcess {
         traversable_id: NavigableId,
         selector: String,
     ) -> Result<(), String> {
-        // Set up shared registry so window.open can register new documents.
-        if let Err(error) = self.set_up_new_document_registry(traversable_id) {
-            warn!("failed to set up new document registry: {error}");
-        }
-
         // Note: the document needs no mark here; see `evaluate_script`.
         let document_id = *self
             .active_documents_by_traversable
@@ -2265,19 +2163,6 @@ impl ContentProcess {
             // without a blocking IPC round-trip.
             self.set_clipboard_cache(prefetched_clipboard_text);
 
-            // Extract traversable_id before borrowing self.documents.
-            let traversable_id = self
-                .documents
-                .get(&document_id)
-                .map(|doc| doc.traversable_id)
-                .unwrap_or_default();
-
-            // Set up shared registry so window.open can register new documents
-            // (same as click_element does).
-            if let Err(error) = self.set_up_new_document_registry(traversable_id) {
-                warn!("failed to set up new document registry for UI event: {error}");
-            }
-
             let Some(document) = self.documents.get_mut(&document_id) else {
                 continue;
             };
@@ -2323,12 +2208,6 @@ impl ContentProcess {
                 }
             }
 
-            if let Err(error) = self.tear_down_new_document_registry(traversable_id) {
-                warn!("failed to tear down new document registry: {error}");
-            }
-            if let Err(error) = self.drain_new_traversable_documents() {
-                warn!("failed to drain new traversable documents: {error}");
-            }
             // The same script may have inserted, changed or removed an iframe.
             self.drain_dom_hook_steps();
             self.drain_detached_nodes();
@@ -2365,7 +2244,7 @@ impl ContentProcess {
             .map(|document| document.settings.origin.clone())
             .ok_or_else(|| format!("postMessage: unknown target document {target_document_id}"))?;
         if request.target_origin != "*"
-            && (target_origin.is_opaque() || request.target_origin != target_origin.serialized)
+            && (target_origin.is_opaque() || request.target_origin != target_origin.serialization())
         {
             return Ok(());
         }
@@ -2379,18 +2258,6 @@ impl ContentProcess {
         // a cross-origin iframe's change waits for an unrelated input event to
         // come through before it appears.
         self.note_ui_state_update(request.target_navigable_id);
-
-        // Set up the shared registry so window.open calls made while the
-        // message handlers run can register new documents.
-        let traversable_id = self
-            .documents
-            .get(&target_document_id)
-            .map(|document| document.traversable_id);
-        if let Some(traversable_id) = traversable_id
-            && let Err(error) = self.set_up_new_document_registry(traversable_id)
-        {
-            warn!("failed to set up new document registry: {error}");
-        }
 
         // Step 8.2: Let origin be incumbentSettings's origin.
         let origin = request.source_origin.clone();
@@ -2509,17 +2376,9 @@ impl ContentProcess {
         )?;
         fire_event_at_window(&mut document.settings, &message_event.event)?;
 
-        if let Some(traversable_id) = traversable_id {
-            if let Err(error) = self.tear_down_new_document_registry(traversable_id) {
-                warn!("failed to tear down new document registry: {error}");
-            }
-            if let Err(error) = self.drain_new_traversable_documents() {
-                warn!("failed to drain new traversable documents: {error}");
-            }
-            // The same script may have inserted, changed or removed an iframe.
-            self.drain_dom_hook_steps();
-            self.drain_detached_nodes();
-        }
+        // The same script may have inserted, changed or removed an iframe.
+        self.drain_dom_hook_steps();
+        self.drain_detached_nodes();
 
         Ok(())
     }
@@ -2674,7 +2533,7 @@ impl ContentProcess {
             );
             verification::tla_log!(
                 self.tla_tracer,
-                "RunBeforeUnload",
+                "StepsToFireBeforeUnload",
                 navigable_id,
                 navigation_id,
                 outcome
@@ -4455,15 +4314,6 @@ impl ContentProcess {
         timer_key: WindowTimerKey,
         nesting_level: u32,
     ) -> Result<(), String> {
-        let traversable_id = {
-            let Some(document) = self.documents.get(&document_id) else {
-                return Ok(());
-            };
-            document.traversable_id
-        };
-        if let Err(error) = self.set_up_new_document_registry(traversable_id) {
-            warn!("failed to set up new document registry: {error}");
-        }
         {
             let Some(document) = self.documents.get_mut(&document_id) else {
                 return Ok(());
@@ -4471,12 +4321,6 @@ impl ContentProcess {
             document
                 .settings
                 .run_window_timer(timer_id, timer_key, nesting_level)?;
-        }
-        if let Err(error) = self.tear_down_new_document_registry(traversable_id) {
-            warn!("failed to tear down new document registry: {error}");
-        }
-        if let Err(error) = self.drain_new_traversable_documents() {
-            warn!("failed to drain new traversable documents: {error}");
         }
         // The same scripts may have inserted, changed or removed an iframe.
         self.drain_dom_hook_steps();
@@ -5247,6 +5091,9 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts,
+                origin,
+                sandboxing_flags,
+                completes_user_agent_creation,
             } => {
                 self.create_a_new_browsing_context_document(
                     traversable_id,
@@ -5255,6 +5102,9 @@ impl ContentProcess {
                     parent_traversable_id,
                     top_level_traversable_id,
                     user_scripts,
+                    origin,
+                    sandboxing_flags,
+                    completes_user_agent_creation,
                 )?;
                 Ok(true)
             }
@@ -5266,6 +5116,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 user_scripts,
+                origin,
                 sandboxing_flags,
             } => {
                 self.create_loaded_document(
@@ -5276,6 +5127,7 @@ impl ContentProcess {
                     parent_traversable_id,
                     top_level_traversable_id,
                     user_scripts,
+                    origin,
                     sandboxing_flags,
                 )?;
                 Ok(true)
@@ -5529,94 +5381,103 @@ fn run_content_message_loop(
     process: &mut ContentProcess,
 ) -> Result<(), String> {
     loop {
-        // Step 3: "Let taskEndTime be the unsafe shared current time."
-        // Step 4: "If oldestTask is not null:"
-        // Step 5: "If this is a window event loop that has no runnable task in
-        // this event loop's task queues:"
-        // Step 6: "If this is a worker event loop:"
-        // Note: Steps 3-4 (long task reporting) and step 5 (idle periods) are
-        // not implemented, and step 6 does not apply: this event loop is a
-        // window event loop.  The loop waits here for the next input: the oldest
-        // task on the task queue, a command from the user agent, a WebAssembly
-        // result, or the earliest expiry time in the map of active timers.  One
-        // task runs per iteration, so a task that queues another task (a message
-        // event handler posting a message) does not starve the other inputs.
-        let timer_expiry = match process.earliest_timer_expiry_wait() {
-            Some(wait) => crossbeam_channel::after(wait),
-            None => crossbeam_channel::never(),
-        };
-        let task_queue = process.task_queue.receiver();
+        // The select borrows the process's receivers; this block ends those
+        // borrows before the drain below mutates the process.
+        {
+            // Step 3: "Let taskEndTime be the unsafe shared current time."
+            // Step 4: "If oldestTask is not null:"
+            // Step 5: "If this is a window event loop that has no runnable task in
+            // this event loop's task queues:"
+            // Step 6: "If this is a worker event loop:"
+            // Note: Steps 3-4 (long task reporting) and step 5 (idle periods) are
+            // not implemented, and step 6 does not apply: this event loop is a
+            // window event loop.  The loop waits here for the next input: the oldest
+            // task on the task queue, a command from the user agent, a WebAssembly
+            // result, or the earliest expiry time in the map of active timers.  One
+            // task runs per iteration, so a task that queues another task (a message
+            // event handler posting a message) does not starve the other inputs.
+            let timer_expiry = match process.earliest_timer_expiry_wait() {
+                Some(wait) => crossbeam_channel::after(wait),
+                None => crossbeam_channel::never(),
+            };
+            let task_queue = process.task_queue.receiver();
 
-        let mut select = crossbeam_channel::Select::new();
-        let task_arm = select.recv(&task_queue);
-        let wasm_arm = select.recv(wasm_rx);
-        let timer_arm = select.recv(&timer_expiry);
-        // The command and worker-event channels join the wait only
-        // while no task is queued.  Their steps run as soon as they are
-        // read, so reading one with tasks already queued would run those
-        // steps ahead of them.
-        let command_arm = if process.task_queue.is_empty() {
-            Some(select.recv(cmd_rx))
-        } else {
-            None
-        };
-        // The window agent's worker inbox: the registration, posted messages
-        // and lifecycle reports of the workers its documents own.  A posted
-        // message queues a message task at the worker's Worker object (a
-        // task source, so the inbox joins the wait always, like the task
-        // queue itself); its handling runs through the owner document's
-        // realm.  Worker-owned (nested) workers report to their owner
-        // worker agent's own inbox instead.
-        let worker_event_arm = select.recv(&process.worker_event_receiver);
+            let mut select = crossbeam_channel::Select::new();
+            let task_arm = select.recv(&task_queue);
+            let wasm_arm = select.recv(wasm_rx);
+            let timer_arm = select.recv(&timer_expiry);
+            // The command and worker-event channels join the wait only
+            // while no task is queued.  Their steps run as soon as they are
+            // read, so reading one with tasks already queued would run those
+            // steps ahead of them.
+            let command_arm = if process.task_queue.is_empty() {
+                Some(select.recv(cmd_rx))
+            } else {
+                None
+            };
+            // The window agent's worker inbox: the registration, posted messages
+            // and lifecycle reports of the workers its documents own.  A posted
+            // message queues a message task at the worker's Worker object (a
+            // task source, so the inbox joins the wait always, like the task
+            // queue itself); its handling runs through the owner document's
+            // realm.  Worker-owned (nested) workers report to their owner
+            // worker agent's own inbox instead.
+            let worker_event_arm = select.recv(&process.worker_event_receiver);
 
-        let operation = select.select();
-        let arm = operation.index();
-        if arm == task_arm {
-            match operation.recv(&task_queue) {
-                Ok(oldest_task) => {
-                    if let Err(error) = process.run_task(oldest_task) {
-                        error!("content error: {error}");
+            let operation = select.select();
+            let arm = operation.index();
+            if arm == task_arm {
+                match operation.recv(&task_queue) {
+                    Ok(oldest_task) => {
+                        if let Err(error) = process.run_task(oldest_task) {
+                            error!("content error: {error}");
+                        }
                     }
+                    Err(_) => return Ok(()),
                 }
-                Err(_) => return Ok(()),
-            }
-        } else if arm == wasm_arm {
-            match operation.recv(wasm_rx) {
-                Ok(()) => {
-                    process.drain_all_pending_wasm_requests();
-                    process.drain_wasm_results();
+            } else if arm == wasm_arm {
+                match operation.recv(wasm_rx) {
+                    Ok(()) => {
+                        process.drain_all_pending_wasm_requests();
+                        process.drain_wasm_results();
 
-                    // <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
-                    // Wasm compilation results resolve promises, so run a
-                    // microtask checkpoint after they are processed.
-                    if let Err(error) = process.perform_microtask_checkpoint() {
-                        error!("microtask checkpoint after wasm failed: {error}");
+                        // <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
+                        // Wasm compilation results resolve promises, so run a
+                        // microtask checkpoint after they are processed.
+                        if let Err(error) = process.perform_microtask_checkpoint() {
+                            error!("microtask checkpoint after wasm failed: {error}");
+                        }
                     }
+                    Err(_) => return Ok(()),
                 }
-                Err(_) => return Ok(()),
-            }
-        } else if arm == timer_arm {
-            if operation.recv(&timer_expiry).is_ok() {
-                process.run_steps_after_a_timeout();
-            }
-        } else if Some(arm) == command_arm {
-            match operation.recv(cmd_rx) {
-                Ok(incoming) => match process.handle_command(incoming.payload) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(error) => error!("content error: {error}"),
-                },
-                Err(_) => return Ok(()),
-            }
-        } else if arm == worker_event_arm {
-            match operation.recv(&process.worker_event_receiver) {
-                Ok(event) => {
-                    if let Err(error) = process.handle_worker_event(event) {
-                        error!("worker event error: {error}");
+            } else if arm == timer_arm {
+                if operation.recv(&timer_expiry).is_ok() {
+                    process.run_steps_after_a_timeout();
+                }
+            } else if Some(arm) == command_arm {
+                match operation.recv(cmd_rx) {
+                    Ok(incoming) => match process.handle_command(incoming.payload) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(error) => error!("content error: {error}"),
+                    },
+                    Err(_) => return Ok(()),
+                }
+            } else if arm == worker_event_arm {
+                match operation.recv(&process.worker_event_receiver) {
+                    Ok(event) => {
+                        if let Err(error) = process.handle_worker_event(event) {
+                            error!("worker event error: {error}");
+                        }
                     }
+                    Err(_) => return Ok(()),
                 }
-                Err(_) => return Ok(()),
             }
+        }
+        // A script that ran in this iteration may have created a popup with
+        // `window.open`; build its content-process record before the next input.
+        if let Err(error) = process.drain_new_traversable_documents() {
+            error!("failed to drain new traversable documents: {error}");
         }
     }
 }

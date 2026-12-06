@@ -1,6 +1,8 @@
 use crate::graphics::DecodedImage;
 use crate::media::{VideoEmbedData, VideoPaintId};
+use crate::origin::Origin;
 use crate::safe_passing_of_structured_data::{PortMessagePayload, PostMessageRequest};
+use crate::sandboxing::SandboxingFlagSet;
 use anyrender::{
     AntiAliasing, BoxShadowKind, Filter, Glyph, MaskMode, NonUniformRoundedRect, NormalizedCoord,
     Paint, Scene,
@@ -244,11 +246,22 @@ pub struct BrowsingContextCreationRequest {
     /// navigation of the same navigable name the same id.
     pub navigable_id: NavigableId,
     pub kind: BrowsingContextCreationKind,
+    /// <https://html.spec.whatwg.org/#concept-origin>
+    /// The origin the content process determined for the new browsing
+    /// context's initial `about:blank` document
+    /// (<https://html.spec.whatwg.org/#creating-a-new-browsing-context> step 7).
+    pub origin: Origin,
     /// The sandboxing flags the new browsing context's document is created
     /// with
     /// (<https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>).
     #[serde(default)]
-    pub sandboxing_flags: Vec<String>,
+    pub sandboxing_flags: SandboxingFlagSet,
+    /// Whether the requesting content process created the initial `about:blank`
+    /// document itself.  It does so when the creation origin is the creator's
+    /// origin (so the agent cluster is the creator's, whose agent is that
+    /// process's); the user agent must then not create a document for the
+    /// browsing context.
+    pub document_created: bool,
 }
 
 /// Which creation algorithm a `BrowsingContextCreationRequest` runs, and
@@ -320,7 +333,7 @@ pub struct NavigateRequest {
     /// (<https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>);
     /// `None` leaves the target navigable's stored set unchanged.
     #[serde(default)]
-    pub sandboxing_flags: Option<Vec<String>>,
+    pub sandboxing_flags: Option<SandboxingFlagSet>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1432,6 +1445,17 @@ pub enum Command {
         /// The embedder's scripts for this navigable, run in the new
         /// document's realm before it is populated.
         user_scripts: Vec<UserScript>,
+        /// <https://html.spec.whatwg.org/#concept-origin>
+        /// The origin the user agent determined for the initial `about:blank`
+        /// document
+        /// (<https://html.spec.whatwg.org/#creating-a-new-browsing-context> step 7).
+        origin: Origin,
+        /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
+        sandboxing_flags: SandboxingFlagSet,
+        /// Whether this command completes a creation the user agent started
+        /// (`true`) rather than creating the document for a browsing context a
+        /// content process asked for (`false`).
+        completes_user_agent_creation: bool,
     },
     CreateLoadedDocument {
         traversable_id: NavigableId,
@@ -1445,9 +1469,11 @@ pub enum Command {
         /// The embedder's scripts for this navigable, run in the new
         /// document's realm before the response body is parsed.
         user_scripts: Vec<UserScript>,
+        /// <https://html.spec.whatwg.org/#navigation-params-origin>
+        /// The navigation params's origin the new document is created with.
+        origin: Origin,
         /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
-        #[serde(default)]
-        sandboxing_flags: Vec<String>,
+        sandboxing_flags: SandboxingFlagSet,
     },
     DestroyDocument {
         document_id: DocumentId,
@@ -1648,7 +1674,7 @@ pub enum Event {
     /// <https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>
     IframeSandboxingFlagsUpdated {
         navigable_id: NavigableId,
-        sandboxing_flags: Vec<String>,
+        sandboxing_flags: SandboxingFlagSet,
     },
     ScriptEvaluated(ScriptEvaluationResult),
     ElementClicked(ElementClickResult),
@@ -1802,6 +1828,8 @@ mod tests {
         FrameId, LoadedDocumentResponse, NavigableId, PaintFrame, PaintTransportSummary,
         PreparedScene, SceneSummary, UserScript, WebviewId,
     };
+    use crate::origin::Origin;
+    use crate::sandboxing::SandboxingFlagSet;
     use anyrender::{AntiAliasing, Glyph, PaintScene, Scene, recording::RenderCommand};
     use peniko::{
         Color, Fill, FontData,
@@ -2401,7 +2429,16 @@ mod tests {
                 source: String::from("globalThis.injected = true"),
                 main_frame_only: true,
             }],
-            sandboxing_flags: vec![String::from("sandboxed-scripts-browsing-context")],
+            sandboxing_flags: {
+                let mut flags = SandboxingFlagSet::default();
+                flags.insert(crate::sandboxing::SandboxingFlag::Scripts);
+                flags
+            },
+            origin: Origin::Tuple {
+                scheme: String::from("https"),
+                host: String::from("example.test"),
+                port: None,
+            },
         })
         .expect("create-loaded-document should serialize");
         let decoded: Command =
@@ -2417,12 +2454,14 @@ mod tests {
                 top_level_traversable_id,
                 user_scripts,
                 sandboxing_flags,
+                origin,
             } => {
                 assert_eq!(traversable_id, NavigableId::from_u128(3));
-                assert_eq!(
-                    sandboxing_flags,
-                    vec![String::from("sandboxed-scripts-browsing-context")]
-                );
+                assert_eq!(sandboxing_flags, {
+                    let mut flags = SandboxingFlagSet::default();
+                    flags.insert(crate::sandboxing::SandboxingFlag::Scripts);
+                    flags
+                });
                 assert_eq!(document_id, DocumentId::from_u128(7));
                 assert_eq!(frame_id, None);
                 assert_eq!(parent_traversable_id, Some(NavigableId::from_u128(2)));
@@ -2430,6 +2469,14 @@ mod tests {
                 assert_eq!(user_scripts.len(), 1);
                 assert_eq!(user_scripts[0].source, "globalThis.injected = true");
                 assert!(user_scripts[0].main_frame_only);
+                assert_eq!(
+                    origin,
+                    Origin::Tuple {
+                        scheme: String::from("https"),
+                        host: String::from("example.test"),
+                        port: None,
+                    }
+                );
                 assert_eq!(
                     response,
                     LoadedDocumentResponse {

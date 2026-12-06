@@ -20,8 +20,8 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`RunBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`RemoveNavigable`/`CreateNavigation`/`StartNavigating`/`ContinueNavigation` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators |
-| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`, content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
+| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
 ### Navigation scope
@@ -41,7 +41,7 @@ runs first is decided by which process started the flow.
   `Command::CreateBrowsingContextDocument` to it: `UserAgentCreateNavigable`
   then `ContentCompleteNavigableCreation`.
 
-`CreateNavigation` is traced by the user agent's navigate algorithm and the
+`Navigate` is traced by the user agent's navigate algorithm and the
 model gates it on the navigable's user-agent step.  For a content-initiated
 creation that also means the content document step ran first.  For a
 user-agent-initiated creation the navigable can be navigated while its
@@ -49,6 +49,77 @@ document's content-side command is still in flight: the user agent queues that
 command before the navigation, so the document exists in the agent's content
 process before any document the navigation creates, and the model records the
 code's order rather than gating navigation on the document step.
+
+The destination document's agent is fixed while the user agent handles the
+navigation response, which is one step
+([`attempt to populate the history entry's document`](https://html.spec.whatwg.org/#attempt-to-populate-the-history-entry's-document))
+and one action:
+
+- `AttemptToPopulateTheHistoryEntrysDocument` runs
+  [`obtain a browsing context to use for a navigation response`](https://html.spec.whatwg.org/#obtain-browsing-context-navigation)
+  and the document-owning steps of
+  [`initialise the document object`](https://html.spec.whatwg.org/#initialise-the-document-object).
+  Step 9.2 keeps the navigable's browsing context and group; step 10's Window
+  reuse keeps the active document's agent cluster and step 11.4 obtains a
+  similar-origin window agent for the origin.  The traced placement events
+  (`ObtainSimilarOriginWindowAgent`, `ReuseActiveWindow`) mark which branch ran.
+- Step 10 of that algorithm is the browsing context group switch: a new group,
+  a new agent cluster and a new top-level browsing context and document, with
+  the navigable moving to the new group and the opener relationships that
+  pointed at it dropped.  No trace exercises it, because `swapGroup` stays
+  false until COOP is computed.
+
+### Browsing context groups and agent clusters in the model
+
+Each navigable carries its origin, site and agent cluster.  The model also
+keeps each group's top-level browsing context set and site→cluster map, and
+each cluster's site and group.  `UserAgentCreateNavigable` creates a group and
+its first cluster (when the user agent starts the creation),
+`UserAgentCompleteNavigableCreation` joins the creator's group and records the
+cluster the origin resolved to there, and
+`AttemptToPopulateTheHistoryEntrysDocument` puts a later document on a cluster
+of the same group unless the response swaps the group.  The group changes only for a COOP
+enforcement result, which the code does not compute yet.
+
+Origins and sites are trace atoms.  Every opaque origin serializes as `null`,
+so the producers trace `partition_key()` and `identity_key()` instead and the
+model compares those strings.  A cluster is keyed by site (an origin-keyed
+cluster needs an `Origin-Agent-Cluster` request, which the code does not
+compute), so two same-site cross-origin documents share a cluster.
+`DocumentsInAClusterShareSite` states that guarantee: documents sharing an agent
+cluster share a site.  The spec makes them same origin only for an origin-keyed
+cluster, and two same-origin documents can still be in different agents when
+they are in different browsing context groups.
+
+`DestroyChildNavigable` empties a destroyed group's top-level browsing context set
+and keeps its site→cluster map, so the group is never reused.  The spec's agent
+cluster map is a weak map whose entries disappear with their clusters; the
+model keeps the map entries for the life of the run.
+
+A sandboxed creation is not modeled.  `ContentCreateChildNavigable` and
+`ContentCreateTopLevelNavigable` require the creation origin to be the
+creator's, so an opaque-origin (sandboxed) child or popup — a new agent cluster
+in its own process — has no base action, and a trace that records one fails
+validation.  The verification pages create same-origin children only.
+
+### Actions and their spec algorithms
+
+Each model action names the algorithm it runs and carries that algorithm's
+anchor as a comment above its definition.
+
+| Action | Spec algorithm |
+|---|---|
+| `ContentCreateChildNavigable` | `create a new child navigable` step 3, which runs the content half of `creating a new browsing context and document` |
+| `ContentCreateTopLevelNavigable` | `creating a new auxiliary browsing context and document` step 4, which runs the content half of `creating a new browsing context and document` |
+| `UserAgentCreateNavigable` | `creating a new browsing context group and document` |
+| `UserAgentCompleteNavigableCreation` | `creating a new browsing context and document` steps 1, 9 and 23 in the user agent |
+| `ContentCompleteNavigableCreation` | `creating a new browsing context and document` steps 10, 13, 15 and 22 in content |
+| `AttemptToPopulateTheHistoryEntrysDocument` | `attempt to populate the history entry's document`: `obtain a browsing context to use for a navigation response` (step 9.2, or step 10's group switch) and `initialise the document object` steps 10 and 11.4 |
+| `DestroyChildNavigable` | `destroy a child navigable` |
+| `Navigate` | `navigate` step 7, which creates the navigation id |
+| `SetOngoingNavigation` | `navigate` step 21 |
+| `StepsToFireBeforeUnload` | `steps to fire beforeunload` |
+| `CheckIfUnloadingIsCanceled` | `check if unloading is canceled`, with `navigate` step 25.2 continuing unless it aborts |
 
 ### MessagePort scope
 
@@ -128,12 +199,15 @@ is what keeps them within `CommandDepth` across a long trace.
 
 What graphics composes out of band depends on environment state the model does
 not carry: `Deadline` needs a changed out-of-band layer (a video frame or a
-worker's canvas commit) and `OutOfBandComputed` needs one to present, so
-`OutOfBandComputed` is gated on the model's own condition (no content cycle in
-flight) and `Deadline` carries no guard of its own: graphics decides it when a
-deadline expires and delivers it once the frames it waits on are stored, which
-can be after the update it was decided for was released, and the trace carries
-only the delivery.
+worker's canvas commit) and `OutOfBandComputed` needs one to present.  The
+model's cycle flag is arm-and-clear: `RenderStarted` arms it and `FrameStored`
+or a composition clears it.  Neither `Deadline` nor `OutOfBandComputed` carries
+a state guard: graphics decides the composition when its trigger arrives (a
+deadline expiring, a `ComposeOutOfBand` command with no deadline armed) and
+delivers it once the GPU finishes, which can be after the trigger's state
+changed — a deadline composition can follow the update it was decided for, and
+an out-of-band composition decided before `RenderStarted` can be traced after
+it.  The trace carries only the delivery.
 
 The recorded session's pages do not miss a frame, so `MissedFrame` is only
 checked by the base model. A miss needs a cycle's wait to stay unserved for the
@@ -182,6 +256,15 @@ action, and is deferred.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 
+- TLC evaluates a module's **`Symmetry`** operator when another module
+  instantiates it (`Base == INSTANCE Navigation`), even if the config does not
+  select it.  `Permutations` over the trace model's atom sets — one atom per id,
+  site and origin in the recording — is then enumerated before the first step
+  and trace validation appears to hang (nine site atoms is already hundreds of
+  thousands of sequences).  A model that a trace consumer instantiates therefore
+  carries no `Symmetry` operator; the capped base model stays small without it
+  (183k distinct states).
+
 - The macOS `/usr/bin/java` stub may fail to locate an installed JVM (e.g. under a
   restrictive sandbox). The verifier resolves `$JAVA_HOME/bin/java` when `JAVA_HOME`
   is set, so point it at a JDK home (e.g. `/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home`)
@@ -228,13 +311,15 @@ These hold for every action added to a trace model:
   is real, and the model rejected it while it treated `UpdateTheRendering` as
   the end of the wait.
 - **A composition can be delivered later than it was decided.** Graphics marks
-  a deadline composition when the deadline expires and delivers it once the
-  frames it waits on are stored, so `Deadline` carries no state guard; its
-  effects are gated the way the user agent gates them (an update it released is
-  what leaves batched notes to service).
+  a deadline composition when the deadline expires — and an out-of-band
+  composition when `ComposeOutOfBand` arrives with no deadline armed — and
+  delivers it once the GPU finishes, so `Deadline` and `OutOfBandComputed`
+  carry no state guard; their effects are gated the way the user agent gates
+  them (an update a composition released is what leaves batched notes to
+  service).
 - **Follow the code's order when a navigable is destroyed.** The user agent
   removes the traversable it was told about and destroys the document (and its
-  descendants) from there, so `RemoveNavigable` removes the subtree and the
+  descendants) from there, so `DestroyChildNavigable` removes the subtree and the
   descendants' own removal events are consumed as already applied.
 - **A trace that overflows a model bound is the bound's problem if the code is
   right.** `TraceCommandDepth` is a replay bound, not a property of the

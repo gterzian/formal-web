@@ -63,6 +63,9 @@ impl TestProcess {
                 None,
                 traversable_id,
                 Vec::new(),
+                ipc_messages::origin::Origin::opaque(),
+                ipc_messages::sandboxing::SandboxingFlagSet::default(),
+                true,
             )
             .expect("create empty document");
         Self {
