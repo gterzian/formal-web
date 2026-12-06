@@ -52,11 +52,10 @@ code's order rather than gating navigation on the document step.
 
 `AssignDocument` is the placement half of `initialise the document object`:
 the user agent traces it where it fixes the destination document's agent
-(step 10's Window reuse keeps the cluster the navigable already has) with the
+(step 10's Window reuse keeps the navigable's current cluster), carrying the
 navigation, the navigable, the group, the cluster, the origin and the site.  A
-navigation that obtains an agent cluster already in the group reuses it, and
-`AssignDocument` moves the navigable's document to it without changing the
-navigable's group.
+navigation to a cluster already in the group reuses it; the group does not
+change.
 
 ### Browsing context groups and agent clusters in the model
 

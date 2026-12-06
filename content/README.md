@@ -163,15 +163,12 @@ adding work to the loop:
   (`verification/verify-specs.sh`, roughly one run in five).  The pipeline
   itself is documented in `user_agent/README.md` ("Rendering pipeline").
 
-`window.open` cannot defer the popup's realm: the window open steps return its
-WindowProxy, so the realm and document exist before the call returns.  Content
-creates them in the running script's engine and defers only the record.  The
-new realm registers `window.open` documents in the process's registry (inherited
-from the creator realm by `create_a_new_realm`), and `run_content_message_loop`
-drains it at the top of each iteration, before a command about the popup is
-read.  When the creation origin is a new opaque origin (the popup sandboxing
-flag set), the document belongs to another agent and the user agent asks that
-agent's content process for it.
+`window.open` returns the popup's WindowProxy, so its realm and document exist
+before the call returns; content creates them in the running script's engine and
+defers only the content-process record.  That record is built at the end of the
+same event-loop iteration, before the next command can address the popup.  A
+popup whose origin is a new opaque origin (the popup sandboxing flag set)
+belongs to another agent.
 
 ## Fetch
 

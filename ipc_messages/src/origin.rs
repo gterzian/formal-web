@@ -217,9 +217,9 @@ impl Site {
         result
     }
 
-    /// The site as an identity: the serialization for a scheme-and-host site,
-    /// and a distinct string per opaque site (every opaque site serializes as
-    /// "null", but each is a different site).
+    /// A distinct string per site: `serialization()` for a scheme-and-host
+    /// site, the opaque identity for an opaque site (every opaque site
+    /// serializes as "null").
     pub fn identity_key(&self) -> String {
         match self {
             Self::Opaque(identity) => format!("opaque:{identity}"),

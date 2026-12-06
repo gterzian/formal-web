@@ -5381,99 +5381,103 @@ fn run_content_message_loop(
     process: &mut ContentProcess,
 ) -> Result<(), String> {
     loop {
-        // `window.open` created a popup's realm and document during the previous
-        // iteration; record them before the next command addresses them.
+        // The select borrows the process's receivers; this block ends those
+        // borrows before the drain below mutates the process.
+        {
+            // Step 3: "Let taskEndTime be the unsafe shared current time."
+            // Step 4: "If oldestTask is not null:"
+            // Step 5: "If this is a window event loop that has no runnable task in
+            // this event loop's task queues:"
+            // Step 6: "If this is a worker event loop:"
+            // Note: Steps 3-4 (long task reporting) and step 5 (idle periods) are
+            // not implemented, and step 6 does not apply: this event loop is a
+            // window event loop.  The loop waits here for the next input: the oldest
+            // task on the task queue, a command from the user agent, a WebAssembly
+            // result, or the earliest expiry time in the map of active timers.  One
+            // task runs per iteration, so a task that queues another task (a message
+            // event handler posting a message) does not starve the other inputs.
+            let timer_expiry = match process.earliest_timer_expiry_wait() {
+                Some(wait) => crossbeam_channel::after(wait),
+                None => crossbeam_channel::never(),
+            };
+            let task_queue = process.task_queue.receiver();
+
+            let mut select = crossbeam_channel::Select::new();
+            let task_arm = select.recv(&task_queue);
+            let wasm_arm = select.recv(wasm_rx);
+            let timer_arm = select.recv(&timer_expiry);
+            // The command and worker-event channels join the wait only
+            // while no task is queued.  Their steps run as soon as they are
+            // read, so reading one with tasks already queued would run those
+            // steps ahead of them.
+            let command_arm = if process.task_queue.is_empty() {
+                Some(select.recv(cmd_rx))
+            } else {
+                None
+            };
+            // The window agent's worker inbox: the registration, posted messages
+            // and lifecycle reports of the workers its documents own.  A posted
+            // message queues a message task at the worker's Worker object (a
+            // task source, so the inbox joins the wait always, like the task
+            // queue itself); its handling runs through the owner document's
+            // realm.  Worker-owned (nested) workers report to their owner
+            // worker agent's own inbox instead.
+            let worker_event_arm = select.recv(&process.worker_event_receiver);
+
+            let operation = select.select();
+            let arm = operation.index();
+            if arm == task_arm {
+                match operation.recv(&task_queue) {
+                    Ok(oldest_task) => {
+                        if let Err(error) = process.run_task(oldest_task) {
+                            error!("content error: {error}");
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            } else if arm == wasm_arm {
+                match operation.recv(wasm_rx) {
+                    Ok(()) => {
+                        process.drain_all_pending_wasm_requests();
+                        process.drain_wasm_results();
+
+                        // <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
+                        // Wasm compilation results resolve promises, so run a
+                        // microtask checkpoint after they are processed.
+                        if let Err(error) = process.perform_microtask_checkpoint() {
+                            error!("microtask checkpoint after wasm failed: {error}");
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            } else if arm == timer_arm {
+                if operation.recv(&timer_expiry).is_ok() {
+                    process.run_steps_after_a_timeout();
+                }
+            } else if Some(arm) == command_arm {
+                match operation.recv(cmd_rx) {
+                    Ok(incoming) => match process.handle_command(incoming.payload) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(error) => error!("content error: {error}"),
+                    },
+                    Err(_) => return Ok(()),
+                }
+            } else if arm == worker_event_arm {
+                match operation.recv(&process.worker_event_receiver) {
+                    Ok(event) => {
+                        if let Err(error) = process.handle_worker_event(event) {
+                            error!("worker event error: {error}");
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+        // A script that ran in this iteration may have created a popup with
+        // `window.open`; build its content-process record before the next input.
         if let Err(error) = process.drain_new_traversable_documents() {
             error!("failed to drain new traversable documents: {error}");
-        }
-        // Step 3: "Let taskEndTime be the unsafe shared current time."
-        // Step 4: "If oldestTask is not null:"
-        // Step 5: "If this is a window event loop that has no runnable task in
-        // this event loop's task queues:"
-        // Step 6: "If this is a worker event loop:"
-        // Note: Steps 3-4 (long task reporting) and step 5 (idle periods) are
-        // not implemented, and step 6 does not apply: this event loop is a
-        // window event loop.  The loop waits here for the next input: the oldest
-        // task on the task queue, a command from the user agent, a WebAssembly
-        // result, or the earliest expiry time in the map of active timers.  One
-        // task runs per iteration, so a task that queues another task (a message
-        // event handler posting a message) does not starve the other inputs.
-        let timer_expiry = match process.earliest_timer_expiry_wait() {
-            Some(wait) => crossbeam_channel::after(wait),
-            None => crossbeam_channel::never(),
-        };
-        let task_queue = process.task_queue.receiver();
-
-        let mut select = crossbeam_channel::Select::new();
-        let task_arm = select.recv(&task_queue);
-        let wasm_arm = select.recv(wasm_rx);
-        let timer_arm = select.recv(&timer_expiry);
-        // The command and worker-event channels join the wait only
-        // while no task is queued.  Their steps run as soon as they are
-        // read, so reading one with tasks already queued would run those
-        // steps ahead of them.
-        let command_arm = if process.task_queue.is_empty() {
-            Some(select.recv(cmd_rx))
-        } else {
-            None
-        };
-        // The window agent's worker inbox: the registration, posted messages
-        // and lifecycle reports of the workers its documents own.  A posted
-        // message queues a message task at the worker's Worker object (a
-        // task source, so the inbox joins the wait always, like the task
-        // queue itself); its handling runs through the owner document's
-        // realm.  Worker-owned (nested) workers report to their owner
-        // worker agent's own inbox instead.
-        let worker_event_arm = select.recv(&process.worker_event_receiver);
-
-        let operation = select.select();
-        let arm = operation.index();
-        if arm == task_arm {
-            match operation.recv(&task_queue) {
-                Ok(oldest_task) => {
-                    if let Err(error) = process.run_task(oldest_task) {
-                        error!("content error: {error}");
-                    }
-                }
-                Err(_) => return Ok(()),
-            }
-        } else if arm == wasm_arm {
-            match operation.recv(wasm_rx) {
-                Ok(()) => {
-                    process.drain_all_pending_wasm_requests();
-                    process.drain_wasm_results();
-
-                    // <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
-                    // Wasm compilation results resolve promises, so run a
-                    // microtask checkpoint after they are processed.
-                    if let Err(error) = process.perform_microtask_checkpoint() {
-                        error!("microtask checkpoint after wasm failed: {error}");
-                    }
-                }
-                Err(_) => return Ok(()),
-            }
-        } else if arm == timer_arm {
-            if operation.recv(&timer_expiry).is_ok() {
-                process.run_steps_after_a_timeout();
-            }
-        } else if Some(arm) == command_arm {
-            match operation.recv(cmd_rx) {
-                Ok(incoming) => match process.handle_command(incoming.payload) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(error) => error!("content error: {error}"),
-                },
-                Err(_) => return Ok(()),
-            }
-        } else if arm == worker_event_arm {
-            match operation.recv(&process.worker_event_receiver) {
-                Ok(event) => {
-                    if let Err(error) = process.handle_worker_event(event) {
-                        error!("worker event error: {error}");
-                    }
-                }
-                Err(_) => return Ok(()),
-            }
         }
     }
 }
