@@ -9,7 +9,9 @@ The JS engine, media and graphics backends, networking stack, IPC layer, and emb
 - **engineering flexibility**: subsystem swapping. For example, one can choose a JS engine such as V8 or Boa, and with Boa, one can also choose to add wasm via Wasmtime (this wasm layer itself is not generic as of now, but could be).
 - **cost reduction**: reduce binary size or build time by re-using what is already on the system. Example: choosing the URLSession networking backend on macOS.
 
-Note: the current set of implementations of generic components reflects macOS being the main development platform: high-performance macOS paths and lower-performance cross-platform paths. For example, there is a relatively high-performance rendering path on macOS, with zero-copy texture sharing and a modicum of layering using multiple Core Animation layers to minimize re-rendering, and then there is a relatively low-performance cross-platform path involving reading back data to the CPU—both use the same modular path.
+## Formal verification
+
+A set of core algorithms is formalized using TLA+, and their Rust implementation model-checked against those formal specifications using the tracing approach described in [Validating Traces of Distributed Programs Against TLA+ Specifications](https://arxiv.org/abs/2404.16075). For further details, see [the verification folder](verification/README.md).
 
 ## Getting Started
 
@@ -117,7 +119,3 @@ The following components, mapping to processes or extensions, are used:
 - **Content** (`user_agent/src/event_loops.rs`): runs the `content` crate; one per [similar origin window agent](https://html.spec.whatwg.org/#similar-origin-window-agent).
 - **Graphics** (`graphics/src/bin/graphics_process.rs`): runs the `graphics` and `media` crates.
 - **Net** (`user_agent/src/fetch.rs`): runs the `net` crate.
-
-## Formal verification
-
-A set of core algorithms is formalized using TLA+, and their Rust implementation model-checked against those formal specifications using the tracing approach described in [Validating Traces of Distributed Programs Against TLA+ Specifications](https://arxiv.org/abs/2404.16075). For further details, see [the verification folder](verification/README.md).
