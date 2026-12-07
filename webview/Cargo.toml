@@ -23,6 +23,10 @@ verification = { path = "../verification" }
 [dev-dependencies]
 criterion = { package = "codspeed-criterion-compat", version = "6.1" }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-foundation = "0.3"
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVDisplayLink", "CVReturn", "objc2"] }
+
 [[bench]]
 name = "frame_latency"
 harness = false

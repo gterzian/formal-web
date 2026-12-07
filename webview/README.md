@@ -36,9 +36,15 @@ it.
 ## Frame latency benchmark
 
 `benches/frame_latency.rs` measures the interval from `frame_needed` to the
-`new_web_content_layers` callback for a page running a
-`requestAnimationFrame` loop. Build the helper executables in release mode
-first, then run the benchmark; `cargo bench` does not rebuild them.
+`new_web_content_layers` callback for an animated adaptation of the startup
+demo: image layers, a canvas, a moving element, and a same-origin child
+frame. A CoreVideo display link drives `frame_needed` at the display refresh
+rate, with a 60 Hz timer as the fallback when no display is available. The
+run fails when frames systematically miss the display budget or a
+composition deadline, or when the animation stops or no layer is
+re-rendered; p50/p95/p99/max latencies are printed after each run. Build the
+helper executables in release mode first, then run the benchmark;
+`cargo bench` does not rebuild them.
 
 ```bash
 cargo build --release -p content -p graphics -p net

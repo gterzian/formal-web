@@ -7301,6 +7301,8 @@ dependencies = [
  "ipc_messages",
  "keyboard-types",
  "log",
+ "objc2-core-foundation",
+ "objc2-core-video",
  "postcard",
  "serde",
  "serde_json",
