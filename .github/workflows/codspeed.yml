@@ -13,6 +13,8 @@ permissions:
 jobs:
   frame-latency:
     name: Frame latency benchmark
+    # CodSpeed macro runners are Ubuntu-only; formal-web requires macOS.
+    # For low-variance walltime, use a dedicated self-hosted macOS runner.
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

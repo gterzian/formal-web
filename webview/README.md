@@ -37,9 +37,8 @@ it.
 
 `benches/frame_latency.rs` measures the interval from `frame_needed` to the
 `new_web_content_layers` callback for a page running a
-`requestAnimationFrame` loop that repositions and restyles a 40 × 30 grid of
-elements every frame. Build the helper executables in release mode first,
-then run the benchmark; `cargo bench` does not rebuild them.
+`requestAnimationFrame` loop. Build the helper executables in release mode
+first, then run the benchmark; `cargo bench` does not rebuild them.
 
 ```bash
 cargo build --release -p content -p graphics -p net
