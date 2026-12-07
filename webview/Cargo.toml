@@ -21,6 +21,7 @@ log = "0.4"
 verification = { path = "../verification" }
 
 [dev-dependencies]
+codspeed = "6.1"
 criterion = { package = "codspeed-criterion-compat", version = "6.1" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

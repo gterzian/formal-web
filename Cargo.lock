@@ -7296,6 +7296,7 @@ name = "webview"
 version = "0.1.0"
 dependencies = [
  "blitz-traits",
+ "codspeed",
  "codspeed-criterion-compat",
  "ipc-channel",
  "ipc_messages",

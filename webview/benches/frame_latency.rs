@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError, channel, syn
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use codspeed::walltime_results::WalltimeBenchmark;
 use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 use log::{error, warn};
 use webview::{
@@ -21,12 +22,25 @@ const PACER_START_TIMEOUT: Duration = Duration::from_secs(2);
 /// Timing gates are enforced only on dedicated hardware; hosted runners print
 /// the counts because their scheduling noise produces isolated misses.
 const STRICT_TIMING_ENV: &str = "FORMAL_WEB_BENCH_STRICT_TIMING";
+/// CI fails when more than this percentage of frames miss the display budget.
+const MAX_MISSED_PERCENT_ENV: &str = "FORMAL_WEB_BENCH_MAX_MISSED_PERCENT";
+/// CI fails when the p99 frame latency exceeds this many milliseconds.
+const MAX_P99_MS_ENV: &str = "FORMAL_WEB_BENCH_MAX_P99_MS";
+const METRIC_NAME: &str = "frame_needed/60_frame_animation";
 
 struct Frame {
     received_at: Instant,
     layers: Vec<LayerFrame>,
     animating: bool,
     kind: CompositionKind,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Distribution {
+    p50: Duration,
+    p95: Duration,
+    p99: Duration,
+    max: Duration,
 }
 
 enum Event {
@@ -618,10 +632,16 @@ fn frame_latency(criterion: &mut Criterion) {
     });
     group.finish();
     assert!(!samples.is_empty(), "the benchmark measured no frames");
-    report_distribution(samples);
+    let total_frames = samples.len() as u64;
+    let distribution = report_distribution(samples);
+    emit_latency_metric(&format!("{METRIC_NAME}/p99"), distribution.p99);
+    emit_latency_metric(&format!("{METRIC_NAME}/max"), distribution.max);
     println!(
         "frames over budget: {over_budget}, missed display ticks: {missed_ticks}, deadline compositions: {deadline_frames}, stale compositions: {stale_frames}, static frames: {static_frames}, unrendered frames: {unrendered_frames}, worst frame: {worst:?}, strict timing: {strict_timing}"
     );
+    let max_missed_percent = optional_env_u64(MAX_MISSED_PERCENT_ENV);
+    let max_p99_ms = optional_env_f64(MAX_P99_MS_ENV);
+    println!("timing limits: max missed {max_missed_percent:?}%, max p99 {max_p99_ms:?} ms");
     assert_eq!(
         static_frames, 0,
         "{static_frames} frames were not animating"
@@ -644,22 +664,78 @@ fn frame_latency(criterion: &mut Criterion) {
             "{deadline_frames} frames missed their composition deadline"
         );
     }
+    if let Some(percent) = max_missed_percent {
+        let allowed = total_frames * percent / 100;
+        assert!(
+            over_budget <= allowed,
+            "{over_budget} frames exceeded the {budget:?} display budget (allowed {allowed}, {percent}%)"
+        );
+        assert!(
+            missed_ticks <= allowed,
+            "{missed_ticks} display refreshes were missed (allowed {allowed}, {percent}%)"
+        );
+        assert!(
+            deadline_frames <= allowed,
+            "{deadline_frames} frames missed their composition deadline (allowed {allowed}, {percent}%)"
+        );
+    }
+    if let Some(ms) = max_p99_ms {
+        let limit = Duration::from_secs_f64(ms / 1000.0);
+        assert!(
+            distribution.p99 <= limit,
+            "p99 frame latency {:?} exceeds the {limit:?} limit",
+            distribution.p99
+        );
+    }
 }
 
 /// Print the spread of single-frame latencies from the benchmark run.
-fn report_distribution(mut samples: Vec<Duration>) {
+fn report_distribution(mut samples: Vec<Duration>) -> Distribution {
     if samples.is_empty() {
-        return;
+        return Distribution::default();
     }
     samples.sort();
     let sample_at = |percent: usize| samples[(samples.len() - 1) * percent / 100];
+    let distribution = Distribution {
+        p50: sample_at(50),
+        p95: sample_at(95),
+        p99: sample_at(99),
+        max: sample_at(100),
+    };
     println!(
         "per frame: p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",
-        sample_at(50),
-        sample_at(95),
-        sample_at(99),
-        sample_at(100)
+        distribution.p50, distribution.p95, distribution.p99, distribution.max
     );
+    distribution
+}
+
+/// CodSpeed's walltime UI only shows benchmark timings, so publish the tail
+/// latencies as their own benchmarks next to the summed latency benchmark.
+fn emit_latency_metric(name: &str, value: Duration) {
+    WalltimeBenchmark::collect_raw_walltime_results(
+        "criterion",
+        name.to_owned(),
+        name.to_owned(),
+        vec![1],
+        vec![value.as_nanos()],
+        None,
+    );
+}
+
+fn optional_env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|value| {
+        value
+            .parse()
+            .unwrap_or_else(|error| panic!("{name} must be an integer: {error}"))
+    })
+}
+
+fn optional_env_f64(name: &str) -> Option<f64> {
+    std::env::var(name).ok().map(|value| {
+        value
+            .parse()
+            .unwrap_or_else(|error| panic!("{name} must be a number: {error}"))
+    })
 }
 
 criterion_group!(benches, frame_latency);

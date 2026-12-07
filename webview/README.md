@@ -44,9 +44,12 @@ is available. The run always fails when the animation stops or a content
 frame re-renders no root layer. Frames over the display budget, missed
 refreshes, and deadline compositions are printed after each run and asserted
 only when `FORMAL_WEB_BENCH_STRICT_TIMING` is set, for dedicated hardware.
-p50/p95/p99/max latencies are printed too. Build the helper executables in
-release mode first, then run the benchmark; `cargo bench` does not rebuild
-them.
+p50/p95/p99/max latencies are printed too. `FORMAL_WEB_BENCH_MAX_MISSED_PERCENT`
+and `FORMAL_WEB_BENCH_MAX_P99_MS` set failure thresholds for shared runners;
+the workflow uses 10% and 30 ms. p99 and max are also published as separate
+CodSpeed benchmarks, because the walltime instrument only uploads timings.
+Build the helper executables in release mode first, then run the benchmark;
+`cargo bench` does not rebuild them.
 
 ```bash
 cargo build --release -p content -p graphics -p net
