@@ -1,0 +1,44 @@
+<!doctype html>
+<title>frame latency</title>
+<style>
+  body { margin: 0; }
+  #grid { position: relative; width: 800px; height: 600px; overflow: hidden; }
+  .cell { position: absolute; width: 8px; height: 8px; background: #888; }
+</style>
+<div id="grid"></div>
+<script>
+  const grid = document.getElementById("grid");
+  const columns = 40;
+  const rows = 30;
+  const cells = [];
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const cell = document.createElement("div");
+      cell.setAttribute("class", "cell");
+      cell.setAttribute(
+        "style",
+        "left:" + column * 20 + "px;top:" + row * 20 + "px",
+      );
+      grid.appendChild(cell);
+      cells.push(cell);
+    }
+  }
+
+  let frameNumber = 0;
+  function tick() {
+    frameNumber += 1;
+    for (let index = 0; index < cells.length; index += 1) {
+      const x = (index % columns) * 20 + ((frameNumber * 5 + index * 3) % 12);
+      const y =
+        Math.floor(index / columns) * 20 +
+        ((frameNumber * 3 + index * 7) % 12);
+      const shade = (frameNumber * 13 + index * 29) % 200;
+      cells[index].setAttribute(
+        "style",
+        "left:" + x + "px;top:" + y + "px;background:rgb(" + shade + ",96,160)",
+      );
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>

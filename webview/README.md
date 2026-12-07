@@ -32,3 +32,23 @@ it.
   creation is non-blocking, so a setting published after startup would race
   the first document it is meant to apply to; for the same reason the scripts
   of a named webview are an argument to `start`, the call that creates it.
+
+## Frame latency benchmark
+
+`benches/frame_latency.rs` measures the interval from `frame_needed` to the
+`new_web_content_layers` callback for a page running a
+`requestAnimationFrame` loop that repositions and restyles a 40 × 30 grid of
+elements every frame. Build the helper executables in release mode first,
+then run the benchmark; `cargo bench` does not rebuild them.
+
+```bash
+cargo build --release -p content -p graphics -p net
+cargo bench -p webview --bench frame_latency
+```
+
+The CodSpeed walltime path compiles the benchmark with its patched Criterion
+(`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
+runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
+Only the `run` command starts the engine and its helper processes.  The
+`frame-latency` job in `.github/workflows/codspeed.yml` runs both on every
+push to `main` and every pull request.

@@ -1,0 +1,36 @@
+name: CodSpeed
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  frame-latency:
+    name: Frame latency benchmark
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-codspeed
+        run: cargo install cargo-codspeed --version 6.1.0 --locked
+      - name: Build helper processes
+        # The benchmark launches these from target/release.
+        run: cargo build --release --locked -p content -p graphics -p net
+      - name: Build benchmark
+        # cargo codspeed build only compiles and stages the walltime binary;
+        # the action below runs it.
+        run: cargo codspeed build --locked -m walltime -p webview --bench frame_latency
+      - name: Run benchmark
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: walltime
+          run: cargo codspeed run -m walltime -p webview --bench frame_latency
