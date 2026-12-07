@@ -100,6 +100,20 @@
       const movingBox = document.getElementById("moving-box");
       const canvas = document.getElementById("animation-canvas");
       const context = canvas.getContext("2d");
+      let failed = false;
+
+      function fail(message) {
+        failed = true;
+        console.error(message);
+        if (typeof window.__formalWebPostHostMessage === "function") {
+          window.__formalWebPostHostMessage(message);
+        }
+      }
+
+      if (!context) {
+        fail("canvas 2D context unavailable");
+      }
+
       let frameNumber = 0;
 
       function tick() {
@@ -118,27 +132,31 @@
             ((frameNumber * 5) % 100) +
             "px;width:60px;height:60px;border-radius:.5rem;background:#4a6cf7",
         );
-        if (context) {
-          context.clearRect(0, 0, 640, 160);
-          context.fillStyle = "#28a745";
-          context.fillRect((frameNumber * 7) % 580, 50, 60, 60);
-        }
+        context.clearRect(0, 0, 640, 160);
+        context.fillStyle = "#28a745";
+        context.fillRect((frameNumber * 7) % 580, 50, 60, 60);
         requestAnimationFrame(tick);
       }
 
       let remaining = images.length;
       function imageSettled() {
         remaining -= 1;
-        if (remaining === 0) {
+        if (remaining === 0 && !failed) {
           requestAnimationFrame(tick);
         }
       }
       for (const image of images) {
-        if (image.complete && image.naturalWidth > 0) {
-          imageSettled();
+        image.addEventListener("error", () => {
+          fail("image failed to load: " + image.src);
+        });
+        if (image.complete) {
+          if (image.naturalWidth > 0) {
+            imageSettled();
+          } else {
+            fail("image failed to load: " + image.src);
+          }
         } else {
           image.addEventListener("load", imageSettled, { once: true });
-          image.addEventListener("error", imageSettled, { once: true });
         }
       }
     </script>
