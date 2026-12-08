@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Frame latency benchmark</title>
+    <style>
+      html, body { min-height: 100%; margin: 0; }
+      body {
+        background: #f8f7f4;
+        color: #1e1e2a;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      main { max-width: 64rem; margin: 0 auto; padding: 1.5rem 1rem 2rem; }
+      h1 { margin: 0 0 0.4rem; font-size: 1.6rem; }
+      p { margin: 0 0 1rem; color: #5a5a72; }
+      .stage {
+        position: relative;
+        height: 12rem;
+        margin-bottom: 1rem;
+        border: 1px solid #e4e2ec;
+        border-radius: 0.85rem;
+        background: #ffffff;
+        overflow: hidden;
+      }
+      #moving-box {
+        position: absolute;
+        width: 60px;
+        height: 60px;
+        border-radius: 0.5rem;
+        background: #4a6cf7;
+      }
+      .image-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+        gap: 0.75rem;
+        margin-bottom: 1rem;
+      }
+      .image-card {
+        margin: 0;
+        padding: 0.5rem;
+        border: 1px solid #e4e2ec;
+        border-radius: 0.6rem;
+        background: #ffffff;
+      }
+      .image-card img {
+        display: block;
+        width: 100%;
+        height: 6rem;
+        object-fit: cover;
+        border-radius: 0.4rem;
+      }
+      .image-card figcaption {
+        margin-top: 0.4rem;
+        font-size: 0.75rem;
+        color: #6b6b82;
+      }
+      canvas, iframe {
+        display: block;
+        width: 100%;
+        border: 1px solid #e4e2ec;
+        border-radius: 0.6rem;
+        background: #ffffff;
+      }
+      canvas { height: 8rem; margin-bottom: 1rem; }
+      iframe { height: 10rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Frame latency benchmark</h1>
+      <p>Animated image layers, a canvas, and a moving page element.</p>
+      <div class="stage"><div id="moving-box"></div></div>
+      <div class="image-grid" id="image-grid"></div>
+      <canvas id="animation-canvas" width="640" height="160"></canvas>
+      <iframe id="child-frame" src="../../artifacts/iframe-child.html" title="child document"></iframe>
+    </main>
+    <script>
+      const sources = [
+        "../../artifacts/images/sunset.png",
+        "../../artifacts/images/checker.jpg",
+      ];
+      const grid = document.getElementById("image-grid");
+      const images = [];
+      for (let index = 0; index < 9; index += 1) {
+        const figure = document.createElement("figure");
+        figure.className = "image-card";
+        const image = document.createElement("img");
+        image.width = 320;
+        image.height = 180;
+        image.alt = "image layer " + index;
+        image.src = sources[index % sources.length];
+        const caption = document.createElement("figcaption");
+        caption.textContent = "layer " + index;
+        figure.appendChild(image);
+        figure.appendChild(caption);
+        grid.appendChild(figure);
+        images.push(image);
+      }
+
+      const movingBox = document.getElementById("moving-box");
+      const canvas = document.getElementById("animation-canvas");
+      const context = canvas.getContext("2d");
+      let failed = false;
+
+      function fail(message) {
+        failed = true;
+        console.error(message);
+        if (typeof window.__formalWebPostHostMessage === "function") {
+          window.__formalWebPostHostMessage(message);
+        }
+      }
+
+      if (!context) {
+        fail("canvas 2D context unavailable");
+      }
+
+      let frameNumber = 0;
+
+      function tick() {
+        frameNumber += 1;
+        for (let index = 0; index < images.length; index += 1) {
+          images[index].setAttribute(
+            "src",
+            sources[(frameNumber + index) % sources.length],
+          );
+        }
+        movingBox.setAttribute(
+          "style",
+          "position:absolute;left:" +
+            ((frameNumber * 9) % 580) +
+            "px;top:" +
+            ((frameNumber * 5) % 100) +
+            "px;width:60px;height:60px;border-radius:.5rem;background:#4a6cf7",
+        );
+        context.clearRect(0, 0, 640, 160);
+        context.fillStyle = "#28a745";
+        context.fillRect((frameNumber * 7) % 580, 50, 60, 60);
+        requestAnimationFrame(tick);
+      }
+
+      let remaining = images.length;
+      function imageSettled() {
+        remaining -= 1;
+        if (remaining === 0 && !failed) {
+          requestAnimationFrame(tick);
+        }
+      }
+      for (const image of images) {
+        image.addEventListener("error", () => {
+          fail("image failed to load: " + image.src);
+        });
+        if (image.complete) {
+          if (image.naturalWidth > 0) {
+            imageSettled();
+          } else {
+            fail("image failed to load: " + image.src);
+          }
+        } else {
+          image.addEventListener("load", imageSettled, { once: true });
+        }
+      }
+    </script>
+  </body>
+</html>

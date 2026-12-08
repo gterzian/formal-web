@@ -3417,12 +3417,7 @@ impl UserAgentWorker {
         target_sandboxing_flags: SandboxingFlagSet,
     ) -> Result<(), String> {
         let traversable_id = self.traversable_id_for_navigable(navigable_id)?;
-        verification::tla_log!(
-            self.tla_tracer,
-            "Navigate",
-            navigation_id,
-            navigable_id
-        );
+        verification::tla_log!(self.tla_tracer, "Navigate", navigation_id, navigable_id);
         // Note: The inclusive-descendant navigable set needed for step 23a is pre-computed here
         // before setting the ongoing navigation so that it reflects the current tree state.
         let descendant_navigable_ids = descendant_navigable_ids(&self.state, navigable_id);

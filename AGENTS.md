@@ -579,6 +579,9 @@ embedder finds them by default.
 Formal-web supports three testing interfaces. See `automation/README.md`
 for detailed documentation.
 
+Frame latency benchmarking and its CodSpeed workflow are documented in
+`webview/README.md` ("Frame latency benchmark").
+
 # Naming Conventions
 
 - Use descriptive variable names throughout. Single-letter names (`s`, `st`, `wid`, `el`, `p`,
