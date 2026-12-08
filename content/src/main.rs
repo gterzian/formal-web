@@ -1276,8 +1276,10 @@ impl ContentProcess {
             creator_traversable_id,
         )?;
         self.wire_document_providers(&mut settings, &providers)?;
+        let document_time_origin = settings.time_origin;
         // Set the video-paint registry on GlobalScope so that
-        // resource_selection_algorithm can register paint IDs.
+        // resource_selection_algorithm can register paint IDs, along with the
+        // document's clocks and its pending paint work.
         if let Err(error) = with_global_scope(settings.ec(), |global_scope, _ec| {
             global_scope.set_video_paint_registry(Rc::clone(&self.video_paint_registry));
             global_scope.set_media_pipeline_registry(Rc::clone(&self.media_pipeline_registry));
@@ -1286,6 +1288,7 @@ impl ContentProcess {
                 global_scope.set_graphics_sender(sender.clone());
             }
             global_scope.set_epoch_anchor(self.epoch_anchor, self.epoch_anchor_wall_ms);
+            global_scope.set_document_time_origin(document_time_origin);
             global_scope.set_paint_dirty(Rc::clone(&paint_dirty));
             Ok(())
         }) {
@@ -1547,8 +1550,10 @@ impl ContentProcess {
         // steps: they wire the document's GlobalScope to the media and graphics pipelines.
         // The image registry is set here too, so a realm reused from an initial
         // about:blank document (created outside this function) also reads the
-        // document's `<img>` processing-model state.
+        // document's `<img>` processing-model state.  The document's clocks and
+        // pending paint work are wired here as well.
         let image_registry = Rc::clone(&self.image_registry);
+        let document_time_origin = settings.time_origin;
         if let Err(error) = with_global_scope(settings.ec(), |global_scope, _ec| {
             global_scope.set_image_registry(image_registry.clone());
             global_scope.set_video_paint_registry(Rc::clone(&self.video_paint_registry));
@@ -1558,6 +1563,7 @@ impl ContentProcess {
                 global_scope.set_graphics_sender(sender.clone());
             }
             global_scope.set_epoch_anchor(self.epoch_anchor, self.epoch_anchor_wall_ms);
+            global_scope.set_document_time_origin(document_time_origin);
             global_scope.set_paint_dirty(Rc::clone(&paint_dirty));
             Ok(())
         }) {

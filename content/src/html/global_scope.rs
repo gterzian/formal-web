@@ -403,6 +403,13 @@ pub struct GlobalScope {
     #[ignore_trace]
     epoch_anchor_wall_ms: Rc<std::cell::Cell<Option<f64>>>,
 
+    /// <https://html.spec.whatwg.org/#concept-settings-object-time-origin>
+    /// The time origin of the document's environment settings object: a
+    /// synchronous resolve pass measures animation time from it, as
+    /// `update_the_rendering` does.
+    #[ignore_trace]
+    document_time_origin: Rc<Cell<Option<std::time::Instant>>>,
+
     /// The image processing model state shared with `ContentProcess`, so the
     /// `<img>` IDL members can read the current request's state.
     #[ignore_trace]
@@ -492,6 +499,7 @@ impl GlobalScope {
             epoch_anchor: Rc::new(std::cell::Cell::new(None)),
             epoch_anchor_wall_ms: Rc::new(std::cell::Cell::new(None)),
             paint_dirty: Rc::new(RefCell::new(None)),
+            document_time_origin: Rc::new(Cell::new(None)),
             image_registry: Rc::new(RefCell::new(None)),
             document_providers: Rc::new(RefCell::new(None)),
             pending_image_decodes: gc_cell_new(Vec::new(), ec),
@@ -1814,6 +1822,34 @@ impl GlobalScope {
     /// access. ContentProcess sets this during document creation.
     pub(crate) fn set_paint_dirty(&self, dirty: Rc<PaintDirty>) {
         *self.paint_dirty.borrow_mut() = Some(dirty);
+    }
+
+    /// Set the time origin the document's settings object was created with, so
+    /// a synchronous resolve pass measures animation time from the same origin
+    /// as `update_the_rendering`.
+    pub(crate) fn set_document_time_origin(&self, time_origin: std::time::Instant) {
+        self.document_time_origin.set(Some(time_origin));
+    }
+
+    /// Apply the document's pending style and layout updates, so a script that
+    /// reads geometry before the next rendering opportunity reads the document
+    /// as it is now rather than as it was at the last resolve pass.
+    pub(crate) fn flush_style_and_layout(&self) {
+        let Some(paint_dirty) = self.paint_dirty.borrow().clone() else {
+            return;
+        };
+        if !paint_dirty.needs_layout_flush() {
+            return;
+        }
+        let Some(time_origin) = self.document_time_origin.get() else {
+            return;
+        };
+
+        let document = self.document();
+        document
+            .borrow_mut()
+            .resolve(time_origin.elapsed().as_secs_f64());
+        paint_dirty.note_layout_flushed();
     }
 
     /// Mark the document dirty without mutating the DOM (e.g. registering an

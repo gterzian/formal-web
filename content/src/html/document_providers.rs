@@ -56,6 +56,12 @@ pub(crate) struct PaintDirty {
     restyle: Cell<bool>,
     composition: Cell<bool>,
     embed_only_mutation: Cell<bool>,
+    /// A change the resolve pass has not applied yet, so a script that reads
+    /// geometry (CSSOM View's `getBoundingClientRect`) must resolve the
+    /// document itself before it reads. A synchronous resolve clears it; the
+    /// `paint`/`restyle` flags stay set so the next rendering opportunity still
+    /// repaints.
+    layout: Cell<bool>,
 }
 
 impl PaintDirty {
@@ -63,6 +69,7 @@ impl PaintDirty {
     /// font loaded, an embed site appeared, the viewport changed.
     pub(crate) fn note_paint(&self) {
         self.paint.set(true);
+        self.layout.set(true);
     }
 
     /// Blitz asked for a repaint.  The request that follows an `<img>` image
@@ -78,6 +85,7 @@ impl PaintDirty {
             return;
         }
         self.paint.set(true);
+        self.layout.set(true);
     }
 
     /// An `<img>` image attribute change was observed, so the repaint blitz is
@@ -100,6 +108,7 @@ impl PaintDirty {
     /// changed something.
     pub(crate) fn note_restyle(&self) {
         self.restyle.set(true);
+        self.layout.set(true);
     }
 
     /// The document's embed sites changed while its own recorded scene did not:
@@ -122,10 +131,19 @@ impl PaintDirty {
         self.composition.get()
     }
 
+    pub(crate) fn needs_layout_flush(&self) -> bool {
+        self.layout.get()
+    }
+
+    pub(crate) fn note_layout_flushed(&self) {
+        self.layout.set(false);
+    }
+
     pub(crate) fn clear(&self) {
         self.paint.set(false);
         self.restyle.set(false);
         self.composition.set(false);
+        self.layout.set(false);
     }
 }
 

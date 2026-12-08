@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Element.getBoundingClientRect reads current layout</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  #box { position: absolute; top: 30px; width: 100px; height: 50px; }
+  #box.at-left { left: 20px; }
+  #box.at-right { left: 200px; }
+  .filler { height: 40px; }
+</style>
+<div id="box" class="at-left"></div>
+<div id="after"></div>
+<script>
+'use strict';
+
+test(() => {
+  const rect = document.getElementById('box').getBoundingClientRect();
+  assert_equals(rect.left, 20);
+  assert_equals(rect.top, 30);
+  assert_equals(rect.width, 100);
+  assert_equals(rect.height, 50);
+}, 'an element parsed before the script has its layout rect');
+
+test(() => {
+  const box = document.getElementById('box');
+  box.className = 'at-right';
+  const rect = box.getBoundingClientRect();
+  assert_equals(rect.left, 200);
+  assert_equals(rect.right, 300);
+}, 'a class change is visible to the next getBoundingClientRect call');
+
+test(() => {
+  const after = document.getElementById('after');
+  assert_equals(after.getBoundingClientRect().top, 0);
+  const filler = document.createElement('div');
+  filler.className = 'filler';
+  document.body.insertBefore(filler, after);
+  assert_equals(after.getBoundingClientRect().top, 40);
+}, 'an insertion is visible to the next getBoundingClientRect call');
+
+test(() => {
+  const rect = document.createElement('div').getBoundingClientRect();
+  for (const property of ['x', 'y', 'left', 'top', 'right', 'bottom', 'width', 'height']) {
+    assert_equals(rect[property], 0, property);
+  }
+}, 'an element outside the document has an all-zero rect');
+
+test(() => {
+  const hidden = document.createElement('div');
+  hidden.setAttribute('hidden', '');
+  document.body.appendChild(hidden);
+  const rect = hidden.getBoundingClientRect();
+  assert_equals(rect.width, 0);
+  assert_equals(rect.height, 0);
+}, 'an element without a layout box has an all-zero rect');
+</script>

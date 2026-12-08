@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use crate::js::Types;
-use blitz_dom::BaseDocument;
+use blitz_dom::{BaseDocument, BoundingRect};
 use blitz_traits::NodeId;
 use html5ever::{LocalName, Prefix, QualName, ns};
 use js_engine::ExecutionContext;
@@ -20,6 +20,21 @@ pub(crate) struct DomRect {
     pub right: f64,
     pub bottom: f64,
     pub left: f64,
+}
+
+impl From<BoundingRect> for DomRect {
+    fn from(rect: BoundingRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            top: rect.y,
+            right: rect.x + rect.width,
+            bottom: rect.y + rect.height,
+            left: rect.x,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -227,7 +242,7 @@ impl Element {
             (node.parent, node.children.first().copied())
         };
 
-        // Step 1: "Let text be a new Text node whose data is data and node document is this's node document."
+        // Step 1: "Let text be the result of creating a text node given this’s node document and data."
         let mut document = self.node.document.borrow_mut();
         let document_node_id = super::document_node_id(&document);
         let mut mutator = document.mutate();
@@ -323,9 +338,18 @@ impl Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect>
     pub(crate) fn bounding_client_rect(&self) -> Option<DomRect> {
-        // Step 1 of getBoundingClientRect(): "Let list be the result of invoking
-        // getClientRects() on element."
-        let list = self.client_rects_for_layout_box();
+        // Step 1: "Let list be the result of invoking getClientRects() on element."
+        // Note: The element has no getClientRects() member; `node_client_rects`
+        // builds the same list, one rect per line box for a non-atomic inline
+        // element and one border-box rect for a node with a layout box.
+        let list = self
+            .node
+            .document
+            .borrow()
+            .node_client_rects(self.node.node_id)
+            .into_iter()
+            .map(DomRect::from)
+            .collect::<Vec<_>>();
 
         // Step 2: "If the list is empty, return a DOMRect object whose x, y, width and height
         // members are zero."
@@ -361,38 +385,6 @@ impl Element {
             });
 
         Some(smallest_enclosing_rect)
-    }
-
-    fn client_rects_for_layout_box(&self) -> Vec<DomRect> {
-        let document = self.node.document.borrow();
-        let mut x = -document.viewport_scroll().x;
-        let mut y = -document.viewport_scroll().y;
-        let mut current = Some(self.node.node_id);
-
-        while let Some(node_id) = current {
-            let Some(node) = document.get_node(node_id) else {
-                return Vec::new();
-            };
-            x += f64::from(node.final_layout().location.x) - node.scroll_offset().x;
-            y += f64::from(node.final_layout().location.y) - node.scroll_offset().y;
-            current = node.parent;
-        }
-
-        let Some(node) = document.get_node(self.node.node_id) else {
-            return Vec::new();
-        };
-        let width = f64::from(node.final_layout().size.width).max(0.0);
-        let height = f64::from(node.final_layout().size.height).max(0.0);
-        vec![DomRect {
-            x,
-            y,
-            width,
-            height,
-            top: y,
-            right: x + width,
-            bottom: y + height,
-            left: x,
-        }]
     }
 
     pub(crate) fn box_metrics(&self) -> Option<ElementBoxMetrics> {

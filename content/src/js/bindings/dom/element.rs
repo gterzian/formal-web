@@ -6,7 +6,9 @@ use crate::html::{
     HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
 };
 use crate::js::bindings::html::global_event_handlers::define_global_event_handlers;
-use crate::js::platform_objects::{queue_detached_candidates, resolve_element_object};
+use crate::js::platform_objects::{
+    flush_style_and_layout, queue_detached_candidates, resolve_element_object,
+};
 use crate::webidl::bindings::{
     AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface, create_interface_instance,
 };
@@ -796,6 +798,7 @@ fn get_bounding_client_rect(
     _: &[JsValue],
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
+    flush_style_and_layout(ec)?;
     let rect = try_with_element_ref(this, ec, |element| {
         element.bounding_client_rect().unwrap_or_default()
     })?;
