@@ -800,7 +800,7 @@ fn get_bounding_client_rect(
 ) -> Completion<JsValue, crate::js::Types> {
     flush_style_and_layout(ec)?;
     let rect = try_with_element_ref(this, ec, |element| {
-        element.bounding_client_rect().unwrap_or_default()
+        element.get_bounding_client_rect().unwrap_or_default()
     })?;
     let obj = ec.create_plain_object(None);
     let vx = ec.value_from_number(rect.x);

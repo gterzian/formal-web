@@ -337,11 +337,16 @@ impl Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect>
-    pub(crate) fn bounding_client_rect(&self) -> Option<DomRect> {
+    pub(crate) fn get_bounding_client_rect(&self) -> Option<DomRect> {
+        // "The getBoundingClientRect() method, when invoked on an element element, must return the result of getting the bounding box for element."
+        self.get_the_bounding_box()
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#element-get-the-bounding-box>
+    pub(crate) fn get_the_bounding_box(&self) -> Option<DomRect> {
         // Step 1: "Let list be the result of invoking getClientRects() on element."
         // Note: The element has no getClientRects() member; `node_client_rects`
-        // builds the same list, one rect per line box for a non-atomic inline
-        // element and one border-box rect for a node with a layout box.
+        // builds the list step 1 asks for, one rect per box fragment.
         let list = self
             .node
             .document
@@ -351,7 +356,7 @@ impl Element {
             .map(DomRect::from)
             .collect::<Vec<_>>();
 
-        // Step 2: "If the list is empty, return a DOMRect object whose x, y, width and height
+        // Step 2: "If the list is empty return a DOMRect object whose x, y, width and height
         // members are zero."
         if list.is_empty() {
             return Some(DomRect::default());
