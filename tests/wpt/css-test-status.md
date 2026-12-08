@@ -87,6 +87,8 @@ only set invalid values on `e.style` and verify the property was not set.
 | `css/cssom/css-style-attribute-modifications.html` | Style attribute mutation tracking |
 | `css/cssom/cssom-cssstyledeclaration-set.html` | `CSSStyleDeclaration.setProperty()` basic round-trip |
 | `css/cssom/getComputedStyle-width-scroll.tentative.html` | `getComputedStyle()` for width with scrollbar |
+| `css/cssom-view/cssom-getBoundingClientRect-001.html` | `getBoundingClientRect()` edge consistency at parse time |
+| `css/cssom-view/cssom-getBoundingClientRect-002.html` | `getBoundingClientRect()` on an element outside the document |
 | `css/css-values/absolute-length-units-001.html` | Absolute length unit parsing (`px`, `cm`, `mm`, etc.) |
 | `css/css-scrollbars/scrollbar-color-001.html` | Basic `scrollbar-color` property acceptance |
 | `css/css-scrollbars/scrollbar-width-007.html` | Basic `scrollbar-width` property acceptance |
@@ -326,7 +328,7 @@ of a canonicalised string like `"calc(10% + 10px + 1vmin)"`.
 | mediaqueries | ~31 | 0 | 0% | Mostly reftests |
 | motion | ~45 | 0 | 0% | Mostly reftests |
 | selectors | ~262 | 0 | 0% | Mostly reftests or CSS.supports() |
-| cssom-view | ~202 | 0 | 0% | Not tested |
+| cssom-view | ~202 | 2 | 1% | `Element.getBoundingClientRect()` cases enabled; `getClientRects()`, `DOMRect`, and `elementFromPoint()` missing |
 | css-properties-values-api | ~107 | 0 | 0% | Not tested |
 | css-pseudo | ~53 | 0 | 0% | Not tested |
 | css-scroll-anchoring | ~71 | 0 | 0% | Not tested |

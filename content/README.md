@@ -226,8 +226,8 @@ this crate.
 
 ## Render invalidation
 
-`ContentDocument`'s `PaintDirty` carries three answers, and
-`update_the_rendering` treats them differently:
+`ContentDocument`'s `PaintDirty` carries three answers for
+`update_the_rendering`, plus the pending-layout bit described below:
 
 - **Paint** — content changed something the resolve pass cannot report: a
   stylesheet or font loaded, an offscreen canvas or video embed site appeared,
@@ -254,6 +254,16 @@ mark it, see above) or through content's own mutation sites, so a handler that
 changes nothing the document draws — the demo page's "Swap sources", which only
 sets an `<img>`'s `src` — re-composes without re-recording the page's scene. A
 new mutation path must mark the document itself.
+
+`PaintDirty::needs_layout_flush` is the same pending work seen from the other
+side: a script can read layout before the next rendering opportunity runs the
+resolve pass, so `Element.getBoundingClientRect` calls
+`flush_style_and_layout` (bindings layer, through
+`GlobalScope::flush_style_and_layout`) and resolves the document itself when the
+bit is set. The flush clears only that bit, leaving `paint`/`restyle` set so the
+next rendering opportunity still repaints. A new member that reads blitz's
+layout (rects, box metrics, scroll geometry) must flush first; reading the
+layout directly reports the document as it was at the last resolve pass.
 
 An `<img>`'s image attributes (`src`, `srcset`, `sizes`, `crossorigin`,
 `referrerpolicy`) are the exception among attribute changes: the hook records the

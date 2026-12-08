@@ -124,6 +124,17 @@ pub(crate) fn with_global_scope<R>(
     f(&gs, ec)
 }
 
+/// Apply the document's pending style and layout updates before a member that
+/// reads geometry answers. A worker global scope has no layout to flush.
+pub(crate) fn flush_style_and_layout(
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<(), crate::js::Types> {
+    with_global_scope(ec, |global_scope, _ec| {
+        global_scope.flush_style_and_layout();
+        Ok(())
+    })
+}
+
 pub(crate) fn document_object(
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<<crate::js::Types as JsTypes>::JsObject, crate::js::Types> {
