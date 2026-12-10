@@ -42,7 +42,7 @@ For example, `addEventListener`'s `options` parameter has Web IDL type
 
 1. Converts the `JsValue` to `BooleanOrAddEventListenerOptions` (a Rust enum
    representing the IDL union) using Web IDL union + dictionary conversion.
-2. Passes the IDL type to `crate::dom::flatten_more(options_union)`, which is a
+2. Passes the IDL type to the domain's `flatten_more(options_union)`, which is a
    pure domain function (no `JsValue`, no `ExecutionContext`).
 3. Receives `AddEventListenerOptions` (a domain struct) and extracts individual
    fields for the domain `add_event_listener` method.
@@ -61,7 +61,7 @@ complete pattern.
 fn add_event_listener(this, args, ec) -> Completion<JsValue, Types> {
     let type_ = ec.to_rust_string(args[0])?;                    // DOMString → String
     let callback = nullable_value(args[1], ec, ...)?;           // EventListener? → Option<Callback>
-    let options = crate::dom::flatten_more(args[2], ec)?;       // spec algorithm
+    let options = flatten_more(args[2], ec)?;                   // spec algorithm
     let target = extract_event_target(this, ec);
     target.add_event_listener(target.clone(), type_, callback,  // call domain method
         options.capture, options.once, options.passive,         // with IDL types
@@ -205,78 +205,26 @@ DOM-specific part stays in the domain.
 
 ### Spec step annotation rules
 
-Only the **domain method** (the one that implements the spec algorithm) gets
-spec annotations.  The JS binding function that calls it does **not** — it
-is plumbing, not an algorithm implementation.
+The rules — anchor-only doc comments, verbatim `// Step N:` comments, `// Note:`
+only for discrepancies — are stated once, in `AGENTS.md` ("Algorithm
+Implementation").  The rule specific to this layer: only the **domain method**
+(the one that implements the spec algorithm) gets spec annotations.  The JS
+binding function that calls it is plumbing (downcast → call domain → wrap) and
+carries no doc comment and no step comments.
 
-**Domain method — annotated:**
-
-```rust
-/// <https://webassembly.github.io/spec/js-api/#dom-module-exports>
-//                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-//                 Only the anchor URL.  No description, no step summary.
-pub(crate) fn export_descriptors(&self) -> Vec<(String, &'static str)> {
-    // Step 3: "For each (name, type) of module_exports(module),"
-    //         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    //         Verbatim from the spec.  Every step gets `// Step N:`.
-    //         Step numbering must match the spec exactly.
-    for export in self.module.exports() {
-        let kind = match export.ty() {
-            wasmtime::ExternType::Func(_) => "function",
-            // Step 3.1: "Let kind be the string value of the extern type type."
-            // Step numbers like 3.1 match the spec's nested numbering.
-            ...
-        };
-    }
-    // Step 4: "Return exports."
-    // Note: ... (only for discrepancies)
-}
-```
-
-**JS binding function — NO annotations:**
-
-```rust
-fn module_exports_binding<T: JsTypes>(
-    _this: &T::JsValue,
-    args: &[T::JsValue],
-    ec: &mut dyn ExecutionContext<T>,
-) -> Completion<T::JsValue, T> {
-    // No doc comment, no step comments.  This is plumbing:
-    // downcast -> call domain method -> wrap result.
-    let wasm_module = downcast_arg::<WasmModule>(args)?;
-    let descriptors = wasm_module.export_descriptors();
-    Ok(build_js_array(ec, descriptors))
-}
-```
-
-**Common mistakes:**
+Bindings-layer mistakes the higher-level rules do not spell out:
 
 | ❌ Wrong | ✅ Right |
 |---|---|
-| Step summary in doc comment (`/// Steps 1-3: ...`) | Doc comment is **only** the anchor URL |
-| Abbreviated step (`// Step 2-3: Iterate and collect`) | Verbatim spec text (`// Step 3: "For each (name, type) of module_exports(module),"`) |
-| No `// Step N:` at all | Every spec-algorithm step has a `// Step N:` line before the corresponding code |
-| Combined steps (`// Steps 7-8: Set this.[[Module]]`) | Only when adjacent steps are implemented in the same code block — each still gets its own `// Step N:` line |
-| Inlining a named sub-algorithm into the parent function | When the spec calls a named sub-algorithm (e.g. "initialize an instance object", "create an exports object"), create a separate function with its own `/// <url>` anchor and `// Step N:` comments — mirror the spec's structure |
 | Extracting a non-named helper as a standalone function (e.g. `extract_signal_option`) | If the helper is not a named sub-algorithm in the spec, inline it into the parent function |
-| Steps in a doc comment above the function | Steps go inside the function body — `//` not `///` |
 | **Step comments on a JS binding function** | **Binding functions don't implement algorithms — no step comments** |
 | Prose doc comment on a non-spec helper (e.g. `simple_path`, `build_path_for_target`) | No doc comment at all — infrastructure functions have neither spec link nor prose |
-| Spec link on internal plumbing (reflector field, dispatch bridge, PostCreateReflector impl) | No doc comment — only code that directly implements a named spec algorithm or defines a spec concept gets an anchor |
-| Anchor of the algorithm that merely *calls* the helper (e.g. `#run-a-worker` on `start_script_fetch`, a fetch helper that run-a-worker step 12 invokes) | The anchor must claim what the item **is**. A helper that stands in for a named sub-algorithm the spec calls into is a partial implementation of that sub-algorithm and gets *its* anchor (`#fetch-a-classic-worker-script`), with the missing parts in body `// Note:`s — never the calling algorithm's anchor. Plumbing that implements no algorithm (IPC commands, enum variants, async continuations, state fields) carries no algorithm anchor; its doc comment names the exact step it serves. See `content/src/html/workers/dedicated_worker_agent.rs::start_script_fetch` |
-| Putting a spec algorithm's anchor on a dictionary struct (e.g. `#event-flatten-more` on `AddEventListenerOptions`) | IDL dictionary types use `#dictdef-<name>` (e.g. `#dictdef-addeventlisteneroptions`); algorithms use `#event-`, `#concept-`, or `#dom-` prefixes |
 | Linking a dfn anchor from a function that implements an algorithm's steps (e.g. `#event-handler-content-attributes` on the handler-compilation function) | Anchor to the algorithm being implemented (e.g. `#getting-the-current-value-of-the-event-handler`). The dfn is the *concept*, not the steps. When the algorithm is unnamed in the spec (e.g. the attribute change steps synchronizing event handler content attributes), do NOT quote steps against a section link — no anchor shows those steps. Restructure the code so the named sub-algorithms carry the steps (e.g. `#deactivate-an-event-handler`, `#activate-an-event-handler`), and document the unnamed algorithm's function with body comments naming the algorithm instead of a link |
-| `JsObject` in a domain file (`content/src/dom/`, `content/src/html/`) outside a struct's own `reflector` field | JsObject types belong in `content/src/js/` (the JS integration layer). Domain code operates on domain types like `EventTarget`, `Node`, `Event`; the only `JsObject` a domain struct holds is its own `reflector`, set by the Web IDL layer |
 | ASCII art or section-header comments (`// ---- ...`) in source files | No separator comments — let function/item ordering speak for itself |
-| Prose explaining what a function does before its spec anchor | Anchor-only: `/// <url>`. If the mapping to the spec is unclear, add a `// Note:` on the next line, not prose in the doc comment |
-| Function name doesn't match the spec algorithm name (e.g. `fire_global_event` for "steps to fire beforeunload") | Rust function name MUST match the spec algorithm name with `_` separators (e.g. `steps_to_fire_beforeunload`). The spec→code mapping must be discoverable by name alone. |
 | Splitting a spec algorithm into multiple functions with non-spec names (e.g. `open_dictionary` + `get_dictionary_member` instead of a single `convert_js_to_dictionary`) | Name functions after the spec algorithm they implement. If you must split a spec algorithm into helpers, name them as internal private items and provide a single public function with the spec's name. Any deviation from the spec's algorithmic structure must be explained in a `// Note:`. |
-| Blank line between `// Step N:` comment and its code, or no blank line between code and the next `// Step` comment | NO blank line between comment and its code. Blank line AFTER the code, before the next step's comment. Also NO blank line between `{` (block opening) and the first step comment. See `dispatch.rs` for the correct pattern. |
-| Vague Note on a partial algorithm implementation (e.g. "this is a helper for X") | When a function partially implements a spec algorithm, annotate with `// Step N:` for ALL steps of the algorithm. Mark missing steps with `// TODO: Not yet implemented.` and sub-algorithm references with the spec anchor. The note should only describe discrepancies between the code and the spec text, not hand-wave about "this is a helper". See `html/dispatch.rs::steps_to_fire_beforeunload` for the correct pattern. |
-| Creating a platform object copy outside `create_interface_instance` then manually syncing its reflector | Create the platform object inside `create_interface_instance` (reflector is set automatically by `PostCreateReflector::set_reflector`), then extract the clone from the JsObject for the ESO/domain struct. Never manually set reflectors. See `environment_settings_object.rs` for the correct pattern. |
+| Vague Note on a partial algorithm implementation (e.g. "this is a helper for X") | When a function partially implements a spec algorithm, annotate with `// Step N:` for ALL steps of the algorithm. Mark missing steps with `// TODO: Not yet implemented.` and sub-algorithm references with the spec anchor. See `html/dispatch.rs::steps_to_fire_beforeunload` for the correct pattern. |
 | Cloning a platform object out of the registry (`downcast_ref::<T>().cloned()`) to free `ec`, then mutating a plain struct field | The derived `Clone` deep-copies non-shared fields (`RefCell<T>`, `u32`, ...), so the mutation is discarded when the clone drops and the next call sees the old value. Wrap mutable state in a shared cell (`Rc<RefCell<..>>` or `GcCell`) so every clone shares it — see `OffscreenCanvasRenderingContext2D`, whose `fillStyle`/scene were always the default before that fix |
 | Engine-specific GC wrapper names in content comments (e.g. "wrapped in `V8PlatformData` / `TraceableBox`") | Platform data is stored via the generic `js_engine::create_platform_object`; comment in backend-neutral terms ("the engine stores the platform data in a GC wrapper so its cells and JS edges are traced from the JS wrapper"). Engine-specific wrapper mechanics are documented in `js_engine/src/gc.rs`, not in content code. |
-| Prefixing spec types with "domain" (e.g. `domain_document`) | Our Document is just `document`. The blitz document is the external dependency and should be labeled as such if disambiguation is needed (e.g. `blitz_document`). The "domain" prefix implies our types are somehow secondary to the "real" spec types, which is backwards.
 
 ### What NOT to do
 
@@ -287,63 +235,6 @@ fn module_exports_binding<T: JsTypes>(
 | Using `FunctionObjectBuilder` or Boa-native APIs directly in JS bindings | Use `WebIdlInterface`, `OperationDef`, `register_interface_spec` from `content/src/webidl/bindings/` instead |
 | Adding domain-specific conditionals to `content/src/webidl/bindings/` | The infra must stay generic; use the trait methods (`legacy_namespace()`, `constructor_length()`) to customize |
 | **Manually installing a namespace via `create_plain_object` + `create_builtin_fn`** | Use `WebIdlNamespace` + `register_namespace_spec` from `content/src/webidl/bindings/` instead.  The Web IDL infra handles namespace-object creation, member installation, and global registration automatically.  See `content/src/js/bindings/wasm/mod.rs` for a correct example, or `content/src/js/bindings/testutils/mod.rs`. |
-
-### Concrete example: WebAssembly.namespace operations (promise-returning)
-
-Namespace operations like `WebAssembly.compile()` follow a slightly different
-pattern because they return promises.  The key principle is the same: the
-bindings convert JS arguments to Rust types (via `content/src/webidl/` helpers),
-then call the domain function which does the rest.
-
-```
-Spec says:  compile(bytes)
-              → Let stableBytes be a copy of the bytes held by the buffer bytes.
-              → Asynchronously compile a WebAssembly module from stableBytes
-                using options and return the result.
-
-Bindings (arg extraction + webidl conversion):
-  content/src/js/bindings/wasm/mod.rs
-  fn compile_fn(this, args, ec: &mut dyn ExecutionContext<T>) -> Completion<T::JsValue, T> {
-      let val = args.first()?;
-      let bytes: Vec<u8> = get_stable_bytes(val, ec)?;   // webidl helper
-      crate::wasm::namespace::compile_fn(bytes, ec)       // domain call
-  }
-
-Domain (algorithm):
-  content/src/wasm/namespace.rs
-  fn compile_fn(bytes: Vec<u8>, ec: &mut dyn ExecutionContext<T>) -> Completion<T::JsValue, T> {
-      let (promise, resolvers) = ec.new_promise_pending()?; // js_engine trait
-      // ... push pending request, store resolvers ...
-      Ok(T::Types::value_from_object(promise))
-  }
-```
-
-The domain function receives `Vec<u8>` (not `&JsValue`) because the JsValue→Rust
-type conversion is the bindings' job.  `get_stable_bytes` from `content/src/webidl/`
-implements the Web IDL "get a copy of the buffer source" algorithm.
-
-### Concrete example: WebAssembly.Module.exports
-
-```
-Spec says:  Module.exports(moduleObject)
-            → Let module be moduleObject.[[Module]]
-            → For each (name, type) of module_exports(module), ...
-
-Domain                           content/src/wasm/functions.rs
-  impl WasmModule {
-      fn export_descriptors(&self) -> Vec<(String, &'static str)>
-  }
-
-JS bindings glue                 content/src/js/bindings/wasm/interfaces.rs
-  impl WebIdlInterface<crate::js::Types> for WasmModule {
-      fn define_members(def) { def.add_operation(OperationDef { method: binding_fn, … }) }
-  }
-  fn binding_fn(this, args, ec: &mut dyn ExecutionContext<T>) -> Completion<T::JsValue, T> {
-      // 1. downcast this to WasmModule
-      // 2. call domain.export_descriptors()
-      // 3. wrap Vec in JsArray
-  }
-```
 
 ## Web IDL mixins
 
@@ -408,7 +299,6 @@ through the shared trait.
 ## Related documentation
 
 - `AGENTS.md` — Algorithm Implementation (step comments, anchor URLs, Note conventions)
-- `content/README.md` — Content-crate overview
 - `content/src/webidl/README.md` — Web IDL bindings infrastructure, platform object pattern
 - `content/src/<domain>/README.md` — Domain-specific README (e.g. `content/src/wasm/README.md`)
 

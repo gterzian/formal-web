@@ -7,27 +7,11 @@ underlying WebAssembly engine.  Only compiled on the Boa backend behind the
 
 ## Module layout
 
-- `types.rs` — Rust data types for JS-visible wasm objects (`WasmModule`,
-  `WasmInstance`, etc.) with `JsData` implementations.
-- `wasm_state.rs` — `WasmState` (GlobalScope-level wasm state),
-  `ContentWasmState` (ContentProcess-level wasm state), `PendingRequest`,
-  `PendingState`.
-- `worker.rs` — `WasmWorker` (background compilation worker management),
-  `WasmRequest`, `WasmResult`.
-- `conversions.rs` — JS↔wasm value conversion (`js_val_to_wasm_val`,
-  `wasm_val_to_js_value`, `default_val_for_type`), implementing the
-  [Core Embedding](https://webassembly.github.io/spec/core/appendix/embedding.html#embed-func-type)
-  value-type conversion algorithms.
-- `namespace.rs` — Spec-mapped implementations for the `WebAssembly`
-  namespace and its algorithms: `validate`, `compile`, `instantiate`
-  (bytes + module overloads), `instantiate the core`, `initialize an
-  instance object`, and `create an exports object`.  These functions
-  receive already-converted Rust types (`Vec<u8>` for buffer sources,
-  `&WasmModule` for module objects) — the JsValue→Rust conversion
-  happens in the bindings layer via `content/src/webidl/` helpers.
-  They orchestrate the async flow: create promises via
-  `crate::webidl::a_new_promise`, push pending requests onto
-  `GlobalScope`, and return the JS promise.
+`namespace.rs` carries the spec-mapped `WebAssembly` namespace algorithms
+(`validate`, `compile`, `instantiate` and its named sub-algorithms),
+`conversions.rs` the Core Embedding value-type conversions, and `worker.rs`
+the background compilation worker (`WasmWorker`), fed by
+`ContentProcess::handle_command` draining pending requests between commands.
 
 ## Domain vs binding separation
 
@@ -48,12 +32,13 @@ rather than calling the engine directly.
 
 ## Current status
 
-Compile, instantiate (module-object and bytes overloads), and `validate` are
-implemented and covered by `tests/formal/tests/wasm-compile-instantiate.html`
+The `wasm` tests are covered by `tests/formal/tests/wasm-compile-instantiate.html`
 (requires the `wasm` feature; enabled by uncommenting its entry in
-`tests/formal/include.ini`).  Background compilation runs on a lazily
-started worker thread (`WasmWorker`), fed by `ContentProcess::handle_command`
-draining pending requests between commands.
+`tests/formal/include.ini`).  `namespace.rs` receives already-converted Rust
+types (`Vec<u8>` for buffer sources, `&WasmModule` for module objects) and
+orchestrates the async flow: create promises via
+`crate::webidl::a_new_promise`, push pending requests onto `GlobalScope`, and
+return the JS promise.
 
 ### Scaffolded but not wired
 
@@ -92,9 +77,3 @@ implementations but have no JS-visible constructors or methods yet:
   `WebAssembly.Instance.exports`.
 - **Host Functions** — providing JS functions as wasm imports.
 - **`WebAssembly` JSTag** — the `JSTag` readonly attribute.
-
-## Dependencies
-
-- `wasmtime` crate (crates.io) — core WebAssembly compilation.
-- `crossbeam-channel` — message passing between main thread and
-  background compilation worker.

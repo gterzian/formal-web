@@ -158,10 +158,6 @@ to use a local archive, or set `RUSTY_V8_MIRROR` to an alternate releases base
 URL. Cargo also caches downloaded archives under `.cargo/.rusty_v8` in the
 Cargo home directory.
 
-## WPT results
-
-Last recorded: `executed=280 unexpected=0`.
-
 ## Remaining work
 
 1. **Edge equality approximation in `PartialEq`.** `V8Object`/`V8Symbol`

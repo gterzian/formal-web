@@ -118,17 +118,6 @@ in the binding functions).  This is a deliberate simplification: the
 binding infra would need to know the interface type to generate the
 `this`-checking code, which would require type-level dispatch or macros.
 
-The check looks like:
-```rust
-let obj = T::value_as_object(this).ok_or_else(|| ec.new_type_error("..."))?;
-if let Some(data) = ec.with_object_any(&obj) {
-    if let Some(domain_obj) = data.downcast_ref::<MyInterface>() {
-        return Ok(/* ... */);
-    }
-}
-Err(ec.new_type_error("receiver is not a MyInterface"))
-```
-
 ## Platform objects
 
 Rust types that correspond to Web IDL interface types (e.g. `Window`,
@@ -232,5 +221,5 @@ buffer sources reject them (the `[AllowShared]` constraint).
 
 - `content/README.md` — Content-crate overview
 - `content/src/js/README.md` — JS integration specifics (engine context ownership, bindings)
-- `content/src/js/bindings/README.md` — the three-layer architecture and the spec-annotation rules (definitive)
+- `content/src/js/bindings/README.md` — the three-layer architecture and bindings-layer rules
 - `content/src/html/README.md` — HTML platform objects, WindowProxy, navigation split

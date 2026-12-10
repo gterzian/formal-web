@@ -99,16 +99,15 @@ must keep the model's checks true
 
 ## Zero-copy IOSurface route: constraints and gotchas
 
-### Verified platform APIs (macOS, as used by this workspace)
+### Platform APIs relied on (macOS)
 
-- `objc2-io-surface` 0.3.2 (already a dependency of both processes) provides
-  `IOSurfaceRef::create(&CFDictionary)`, `.create_mach_port()`, `.id()`,
-  `.lookup(id)`, and `.lookup_from_mach_port(port)`.
-- `objc2-metal` 0.3.2 (already a dependency) provides
-  `MTLDevice::newTextureWithDescriptor_iosurface_plane(...)`.
-- wgpu 29 exposes `Device::create_texture_from_hal::<Metal>` and
-  `Device::as_hal::<Metal>()` (both `#[cfg(wgpu_core)]`, always enabled
-  natively), and `wgpu_hal::metal::Device::texture_from_raw(raw: Retained<...MTLTexture>, format, raw_type, array_layers, mip_levels, copy_size)` plus `raw_device()` (objc2 types, not the `metal` crate).
+The route uses `objc2-io-surface` (`IOSurfaceRef::create`,
+`.create_mach_port()`, `.id()`, `.lookup(id)`, `.lookup_from_mach_port(port)`),
+`objc2-metal`'s `MTLDevice::newTextureWithDescriptor_iosurface_plane`, and
+wgpu's hal import (`Device::create_texture_from_hal::<Metal>` /
+`Device::as_hal::<Metal>()`, plus
+`wgpu_hal::metal::Device::texture_from_raw` and `raw_device()`, which speak the
+objc2 types rather than the `metal` crate's).  Versions come from `Cargo.lock`.
 
 ### Shared-texture constraints
 
@@ -287,10 +286,9 @@ place.
 
 **Dead end:** merging the import pass and Vello's render into a single command
 encoder + one submit was tried and parked — it needs a record-only vello API
-that 0.9 does not expose.  The modified vello source with
+that the pinned vello does not expose.  A modified vello source carrying
 `render_to_texture_into` / `run_recording_into` is parked at
-`../../Projects/vello` for now; the build uses stock vello 0.9.0 with the
-two-submit layout.
+`../../Projects/vello`; the build uses stock vello with the two-submit layout.
 
 ## Video frames drive their own composition
 

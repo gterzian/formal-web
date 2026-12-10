@@ -40,18 +40,6 @@ backend's reachability graph (Boa stores a `TraceableBox` carrying the
 concrete type's trace and finalize functions; a V8 host-data value is a strong
 root either way).
 
-### Module layout
-
-| Module | Contents |
-|---|---|
-| `types` | `JsTypes`, `JsTypesWithRealm` |
-| `engine` | `JsEngine`, `ExecutionContext`, `Completion`, `HostHooks` |
-| `enums` | `Numeric`, `PreferredType`, `IntegrityLevel`, `PromiseState`, etc. |
-| `records` | `IteratorRecord`, `PromiseCapability`, `PromiseResolvers`, `PropertyDescriptor`, `RealmIntrinsics` |
-| `gc` | `Trace`, `Finalize`, `GcRootHandle`, `GcCell` (backend-abstracted) |
-| `boa/` | Boa backend — see `src/boa/README.md` |
-| `v8/` | V8 backend through `rusty_v8` (macOS arm64) — see `src/v8/README.md` |
-
 ## Feature flags
 
 | Flag | Engine | Default |
@@ -66,6 +54,6 @@ natively.
 
 ## Per-engine documentation
 
-- [`src/v8/README.md`](src/v8/README.md) — V8 backend design (cppgc tracing), build commands, WPT results, remaining work
-- [`src/boa/README.md`](src/boa/README.md) — Boa backend build commands, WPT results
-- [`src/jsc/README.md`](src/jsc/README.md) — notes from the removed JavaScriptCore backend
+- [`src/v8/README.md`](src/v8/README.md) — V8 backend design (cppgc tracing), build commands, remaining work
+- [`src/boa/README.md`](src/boa/README.md) — Boa backend build commands, known gaps
+- [`src/jsc/README.md`](src/jsc/README.md) — why the JavaScriptCore backend was removed

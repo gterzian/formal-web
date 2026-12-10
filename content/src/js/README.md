@@ -13,17 +13,9 @@ layer is the outer half of is documented once, in
 
 ## Layout
 
-- `content/src/html/environment_settings_object.rs` owns the realm execution
-  context (the selected backend's engine implementing `ExecutionContext<T>`),
-  global-object construction, and the Rust state that corresponds to an HTML
-  environment settings object.
-- `content/src/html/global_scope.rs` owns per-global wrapper caches and
-  callback state so repeated lookups reuse the same `JsObject` identity.
-- `content/src/js/bindings/` holds the `WebIdlInterface` / `WebIdlNamespace`
-  impls and the thin binding functions; see its `README.md`.
-- `console_generic.rs` and `css_generic.rs` still install their namespaces
-  by hand (`create_plain_object` + `create_builtin_fn`) instead of
-  `WebIdlNamespace` + `register_namespace_spec`; migrate them.
+`console_generic.rs` and `css_generic.rs` still install their namespaces by
+hand (`create_plain_object` + `create_builtin_fn`) instead of
+`WebIdlNamespace` + `register_namespace_spec`; migrate them.
 
 ## Node wrapper lifetime
 
@@ -173,6 +165,6 @@ not `content/src/dom/` — spec code is placed by which spec it implements.
 
 ## Related
 
-- `content/src/js/bindings/README.md` — three-layer architecture and spec-annotation rules (definitive)
+- `content/src/js/bindings/README.md` — three-layer architecture and bindings-layer rules
 - `content/src/webidl/README.md` — platform-object integration and exotic-object backend notes
 - `content/src/html/README.md` — WindowProxy, window.open, navigation split

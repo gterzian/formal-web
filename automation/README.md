@@ -81,9 +81,3 @@ target/debug/formal-web-embedder webdriver --port 4451 \
 # Create a session:
 curl -X POST http://127.0.0.1:4451/session -H 'Content-Type: application/json' -d '{}'
 ```
-
-## Relevant source layout
-
-- `src/cdp.rs` — CDP server implementation
-- `src/webdriver.rs` — WebDriver server implementation
-- `src/lib.rs` — shared types and helpers
