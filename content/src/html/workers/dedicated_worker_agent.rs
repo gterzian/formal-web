@@ -972,7 +972,7 @@ impl DedicatedWorkerAgentState {
                     let Some(target) = global_scope.owned_worker_event_target(worker_id, ec) else {
                         return Ok(());
                     };
-                    fire_event(ec, &target, "error", time_millis, true)
+                    fire_event(ec, &target, "error", false, time_millis, true)
                         .map(|_| ())
                         .map_err(|error| {
                             ec.new_type_error(&format!(

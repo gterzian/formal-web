@@ -1478,6 +1478,13 @@ pub enum Command {
     DestroyDocument {
         document_id: DocumentId,
     },
+    /// A load event delay the document's providers released while a DOM hook
+    /// held the document (an `<img>` fetch that settled or was abandoned): the
+    /// content process notifies the document's pending spins, the way step 10
+    /// of <https://html.spec.whatwg.org/#the-end> re-reads the delays.
+    LoadEventDelayReleased {
+        document_id: DocumentId,
+    },
     EvaluateScript {
         traversable_id: NavigableId,
         request_id: u64,

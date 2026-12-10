@@ -16,6 +16,7 @@ pub(crate) mod channel_messaging;
 pub(crate) use channel_messaging::ChannelMessaging;
 pub(crate) mod common_microsyntaxes;
 pub(crate) mod dispatch;
+pub(crate) mod document_load;
 pub(crate) mod document_providers;
 pub(crate) mod dom_trees;
 pub(crate) mod environment_settings_object;

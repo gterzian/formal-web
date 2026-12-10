@@ -9,6 +9,7 @@ use ipc_messages::content::{
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::error;
 
+use crate::html::document_load::Spin;
 use crate::html::structured_data::safe_passing_of_structured_data::SerializeWithTransferResult;
 
 use super::timers::{MapOfActiveTimers, TimerRealm};
@@ -127,6 +128,25 @@ pub(crate) enum Task {
         check_id: BeforeUnloadCheckId,
         navigation_id: NavigationId,
     },
+
+    /// The task step 3 of <https://html.spec.whatwg.org/#navigate-html> queues
+    /// ("have the parser process the implied EOF character"): it stops parsing
+    /// and runs "the end".
+    ProcessImpliedEof { document_id: DocumentId },
+
+    /// The task step 6.2 of
+    /// <https://html.spec.whatwg.org/#spin-the-event-loop> queues: it resumes
+    /// the algorithm that spun at the point after the spin.
+    ResumeSpin(Spin),
+
+    /// The task step 8 of <https://html.spec.whatwg.org/#the-end> queues: it
+    /// fires `DOMContentLoaded` at the document.
+    FireDomContentLoaded { document_id: DocumentId },
+
+    /// The task step 11 of <https://html.spec.whatwg.org/#the-end> queues: it
+    /// makes the document complete, fires `load` at the window and completely
+    /// finishes loading the document.
+    CompleteLoad { document_id: DocumentId },
 }
 
 /// <https://html.spec.whatwg.org/#task-queue>

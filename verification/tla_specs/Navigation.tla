@@ -8,9 +8,15 @@ CONSTANTS
     ClusterIDs,
     SiteIDs,
     OriginIDs,
+    DocIDs,
+    HolderIDs,
+    ScriptIDs,
     NONE
 
 BeforeUnloadState  == {"Queued", "Approved", "Aborted"}
+DocPhases          == {"none", "parsing", "interactive", "complete"}
+SpinKinds          == {"ExecuteDeferredScripts", "AsyncScripts", "LoadEventDelays"}
+DelayKinds         == {"Script", "StyleSheet", "Image"}
 NavigationStatus   == {"started", "finalized", "aborted"}
 NavigableNavStatus == {"WaitingForUnload", "Finalized", "InitiallyFinalized"}
 NavigableCreation  == {"content", "user-agent", "created"}
@@ -26,11 +32,26 @@ VARIABLES
     group_contexts,
     group_cluster,
     cluster_site,
-    cluster_group
+    cluster_group,
+    documents
 
 vars == <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
           nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
-          cluster_group>>
+          cluster_group, documents>>
+
+DefaultDocument ==
+    [ phase                   |-> "none"
+    , navigable               |-> NONE
+    , navigation              |-> NONE
+    , scripts                 |-> <<>>
+    , listed                  |-> <<>>
+    , executed                |-> <<>>
+    , styleSheets             |-> {}
+    , delays                  |-> {}
+    , spins                   |-> {}
+    , domContentLoaded        |-> FALSE
+    , asyncScriptsStarted     |-> FALSE
+    , loadEventDelaysStarted  |-> FALSE ]
 
 ActiveNavigables  == DOMAIN navigables
 ActiveNavigations == DOMAIN navigations
@@ -75,6 +96,19 @@ TypeOK ==
     /\ group_cluster \in [GroupIDs -> [SiteIDs -> ClusterIDs \cup {NONE}]]
     /\ cluster_site \in [ClusterIDs -> SiteIDs \cup {NONE}]
     /\ cluster_group \in [ClusterIDs -> GroupIDs \cup {NONE}]
+    /\ \A d \in DocIDs :
+        /\ documents[d].phase \in DocPhases
+        /\ documents[d].navigable \in (NavIDs \cup {NONE})
+        /\ documents[d].navigation \in (NkIDs \cup {NONE})
+        /\ documents[d].scripts \in Seq([id : ScriptIDs, ready : BOOLEAN])
+        /\ documents[d].listed \in Seq(ScriptIDs)
+        /\ documents[d].executed \in Seq([id : ScriptIDs, ready : BOOLEAN])
+        /\ documents[d].styleSheets \subseteq HolderIDs
+        /\ documents[d].delays \subseteq (DelayKinds \X HolderIDs)
+        /\ documents[d].spins \subseteq SpinKinds
+        /\ documents[d].domContentLoaded \in BOOLEAN
+        /\ documents[d].asyncScriptsStarted \in BOOLEAN
+        /\ documents[d].loadEventDelaysStarted \in BOOLEAN
 
 Init ==
     /\ navigables  = [x \in {} |-> 0]
@@ -88,6 +122,7 @@ Init ==
     /\ group_cluster = [g \in GroupIDs |-> [s \in SiteIDs |-> NONE]]
     /\ cluster_site = [c \in ClusterIDs |-> NONE]
     /\ cluster_group = [c \in ClusterIDs |-> NONE]
+    /\ documents = [d \in DocIDs |-> DefaultDocument]
 
 \* Content creates the initial about:blank document of a child navigable in
 \* this process (the origin is the creator's, so the agent cluster is the
@@ -116,7 +151,7 @@ ContentCreateChildNavigable(nID, parentID, origin, site) ==
        /\ nav_opener' = [nav_opener EXCEPT ![nID] = NONE]
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* Content creates a top-level browsing context's initial about:blank document
 \* in this process: an auxiliary one (opener non-null, in the opener's group)
@@ -147,7 +182,7 @@ ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
        /\ nav_opener' = [nav_opener EXCEPT ![nID] = openerID]
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* The user agent creates a top-level browsing context and document itself: a
 \* new group, the agent cluster for the origin, the browsing context set and
@@ -178,7 +213,7 @@ UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
        /\ group_cluster' = [group_cluster EXCEPT ![group][site] = cluster]
        /\ cluster_site' = [cluster_site EXCEPT ![cluster] = site]
        /\ cluster_group' = [cluster_group EXCEPT ![cluster] = group]
-    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
+    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, documents>>
 
 \* The user agent completes a content-initiated creation: it resolves the
 \* agent cluster for the navigable's origin in its group (the group's cluster
@@ -205,7 +240,7 @@ UserAgentCompleteNavigableCreation(nID, group, cluster) ==
                             ![group] = IF navigables[nID].parent = NONE
                                        THEN @ \cup {nID} ELSE @]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
-                   nav_group, nav_opener>>
+                   nav_group, nav_opener, documents>>
 
 \* <https://html.spec.whatwg.org/#attempt-to-populate-the-history-entry's-document>
 \* One step: obtain a browsing context to use for the navigation response
@@ -213,11 +248,13 @@ UserAgentCompleteNavigableCreation(nID, group, cluster) ==
 \* document-owning steps of <https://html.spec.whatwg.org/#initialise-the-document-object>
 \* (step 10 reuses the initial about:blank document's Window, step 11.4 obtains
 \* a similar-origin window agent), and dispatch the load.
-AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site) ==
+AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, site) ==
     /\ nk \in ActiveNavigations
     /\ navigations[nk].navigable = nID
     /\ navigations[nk].status = "started"
     /\ nID \in ActiveNavigables
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "none"
     /\ cluster \in ClusterIDs
     /\ \/ \* Step 9.2: the navigable keeps its browsing context and its group.
           /\ group = nav_group[nID]
@@ -252,6 +289,19 @@ AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
                          ![nID].origin = origin,
                          ![nID].site = site,
                          ![nID].cluster = cluster]
+    /\ documents' = [documents EXCEPT ![doc] =
+           [ phase                   |-> "parsing"
+           , navigable               |-> nID
+           , navigation              |-> nk
+           , scripts                 |-> <<>>
+           , listed                  |-> <<>>
+           , executed                |-> <<>>
+           , styleSheets             |-> {}
+           , delays                  |-> {}
+           , spins                   |-> {}
+           , domContentLoaded        |-> FALSE
+           , asyncScriptsStarted     |-> FALSE
+           , loadEventDelaysStarted  |-> FALSE ]]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
 
 \* A child navigable is destroyed (destroy a child navigable): it and its
@@ -275,7 +325,7 @@ DestroyChildNavigable(nID) ==
        /\ group_contexts' = [g \in GroupIDs |->
               group_contexts[g] \ removed]
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_cluster,
-                   cluster_site, cluster_group>>
+                   cluster_site, cluster_group, documents>>
 
 \* <https://html.spec.whatwg.org/#navigate>
 \* Step 7 creates the navigation id; the navigable must already have its
@@ -293,7 +343,7 @@ Navigate(navableID) ==
        /\ freeNkIDs' = freeNkIDs \ {nk}
        /\ navigationStartQueue' = Append(navigationStartQueue, nk)
     /\ UNCHANGED <<navigables, freeNavIDs, nav_group, nav_opener, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* <https://html.spec.whatwg.org/#navigate>
 \* Step 21 sets the ongoing navigation; the navigable's inclusive descendants
@@ -321,7 +371,7 @@ SetOngoingNavigation(nk) ==
                   ELSE navigables[n]]
     /\ navigationStartQueue' = Tail(navigationStartQueue)
     /\ UNCHANGED <<freeNavIDs, freeNkIDs, nav_group, nav_opener, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* <https://html.spec.whatwg.org/#steps-to-fire-beforeunload>
 StepsToFireBeforeUnload(navableID, nk, outcome) ==
@@ -332,7 +382,7 @@ StepsToFireBeforeUnload(navableID, nk, outcome) ==
                    (@ \ {<<"Queued", nk>>}) \cup {<<outcome, nk>>}]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
                    nav_group, nav_opener, group_contexts, group_cluster,
-                   cluster_site, cluster_group>>
+                   cluster_site, cluster_group, documents>>
 
 AllResolved(navableSet, nk) ==
     \A n \in navableSet \cap ActiveNavigables :
@@ -372,11 +422,185 @@ CheckIfUnloadingIsCanceled(nk) ==
                      ELSE navigables[n]]
     /\ UNCHANGED <<freeNavIDs, freeNkIDs, navigationStartQueue, nav_group,
                    nav_opener, group_contexts, group_cluster, cluster_site,
-                   cluster_group>>
+                   cluster_group, documents>>
 
 Done ==
     /\ \A nk \in ActiveNavigations :
            navigations[nk].status \in {"finalized", "aborted"}
+    /\ UNCHANGED vars
+
+\* <https://html.spec.whatwg.org/#prepare-the-script-element>
+DeferredScriptListed(doc, script) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "parsing"
+    /\ \A index \in 1..Len(documents[doc].listed) :
+           documents[doc].listed[index] # script
+    /\ documents' = [documents EXCEPT
+           ![doc].scripts = Append(documents[doc].scripts, [id |-> script, ready |-> FALSE]),
+           ![doc].listed  = Append(documents[doc].listed, script)]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* The script's ready to be parser-executed flag is set.
+\* <https://html.spec.whatwg.org/#ready-to-be-parser-executed>
+ScriptReady(doc, script) ==
+    /\ doc \in DocIDs
+    /\ \E index \in 1..Len(documents[doc].scripts) :
+           /\ documents[doc].scripts[index].id = script
+           /\ ~documents[doc].scripts[index].ready
+           /\ documents' = [documents EXCEPT ![doc].scripts =
+                  [position \in 1..Len(documents[doc].scripts) |->
+                       IF position = index
+                       THEN [documents[doc].scripts[position] EXCEPT !.ready = TRUE]
+                       ELSE documents[doc].scripts[position]]]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
+StyleSheetBlocking(doc, sheet) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "parsing"
+    /\ sheet \in HolderIDs
+    /\ sheet \notin documents[doc].styleSheets
+    /\ documents' = [documents EXCEPT
+           ![doc].styleSheets = documents[doc].styleSheets \cup {sheet},
+           ![doc].delays = documents[doc].delays \cup {<<"StyleSheet", sheet>>}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
+StyleSheetSettled(doc, sheet) ==
+    /\ doc \in DocIDs
+    /\ sheet \in documents[doc].styleSheets
+    /\ documents' = [documents EXCEPT
+           ![doc].styleSheets = documents[doc].styleSheets \ {sheet}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#delay-the-load-event>
+DelayTheLoadEvent(doc, kind, holder) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "parsing"
+    /\ kind \in DelayKinds
+    /\ holder \in HolderIDs
+    /\ <<kind, holder>> \notin documents[doc].delays
+    /\ documents' = [documents EXCEPT
+           ![doc].delays = documents[doc].delays \cup {<<kind, holder>>}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#delay-the-load-event>
+ReleaseLoadEventDelay(doc, holder) ==
+    /\ doc \in DocIDs
+    /\ \E entry \in documents[doc].delays : entry[2] = holder
+    /\ documents' = [documents EXCEPT
+           ![doc].delays = {entry \in documents[doc].delays : entry[2] # holder}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#the-end>
+StopParsing(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "parsing"
+    /\ documents' = [documents EXCEPT ![doc].phase = "interactive"]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* The condition a spin waits for.
+\* <https://html.spec.whatwg.org/#spin-the-event-loop>
+SpinGoalHolds(doc, kind) ==
+    CASE kind = "ExecuteDeferredScripts" ->
+             /\ Len(documents[doc].scripts) > 0
+             /\ documents[doc].scripts[1].ready
+             /\ documents[doc].styleSheets = {}
+      [] kind = "AsyncScripts" -> TRUE
+      [] OTHER -> documents[doc].delays = {}
+
+\* <https://html.spec.whatwg.org/#spin-the-event-loop>
+SpinStarted(doc, kind) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ kind \in SpinKinds
+    /\ kind \notin documents[doc].spins
+    /\ CASE kind = "ExecuteDeferredScripts" ->
+             Len(documents[doc].scripts) > 0
+      [] kind = "AsyncScripts" ->
+             /\ documents[doc].scripts = <<>>
+             /\ ~documents[doc].asyncScriptsStarted
+      [] OTHER ->
+             /\ documents[doc].domContentLoaded
+             /\ ~documents[doc].loadEventDelaysStarted
+             /\ "AsyncScripts" \notin documents[doc].spins
+    /\ documents' = [documents EXCEPT
+           ![doc].spins = documents[doc].spins \cup {kind},
+           ![doc].asyncScriptsStarted = documents[doc].asyncScriptsStarted \/ kind = "AsyncScripts",
+           ![doc].loadEventDelaysStarted = documents[doc].loadEventDelaysStarted \/ kind = "LoadEventDelays"]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#spin-the-event-loop>
+SpinResumed(doc, kind) ==
+    /\ doc \in DocIDs
+    /\ kind \in documents[doc].spins
+    /\ SpinGoalHolds(doc, kind)
+    /\ documents' = [documents EXCEPT
+           ![doc].spins = documents[doc].spins \ {kind}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#execute-the-deferred-scripts>
+ExecuteDeferredScript(doc, script) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ "ExecuteDeferredScripts" \notin documents[doc].spins
+    /\ Len(documents[doc].scripts) > 0
+    /\ documents[doc].scripts[1].id = script
+    /\ documents[doc].scripts[1].ready
+    /\ documents[doc].styleSheets = {}
+    /\ documents' = [documents EXCEPT
+           ![doc].scripts = Tail(documents[doc].scripts),
+           ![doc].executed = Append(documents[doc].executed, documents[doc].scripts[1])]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#the-end>
+FireDomContentLoaded(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ documents[doc].scripts = <<>>
+    /\ ~documents[doc].domContentLoaded
+    /\ documents' = [documents EXCEPT ![doc].domContentLoaded = TRUE]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#the-end>
+FireLoad(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ documents[doc].domContentLoaded
+    /\ documents[doc].spins = {}
+    /\ documents[doc].delays = {}
+    /\ documents' = [documents EXCEPT ![doc].phase = "complete"]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#finalize-a-cross-document-navigation>
+\* The user agent finalizes after the content process reported the load
+\* ("the end" step 11).
+FinalizeCrossDocumentNavigation(nk, doc) ==
+    /\ documents[doc].phase = "complete"
     /\ UNCHANGED vars
 
 Next ==
@@ -395,16 +619,41 @@ Next ==
     \/ \E nID       \in ActiveNavigables             : DestroyChildNavigable(nID)
     \/ \E nk        \in ActiveNavigations            : SetOngoingNavigation(nk)
     \/ \E nk        \in ActiveNavigations, nID \in ActiveNavigables,
+          doc      \in DocIDs,
           group    \in GroupIDs, cluster \in ClusterIDs,
           origin   \in OriginIDs, site \in SiteIDs :
-             AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
+             AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, site)
     \/ \E navableID \in ActiveNavigables,
           nk        \in NkIDs,
           outcome   \in {"Approved", "Aborted"}      : StepsToFireBeforeUnload(navableID, nk, outcome)
     \/ \E nk        \in ActiveNavigations            : CheckIfUnloadingIsCanceled(nk)
+    \/ \E doc       \in DocIDs, script \in ScriptIDs :
+             DeferredScriptListed(doc, script)
+    \/ \E doc       \in DocIDs, script \in ScriptIDs :
+             ScriptReady(doc, script)
+    \/ \E doc       \in DocIDs, sheet \in HolderIDs :
+             StyleSheetBlocking(doc, sheet)
+    \/ \E doc       \in DocIDs, sheet \in HolderIDs :
+             StyleSheetSettled(doc, sheet)
+    \/ \E doc       \in DocIDs, kind \in DelayKinds, holder \in HolderIDs :
+             DelayTheLoadEvent(doc, kind, holder)
+    \/ \E doc       \in DocIDs, holder \in HolderIDs :
+             ReleaseLoadEventDelay(doc, holder)
+    \/ \E doc       \in DocIDs : StopParsing(doc)
+    \/ \E doc       \in DocIDs, kind \in SpinKinds : SpinStarted(doc, kind)
+    \/ \E doc       \in DocIDs, kind \in SpinKinds : SpinResumed(doc, kind)
+    \/ \E doc       \in DocIDs, script \in ScriptIDs : ExecuteDeferredScript(doc, script)
+    \/ \E doc       \in DocIDs : FireDomContentLoaded(doc)
+    \/ \E doc       \in DocIDs : FireLoad(doc)
+    \/ \E nk        \in NkIDs, doc \in DocIDs : FinalizeCrossDocumentNavigation(nk, doc)
     \/ Done
 
-Spec == Init /\ [][Next]_vars
+Fairness ==
+    /\ \A doc \in DocIDs, kind \in SpinKinds : WF_vars(SpinResumed(doc, kind))
+    /\ \A doc \in DocIDs : WF_vars(FireDomContentLoaded(doc))
+    /\ \A doc \in DocIDs : WF_vars(FireLoad(doc))
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 FinalizedImpliesAllApproved ==
     \A nk \in ActiveNavigations :
@@ -474,5 +723,54 @@ AuxiliaryInOpenerGroup ==
                    /\ navigables[nav_opener[n]].cluster # NONE
                 THEN navigables[n].cluster = navigables[nav_opener[n]].cluster
                 ELSE TRUE
+
+\* ---- Document load lifecycle invariants ----
+
+\* Every executed script was ready to be parser-executed, and the executed
+\* scripts are the listed ones in list order.
+ScriptsExecuteInListOrder ==
+    \A doc \in DocIDs :
+        /\ \A index \in 1..Len(documents[doc].executed) :
+               documents[doc].executed[index].ready
+        /\ Len(documents[doc].executed) <= Len(documents[doc].listed)
+        /\ \A index \in 1..Len(documents[doc].executed) :
+               documents[doc].listed[index] = documents[doc].executed[index].id
+
+\* DOMContentLoaded fires after the list of scripts that will execute when the
+\* document has finished parsing is empty.
+DomContentLoadedAfterScripts ==
+    \A doc \in DocIDs :
+        documents[doc].domContentLoaded => documents[doc].scripts = <<>>
+
+\* load fires after DOMContentLoaded, with no pending spin and nothing that
+\* delays the load event.
+LoadAfterDomContentLoaded ==
+    \A doc \in DocIDs :
+        documents[doc].phase = "complete" =>
+            /\ documents[doc].domContentLoaded
+            /\ documents[doc].spins = {}
+            /\ documents[doc].delays = {}
+
+\* A complete document has no pending spins.
+CompleteDocumentsHaveNoSpins ==
+    \A doc \in DocIDs :
+        documents[doc].phase = "complete" => documents[doc].spins = {}
+
+\* ---- Document load lifecycle liveness ----
+
+SpinGoalMetLeadsToResumption ==
+    \A doc \in DocIDs, kind \in SpinKinds :
+        (documents[doc].phase = "interactive"
+         /\ kind \in documents[doc].spins
+         /\ SpinGoalHolds(doc, kind))
+        ~> (kind \notin documents[doc].spins)
+
+InteractiveDocumentCompletes ==
+    \A doc \in DocIDs :
+        (documents[doc].phase = "interactive"
+         /\ documents[doc].scripts = <<>>
+         /\ documents[doc].spins = {}
+         /\ documents[doc].delays = {})
+        ~> (documents[doc].phase = "complete")
 
 =============================================================================

@@ -6,7 +6,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 - Trace specs live under `verification/tla_specs/`, and recorded NDJSON logs plus TLC working files live in temporary directories that are removed after validation.
 - `VerificationRun::finish()` requires all top-level `TraceSender` clones to be dropped so shutdown can observe channel closure and complete.
 - Verification uses the local TLA+ Toolbox jar at `/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar` by default.
-- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, and a page whose worker canvas outruns a blocked document), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
+- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, and a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
 - Both verification scripts rebuild every helper they spawn (embedder, content, net, graphics); keep that list complete, since a stale helper can leave the embedder blocked in shutdown (see `AGENTS.md`, "IPC wire format consistency").
 - `webdriver-screenshot-check` decodes WebDriver screenshots with the `image`
   crate, which no other target in this crate uses. It is therefore behind the
@@ -20,7 +20,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled` | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`FinalizeCrossDocumentNavigation`, and the document load lifecycle's content events | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster; and each document's load lifecycle |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
@@ -101,6 +101,41 @@ A sandboxed creation is not modeled.  `ContentCreateChildNavigable` and
 creator's, so an opaque-origin (sandboxed) child or popup — a new agent cluster
 in its own process — has no base action, and a trace that records one fails
 validation.  The verification pages create same-origin children only.
+
+### Document load scope
+
+`Navigation` also models each document's load lifecycle, from the moment the
+user agent places a navigation response on a navigable to
+`finalize a cross-document navigation`.  One action per algorithm step, each
+guarded by the state the code reaches it from:
+
+| Action | Spec algorithm |
+|---|---|
+| `DeferredScriptListed` | `prepare the script element`, which appends to the list of scripts that will execute when the document has finished parsing |
+| `ScriptReady` | a script's `ready to be parser-executed` flag |
+| `StyleSheetBlocking` / `StyleSheetSettled` | `has a style sheet that is blocking scripts` |
+| `DelayTheLoadEvent` / `ReleaseLoadEventDelay` | `delay the load event` |
+| `StopParsing` | `the end` steps 3 to 6 |
+| `SpinStarted` / `SpinResumed` | `spin the event loop`: the spin is registered, then resumed once its goal holds |
+| `ExecuteDeferredScript` | `execute the deferred scripts` steps 1.2 and 1.3 |
+| `FireDomContentLoaded` | `the end` step 8 |
+| `FireLoad` | `the end` step 11 |
+| `FinalizeCrossDocumentNavigation` | `finalize a cross-document navigation` |
+
+`AttemptToPopulateTheHistoryEntrysDocument` records the destination document
+itself (it places the document on the navigable, in phase `parsing`).  The
+model's `FinalizeCrossDocumentNavigation` requires the document to be
+`complete`: the user agent finalizes after the content process reported the
+load, which is the order the code runs.
+
+Each spin kind's goal is a predicate over the document's state (the head
+script's readiness and the absence of a script-blocking style sheet; both
+async script sets empty; no load event delay).  A spin that is registered with
+its goal already met still traces `SpinStarted` and resumes through its queued
+task, so the trace's `SpinStarted`/`SpinResumed` pairs always balance.
+
+A document not yet created holds the default record, so per-document state
+stays a total function over `DocIDs`.
 
 ### Actions and their spec algorithms
 
@@ -230,6 +265,14 @@ The base model passes its invariants (`TypeOK`, `QueuedLeadsRendering`,
 `RenderingLeadsComposed`, `DoubleBufferBound`, `PendingUpdateLeadsComposition`)
 and the `UiStateUpdatesServiced` liveness property.
 
+A capture occasionally fails `GraphicsComputed`'s guard
+(`rendering_updated > composed`): one `GraphicsComputed` arriving after the
+update it belongs to was already composed.  It failed once in six consecutive
+captures of the same pages, with the failing entry among a run of
+`NoteUiStateUpdate`s at startup, and passed all other runs; the cause was not
+investigated.  `UiStateUpdatesServiced` and the counters are the model's, so a
+second composition for one update has no state to match.
+
 The model abstracts all UI state update notes into `NoteUiStateUpdate` and
 relies on `RenderingOpportunity` fairness to eventually service a batched
 update, so it does not distinguish a cross-origin content change arriving out
@@ -253,6 +296,16 @@ action, and is deferred.
   reason the spec exists. The model's definitions, action names, and invariants
   are the documentation — explanatory paragraphs about the modeled system live in
   this README and the owning feature's README, not in the spec.
+- **Every base model is a capped instance.**  The configuration's constant sets
+  are the cap: keep each universe small enough that TLC finishes the complete
+  state graph, including every `PROPERTIES` temporal formula, in seconds.  A
+  graph in the millions of states is not more thorough — it is a check nobody
+  waits for.  Unbounded input is the trace consumer's job, since its universes
+  come from the recording.  When one model multiplies two features' state
+  spaces (navigation and the document load lifecycle), give each its own
+  config: `Navigation.cfg` checks the navigation invariants with the document
+  universes empty, and `NavigationDocumentLoad.cfg` checks the document
+  invariants and liveness on one navigable and one document.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 

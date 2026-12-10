@@ -15,11 +15,12 @@ VARIABLES
     group_cluster,
     cluster_site,
     cluster_group,
+    documents,
     trace_index
 
 vars == <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
           nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
-          cluster_group, trace_index>>
+          cluster_group, documents, trace_index>>
 
 Base == INSTANCE Navigation WITH
     NavIDs <- TraceNavIDs,
@@ -28,6 +29,9 @@ Base == INSTANCE Navigation WITH
     ClusterIDs <- TraceClusterIDs,
     SiteIDs <- TraceSiteIDs,
     OriginIDs <- TraceOriginIDs,
+    DocIDs <- TraceDocIDs,
+    HolderIDs <- TraceHolderIDs,
+    ScriptIDs <- TraceScriptIDs,
     NONE <- NONE,
     navigables <- navigables,
     navigations <- navigations,
@@ -39,7 +43,8 @@ Base == INSTANCE Navigation WITH
     group_contexts <- group_contexts,
     group_cluster <- group_cluster,
     cluster_site <- cluster_site,
-    cluster_group <- cluster_group
+    cluster_group <- cluster_group,
+    documents <- documents
 
 TraceLength == Len(Trace)
 
@@ -103,15 +108,16 @@ UserAgentCompleteNavigableCreationTrace ==
 AttemptToPopulateTheHistoryEntrysDocumentTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent \in {"ObtainSimilarOriginWindowAgent", "ReuseActiveWindow"}
-    /\ Len(CurrentArgs) = 6
+    /\ Len(CurrentArgs) = 7
     /\ LET nk      == EventArg(1)
            nID     == EventArg(2)
-           group   == EventArg(3)
-           cluster == EventArg(4)
-           origin  == EventArg(5)
-           site    == EventArg(6)
+           doc     == EventArg(3)
+           group   == EventArg(4)
+           cluster == EventArg(5)
+           origin  == EventArg(6)
+           site    == EventArg(7)
        IN
-       /\ Base!AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
+       /\ Base!AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, site)
        /\ Advance
 
 UserAgentCreateNavigableTrace ==
@@ -138,7 +144,98 @@ ContentCompleteNavigableCreationTrace ==
     /\ Advance
     /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs,
                     navigationStartQueue, nav_group, nav_opener, group_contexts,
-                    group_cluster, cluster_site, cluster_group>>
+                    group_cluster, cluster_site, cluster_group, documents>>
+
+DeferredScriptListedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DeferredScriptListed"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!DeferredScriptListed(EventArg(1), EventArg(2))
+    /\ Advance
+
+ScriptReadyTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ScriptReady"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!ScriptReady(EventArg(1), EventArg(2))
+    /\ Advance
+
+StyleSheetBlockingTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "StyleSheetBlocking"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!StyleSheetBlocking(EventArg(1), EventArg(2))
+    /\ Advance
+
+StyleSheetSettledTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "StyleSheetSettled"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!StyleSheetSettled(EventArg(1), EventArg(2))
+    /\ Advance
+
+DelayTheLoadEventTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DelayTheLoadEvent"
+    /\ Len(CurrentArgs) = 3
+    /\ Base!DelayTheLoadEvent(EventArg(1), EventArg(2), EventArg(3))
+    /\ Advance
+
+ReleaseLoadEventDelayTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ReleaseLoadEventDelay"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!ReleaseLoadEventDelay(EventArg(1), EventArg(2))
+    /\ Advance
+
+StopParsingTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "StopParsing"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!StopParsing(EventArg(1))
+    /\ Advance
+
+SpinStartedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "SpinStarted"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!SpinStarted(EventArg(1), EventArg(2))
+    /\ Advance
+
+SpinResumedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "SpinResumed"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!SpinResumed(EventArg(1), EventArg(2))
+    /\ Advance
+
+ExecuteDeferredScriptTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ExecuteDeferredScript"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!ExecuteDeferredScript(EventArg(1), EventArg(2))
+    /\ Advance
+
+FireDomContentLoadedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "FireDomContentLoaded"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!FireDomContentLoaded(EventArg(1))
+    /\ Advance
+
+FireLoadTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "FireLoad"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!FireLoad(EventArg(1))
+    /\ Advance
+
+FinalizeCrossDocumentNavigationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "FinalizeCrossDocumentNavigation"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!FinalizeCrossDocumentNavigation(EventArg(1), EventArg(2))
+    /\ Advance
 
 \* A navigable is destroyed. The user agent removes the traversable it was
 \* told about, so the first event for a subtree runs the destruction, and the
@@ -156,7 +253,7 @@ DestroyChildNavigableTrace ==
           /\ Advance
        \/ /\ navID \notin DOMAIN navigables
           /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs,
-                         navigationStartQueue>>
+                         navigationStartQueue, documents>>
           /\ Advance
 
 NavigateTrace ==
@@ -218,11 +315,32 @@ Next ==
     \/ SetOngoingNavigationTrace
     \/ StepsToFireBeforeUnloadTrace
     \/ CheckIfUnloadingIsCanceledTrace
+    \/ DeferredScriptListedTrace
+    \/ ScriptReadyTrace
+    \/ StyleSheetBlockingTrace
+    \/ StyleSheetSettledTrace
+    \/ DelayTheLoadEventTrace
+    \/ ReleaseLoadEventDelayTrace
+    \/ StopParsingTrace
+    \/ SpinStartedTrace
+    \/ SpinResumedTrace
+    \/ ExecuteDeferredScriptTrace
+    \/ FireDomContentLoadedTrace
+    \/ FireLoadTrace
+    \/ FinalizeCrossDocumentNavigationTrace
     \/ Done
 
 TypeOK == Base!TypeOK
 
 FinalizedImpliesAllApproved == Base!FinalizedImpliesAllApproved
+
+ScriptsExecuteInListOrder == Base!ScriptsExecuteInListOrder
+
+DomContentLoadedAfterScripts == Base!DomContentLoadedAfterScripts
+
+LoadAfterDomContentLoaded == Base!LoadAfterDomContentLoaded
+
+CompleteDocumentsHaveNoSpins == Base!CompleteDocumentsHaveNoSpins
 
 TraceAccepted == trace_index = TraceLength + 1
 

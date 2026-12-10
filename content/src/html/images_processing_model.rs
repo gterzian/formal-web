@@ -11,6 +11,7 @@ use ipc_messages::content::{
 use log::error;
 use url::Url;
 
+use crate::html::document_load::LoadEventDelayHolder;
 use crate::html::document_providers::DocumentProviders;
 use crate::js::RealmJob;
 use crate::js::platform_objects::with_global_scope;
@@ -243,6 +244,42 @@ pub(crate) trait ImageFetchSink {
         selected_source: String,
         selected_pixel_density: f64,
     );
+
+    /// Releases a load event delay the element's fetch held.
+    /// <https://html.spec.whatwg.org/#delay-the-load-event>
+    fn release_the_load_event_holder(&self, holder: LoadEventDelayHolder);
+}
+
+/// Whether a request of the element has a fetch in flight, so its fetch still
+/// delays the load event of the element's node document.
+/// <https://html.spec.whatwg.org/#updating-the-image-data:delay-the-load-event>
+pub(crate) fn image_fetch_in_flight(registry: &ImageRegistry, element_id: ImageElementId) -> bool {
+    registry.elements.get(&element_id).is_some_and(|element| {
+        element.current_request.fetch_id.is_some()
+            || element
+                .pending_request
+                .as_ref()
+                .is_some_and(|pending| pending.fetch_id.is_some())
+    })
+}
+
+/// <https://html.spec.whatwg.org/#updating-the-image-data:delay-the-load-event>
+fn settle_the_load_event_delay(
+    registry: &ImageRegistry,
+    sink: &dyn ImageFetchSink,
+    element_id: ImageElementId,
+) {
+    // "When delay load event is true, fetching the image must delay the load
+    // event of element's node document until the task that is queued by the
+    // networking task source once the resource has been fetched (defined below)
+    // has been run."
+    // Note: The delay ends when no request of the element has a fetch in
+    // flight and the element task that reports the response has run: an aborted
+    // request releases it here, and a response releases it from the element
+    // task's handler (`ContentProcess::release_image_load_event_delay`).
+    if !image_fetch_in_flight(registry, element_id) {
+        sink.release_the_load_event_holder(LoadEventDelayHolder::Image { element_id });
+    }
 }
 
 /// The `<img>` attributes relevant to the processing model.
@@ -714,6 +751,9 @@ pub(crate) fn update_the_image_data(
                 // Note: `maybe omit events` is never set, so the event always fires.
                 sink.queue_image_element_task(document_id, node_id, ImageEvent::Load, None);
                 // Step 7.4.8: Abort the update the image data algorithm.
+                if let Some(element_id) = registry.existing_element_id(document_id, node_id) {
+                    settle_the_load_event_delay(registry, sink, element_id);
+                }
                 return None;
             }
         }
@@ -858,6 +898,9 @@ pub(crate) fn continue_update_the_image_data(
             );
         }
         // Step 11.3: Return.
+        if let Some(element_id) = registry.existing_element_id(document_id, node_id) {
+            settle_the_load_event_delay(registry, sink, element_id);
+        }
         return;
     };
 
@@ -887,6 +930,9 @@ pub(crate) fn continue_update_the_image_data(
             Some(selected_source),
         );
         // Step 13.5: Return.
+        if let Some(element_id) = registry.existing_element_id(document_id, node_id) {
+            settle_the_load_event_delay(registry, sink, element_id);
+        }
         return;
     };
 
@@ -909,6 +955,9 @@ pub(crate) fn continue_update_the_image_data(
             // Step 15.2: If `restart animation` is set, then queue an element task on the DOM manipulation task source given `element` to restart the animation.
             // Note: Image animation is not implemented.
             // Step 15.3: Return.
+            if let Some(element_id) = registry.existing_element_id(document_id, node_id) {
+                settle_the_load_event_delay(registry, sink, element_id);
+            }
             return;
         }
     }
@@ -1005,7 +1054,8 @@ pub(crate) fn process_image_fetch_response(
         // A late response for a request the processing model already aborted.
         return ImageFetchOutcome::Failed;
     };
-    let (document_id, node_id) = (element.document_id, element.node_id);
+    let document_id = element.document_id;
+    let node_id = element.node_id;
     match source {
         ImageRequestSource::UpdateTheImageData => process_update_the_image_data_response(
             registry,

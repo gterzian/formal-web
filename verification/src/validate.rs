@@ -794,6 +794,9 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
     let mut cluster_ids = BTreeSet::new();
     let mut site_ids = BTreeSet::new();
     let mut origin_ids = BTreeSet::new();
+    let mut document_ids = BTreeSet::new();
+    let mut holder_ids = BTreeSet::new();
+    let mut script_ids = BTreeSet::new();
 
     for event in trace_events {
         let args = &event.event_args;
@@ -820,6 +823,21 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
         let mut insert_origin = |position: usize| {
             if let Some(value) = args.get(position) {
                 origin_ids.insert(value.clone());
+            }
+        };
+        let mut insert_document = |position: usize| {
+            if let Some(value) = args.get(position) {
+                document_ids.insert(value.clone());
+            }
+        };
+        let mut insert_holder = |position: usize| {
+            if let Some(value) = args.get(position) {
+                holder_ids.insert(value.clone());
+            }
+        };
+        let mut insert_script = |position: usize| {
+            if let Some(value) = args.get(position) {
+                script_ids.insert(value.clone());
             }
         };
         match event.event.as_str() {
@@ -853,17 +871,63 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
             "ContentCompleteNavigableCreation" => {
                 insert_nav(0);
             }
-            // ReuseActiveWindow(navigation, navigable, group, cluster, origin, site)
-            // ObtainSimilarOriginWindowAgent(navigation, navigable, group, cluster, origin, site)
+            // ReuseActiveWindow(navigation, navigable, document, group, cluster, origin, site)
+            // ObtainSimilarOriginWindowAgent(navigation, navigable, document, group, cluster, origin, site)
             "ReuseActiveWindow" | "ObtainSimilarOriginWindowAgent" => {
                 if let Some(navigation_id) = args.first() {
                     nk_ids.insert(navigation_id.clone());
                 }
                 insert_nav(1);
-                insert_group(2);
-                insert_cluster(3);
-                insert_origin(4);
-                insert_site(5);
+                insert_document(2);
+                insert_group(3);
+                insert_cluster(4);
+                insert_origin(5);
+                insert_site(6);
+            }
+            // FinalizeCrossDocumentNavigation(navigation, document)
+            "FinalizeCrossDocumentNavigation" => {
+                if let Some(navigation_id) = args.first() {
+                    nk_ids.insert(navigation_id.clone());
+                }
+                insert_document(1);
+            }
+            // DeferredScriptListed(document, script)
+            // ScriptReady(document, script)
+            "DeferredScriptListed" | "ScriptReady" => {
+                insert_document(0);
+                insert_script(1);
+            }
+            // ExecuteDeferredScript(document, script)
+            "ExecuteDeferredScript" => {
+                insert_document(0);
+                insert_script(1);
+            }
+            // StyleSheetBlocking(document, sheet)
+            // StyleSheetSettled(document, sheet)
+            "StyleSheetBlocking" | "StyleSheetSettled" => {
+                insert_document(0);
+                insert_holder(1);
+            }
+            // DelayTheLoadEvent(document, kind, holder)
+            "DelayTheLoadEvent" => {
+                insert_document(0);
+                insert_holder(2);
+            }
+            // ReleaseLoadEventDelay(document, holder)
+            "ReleaseLoadEventDelay" => {
+                insert_document(0);
+                insert_holder(1);
+            }
+            // StopParsing(document)
+            // FireDomContentLoaded(document)
+            // FireLoad(document)
+            "StopParsing" | "FireDomContentLoaded" | "FireLoad" => {
+                insert_document(0);
+            }
+            // SpinStarted(document, kind)
+            // SpinResumed(document, kind)
+            "SpinStarted" | "SpinResumed" => {
+                insert_document(0);
             }
             "Navigate" => {
                 if let Some(navigation_id) = args.first() {
@@ -898,6 +962,9 @@ fn collect_navigation_trace_ids(trace_events: &[TraceEvent]) -> BTreeMap<String,
     sets.insert(String::from("TraceClusterIDs"), cluster_ids);
     sets.insert(String::from("TraceSiteIDs"), site_ids);
     sets.insert(String::from("TraceOriginIDs"), origin_ids);
+    sets.insert(String::from("TraceDocIDs"), document_ids);
+    sets.insert(String::from("TraceHolderIDs"), holder_ids);
+    sets.insert(String::from("TraceScriptIDs"), script_ids);
     sets
 }
 
@@ -994,13 +1061,16 @@ fn render_navigation_trace_module(
             .unwrap_or_else(|| String::from("{}"))
     };
     format!(
-        "------------------------- MODULE {module_name} -------------------------\n\\* Generated by verification from the current NDJSON trace.\nTrace == {trace_entries}\n\nTraceNavIDs == {}\n\nTraceNkIDs == {}\n\nTraceGroupIDs == {}\n\nTraceClusterIDs == {}\n\nTraceSiteIDs == {}\n\nTraceOriginIDs == {}\n\n=============================================================================\n",
+        "------------------------- MODULE {module_name} -------------------------\n\\* Generated by verification from the current NDJSON trace.\nTrace == {trace_entries}\n\nTraceNavIDs == {}\n\nTraceNkIDs == {}\n\nTraceGroupIDs == {}\n\nTraceClusterIDs == {}\n\nTraceSiteIDs == {}\n\nTraceOriginIDs == {}\n\nTraceDocIDs == {}\n\nTraceHolderIDs == {}\n\nTraceScriptIDs == {}\n\n=============================================================================\n",
         render("TraceNavIDs"),
         render("TraceNkIDs"),
         render("TraceGroupIDs"),
         render("TraceClusterIDs"),
         render("TraceSiteIDs"),
         render("TraceOriginIDs"),
+        render("TraceDocIDs"),
+        render("TraceHolderIDs"),
+        render("TraceScriptIDs"),
     )
 }
 
@@ -1328,6 +1398,57 @@ affected set must have a StepsToFireBeforeUnload event (outcome \"Approved\" or 
 \"Aborted\") before CheckIfUnloadingIsCanceled can proceed. A missing \
 StepsToFireBeforeUnload event for one or more affected navigables is the most \
 common cause. "
+        }
+        "DeferredScriptListed" | "ScriptReady" => {
+            "The model tried to append or ready one of the document's scripts \
+that will execute when it has finished parsing. Listing requires the \
+document to still be in phase parsing, and a script can only be listed once \
+and readied once. "
+        }
+        "StyleSheetBlocking" | "StyleSheetSettled" => {
+            "The model tried to add or remove one of the document's \
+blocking style sheets. A sheet is added once, while the document is parsing, \
+and settled after it was added. "
+        }
+        "DelayTheLoadEvent" => {
+            "The model tried to record a load event delay while the document \
+was parsing; the same holder delays the load event at most once. "
+        }
+        "ReleaseLoadEventDelay" => {
+            "The model tried to release a load event delay the document does \
+not hold. An abort and a completion path both releasing the same holder \
+produce one event. "
+        }
+        "StopParsing" => {
+            "The model tried to move a document from parsing to interactive, \
+which needs the document to be in phase parsing — its destination-document \
+placement event must have been traced first. "
+        }
+        "SpinStarted" | "SpinResumed" => {
+            "The model tried to register or resume a spin. Registering needs \
+an interactive document and the state the code registers the spin from \
+(scripts still to execute, or the document's DOMContentLoaded already \
+fired); resuming needs the spin to be pending and its goal to hold in the \
+model state. "
+        }
+        "ExecuteDeferredScript" => {
+            "The model tried to execute a script that is not the ready head of \
+the document's list with no blocking style sheet, or while its spin is still \
+pending. "
+        }
+        "FireDomContentLoaded" => {
+            "The model tried to fire DOMContentLoaded while the document's \
+script list was not empty or the event already fired. "
+        }
+        "FireLoad" => {
+            "The model tried to complete a document that is not interactive, \
+has not fired DOMContentLoaded, or still has a pending spin or load event \
+delay. "
+        }
+        "FinalizeCrossDocumentNavigation" => {
+            "The model tried to finalize a navigation whose document is not \
+complete: the content process reports the commit only after the load event, \
+so a missing FireLoad event is the most common cause. "
         }
         "NoteUiStateUpdate" => {
             "The model tried to note a UI state update for a frame. When \

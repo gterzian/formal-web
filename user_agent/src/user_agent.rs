@@ -4319,6 +4319,7 @@ impl UserAgentWorker {
         &mut self,
         traversable_id: NavigableId,
         navigation_id: NavigationId,
+        document_id: DocumentId,
         destination_origin: &Origin,
     ) -> Result<Option<BrowsingContextId>, String> {
         // Step 1: "Let unsafeNavigationStartTime be the unsafe shared current time."
@@ -4388,6 +4389,7 @@ impl UserAgentWorker {
                 "ReuseActiveWindow",
                 navigation_id,
                 traversable_id,
+                document_id,
                 group_id,
                 cluster_id,
                 destination_origin.partition_key(),
@@ -4425,6 +4427,7 @@ impl UserAgentWorker {
             "ObtainSimilarOriginWindowAgent",
             navigation_id,
             traversable_id,
+            document_id,
             browsing_context_group_id,
             cluster_id,
             destination_origin.partition_key(),
@@ -4602,6 +4605,13 @@ impl UserAgentWorker {
             .navigables
             .get(&pending.traversable_id)
             .and_then(|navigable| navigable.active_browsing_context_id);
+
+        verification::tla_log!(
+            self.tla_tracer,
+            "FinalizeCrossDocumentNavigation",
+            pending.navigation_id,
+            finalized.document_id
+        );
 
         // Step 4: "If all of the following are true: navigable's parent is null; historyEntry's
         // document's browsing context is not an auxiliary browsing context whose opener browsing
@@ -5668,9 +5678,11 @@ impl UserAgentWorker {
 
         // Note: `initialise_the_document_object` selects the browsing context and event loop for
         // the new document from the destination origin.
+        let document_id = DocumentId::new();
         let browsing_context_id = match self.initialise_the_document_object(
             pending.traversable_id,
             pending.navigation_id,
+            document_id,
             &destination_origin,
         ) {
             Ok(browsing_context_id) => browsing_context_id,
@@ -5708,7 +5720,6 @@ impl UserAgentWorker {
                 return;
             }
         };
-        let document_id = DocumentId::new();
         // Note: For child navigables the compositor frame_id is forwarded so the content process
         // can identify which iframe slot this document renders into.
         let frame_id = self

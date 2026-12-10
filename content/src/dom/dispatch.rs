@@ -43,6 +43,7 @@ pub(crate) fn fire_event(
     ec: &mut dyn ExecutionContext<Types>,
     target: &dyn super::event::EventTargetAccess,
     event_type: &str,
+    bubbles: bool,
     time_millis: f64,
     legacy_target_override: bool,
 ) -> Completion<bool, Types> {
@@ -54,7 +55,7 @@ pub(crate) fn fire_event(
         event_type.to_owned(),
         // Step 3: Initialize event's type attribute to e.
         // Step 4: Initialize any other IDL attributes of event...
-        false, // bubbles
+        bubbles,
         false, // cancelable
         false, // composed
         true,  // isTrusted

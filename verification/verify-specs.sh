@@ -218,6 +218,13 @@ settle 30
 navigate "verification/animating-trace-page.html"
 settle 30
 
+# A page whose document load lifecycle the Navigation model records: a head
+# style sheet and a deferred external script gate script execution, two images
+# delay the load event, and the script's abort of the second image's fetch
+# releases that delay before `load`.
+navigate "verification/document-load-trace-page.html"
+settle 20
+
 webdriver_request DELETE "/session/${SESSION_ID}" >/dev/null
 SESSION_ID=""
 
