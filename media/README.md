@@ -17,14 +17,6 @@ implementation, an event source, and frame delivery only.
 
 ## Backend selection and features
 
-```toml
-[features]
-default = []
-backend-gstreamer    = ["dep:gstreamer", "dep:gstreamer-app"]
-backend-avfoundation = []
-ipc-channel-backend  = ["ipc/ipc-channel-backend"]
-```
-
 `backend-avfoundation` is macOS/iOS only and just gates the code module — the
 objc2 dependencies are always present on Apple platforms. `backend-gstreamer`
 acts as a marker on Apple (it enables the optional GStreamer deps); on non-Apple

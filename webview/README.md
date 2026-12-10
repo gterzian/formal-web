@@ -11,14 +11,11 @@ it.
   the user agent at startup. New host callbacks are defined on
   `user_agent::Embedder` only — never mirrored on a second trait behind a
   forwarding adapter in `webview`.
-- Re-exports the host-facing type vocabulary whose definitions live in the
-  ipc crates: `WebviewId`, the composed-scene payloads (`RecordedScene`,
-  `deserialize_scene_from_slice`, `FontTransportReceiver`, `RegisteredFont`),
-  the per-layer frame payloads (`LayerFrame`, `SurfaceFrame`,
-  `CompositingLayerId`), and the macOS surface-port deallocation helper.
-- Re-exports the input event types (`UiEvent`, `BlitzKeyEvent`,
-  `BlitzPointerEvent`, …) that embedder backends convert platform input
-  into, and `ColorScheme`.
+- Re-exports the host-facing type vocabulary whose definitions live in the ipc
+  crates: the composed-scene and per-layer frame payloads, the surface-port
+  deallocation helper, the input event types (`UiEvent`, `BlitzKeyEvent`,
+  `BlitzPointerEvent`, …) that embedder backends convert platform input into,
+  and `ColorScheme`.
 - `WebviewProvider` owns the user-agent handle and exposes the embedder entry
   points: top-level traversal startup, navigation, viewport publication, UI
   event forwarding (serialized in `ui_event`), script evaluation, the

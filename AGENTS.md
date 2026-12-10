@@ -1,30 +1,3 @@
-# Rule Number One
-
-Only ever perform an action if it directly relates to a coding task in the current repository.
-
-# Rule Number Two: External Network
-
-Never navigate to external domains or make network requests to external
-hosts without explicit prior approval from the user.  Use only local
-resources (localhost, file://, in-repository artifacts).
-
-# File System Boundaries
-
-Agents may read and write files freely within:
-
-- The current repository (all files, including git-ignored ones)
-- System temp directories (/tmp, $TMPDIR, or equivalent)
-
-All other locations require explicit user approval before any write, move, or delete operation. This includes (but is not limited to):
-
-- Files outside the repo root
-- Other repositories or project directories
-- Home directory dotfiles and config (~/.config, ~/.bashrc, etc.)
-- Shared or system-wide directories (/usr/local, /etc, etc.)
-- Files under `vendor/`, generally speaking those should not be edited unless the user directs you to do so. Those files should not be considered part of the repo (so if the user instructs to do something "across the repo", that excludes vendor).
-
-When in doubt, ask before writing.
-
 # Safety
 
 Never write any unsafe code withou the user's explicit approval.
@@ -56,22 +29,6 @@ O(1) — a deterministic panic (or abort) is better than undefined behavior.
   and a thread-affine type asserts its thread at the point where the pointer
   or handle escapes (`MainThreadHandle::app_ptr` checks
   `MainThreadMarker::new()`), not only in the impl's comment.
-
-# grep caution
-
-When using `grep` (or `rg`/`find`), **never** search paths outside the repository root or under `vendor/` without explicit narrowing. In particular, avoid searching `~/.cargo/registry/` or other system-wide locations — those directories are large and the search will hang indefinitely. Instead, use `cargo doc` and check the generated docs, or browse the relevant source files directly with `read`.
-
-# Search loops over large outputs
-
-Never run multi-line `awk`/`sed` loops that walk the entire output of a compiler or test run line by line (e.g. `awk '/error/{...} while(...)'` over a full `cargo check` log). These run at 100% CPU and take far too long to complete. When you need to inspect compiler errors or other large logs:
-
-- Read the log file in chunks with the `read` tool (it truncates at 2000 lines / 50KB with an offset to continue).
-- Use single simple `grep` invocations with narrow patterns (e.g. `grep -E "error\[E" file | head`) — one pass, no loops.
-- Prefer filtering at the source: run the command with `2>&1 | tail -N` or pipe to `grep` once, then save the output to a file and `read` it.
-
-# Long sleeps in bash commands
-
-Avoid `sleep` commands longer than a few seconds in bash. A long `sleep N` (N > 5) inside a tool call blocks the session for no benefit: run the command that produces the result (a test run, a build, a poll) with an appropriate `timeout` on the tool call instead, and let it finish naturally. Prefer running the real command to completion over sleep-then-kill patterns; if a long-running command must be backgrounded, wait on its output file with a short poll loop rather than a single fixed sleep.
 
 # Documentation Chain
 
@@ -172,12 +129,11 @@ running it. When a skill cannot run, report that and wait for direction.
 Every Web-exposed feature (DOM, HTML, Streams, WebAssembly) follows the same
 three-layer split (domain → Web IDL infra → JS bindings glue), with code
 placement dictated by which spec the algorithm comes from.  See
-`content/src/js/bindings/README.md` for the definitive breakdown with
-examples and common mistakes.
+`content/src/js/bindings/README.md` for the three layers, the binding-side
+rules, and worked examples.
 
 When implementing a spec algorithm, every changed file must satisfy these checks
-before the task is considered done.  See `content/src/js/bindings/README.md`
-for the definitive spec-annotation reference with examples and common mistakes.
+before the task is considered done.
 
 1. **Step comments** — Every spec step has a `// Step N:` comment inside the
    function body quoting the **exact spec step text verbatim** — not an
@@ -254,14 +210,15 @@ for the definitive spec-annotation reference with examples and common mistakes.
    Constants like `NETWORK_EMPTY`, `HAVE_NOTHING`, and
    `MEDIA_ERR_ABORTED` are spec-defined IDL enum values and must carry their
    spec anchor (`#dom-media-networkstate`, `#dom-media-readystate`,
-   `#dom-mediaerror-media_err_aborted` etc.) just like any method or struct.
-3. **`// Note:` only for discrepancies** — A `// Note:` following the anchor URL
-   on a separate line is the **only** exception to the no-prose rule, and only
-   for genuine discrepancies between the code and the spec (e.g. steps merged,
-   split across processes, browser-engine specific refactoring).  Such notes
-   must be countable on two hands across the entire codebase — fewer than ten.
-   Design notes, architecture rationales, and implementation plans belong in
-   the README chain, not in doc comments or `// Note:`.
+   `#dom-mediaerror-media_err_aborted` etc.) just like any method or struct;
+   IDL dictionary types use `#dictdef-<name>`.
+3. **`// Note:` only for discrepancies** — A `// Note:`, in the body or following
+   the anchor URL, is the **only** exception to the no-prose rule, and only for
+   genuine discrepancies between the code and the spec (steps merged, split
+   across processes, browser-engine specific refactoring).  Such notes must be
+   countable on two hands across the entire codebase — fewer than ten.  Design
+   notes, architecture rationales, and implementation plans belong in the README
+   chain, not in doc comments or `// Note:`.
 
 4. **Mirror spec sub-algorithms as separate functions** — When a spec algorithm
    calls a named sub-algorithm (e.g. "instantiate the core of a WebAssembly
@@ -273,24 +230,19 @@ for the definitive spec-annotation reference with examples and common mistakes.
    by `utils.rs`/`functions.rs`/`helpers.rs`.  Each file should correspond to
    a well-defined spec concept or algorithm group.
 
-6. **`// Note:` for spec discrepancies only** — Inside a function body, `// Note:`
-   is for discrepancies between the code and the spec (steps merged across
-   processes, browser-engine refactoring).  Design notes, architecture
-   rationales, and implementation plans belong in the README chain, not in
-   `// Note:` comments.  Count notes on two hands across the codebase.
-
-7. **Domain methods take IDL types, never `JsValue`** — The binding layer converts
+6. **Domain methods take IDL types, never `JsValue`** — The binding layer converts
    JavaScript values to proper Web IDL types (DOMString → String, EventListener?
    → Option<Callback>, etc.).  Domain methods receive these IDL types and
    implement the spec algorithm.  The only exception is `&mut dyn ExecutionContext<T>`
    when the algorithm needs ECMA-262 operations (promise creation, property access).
+   A domain struct's only `JsObject` is its own `reflector` field.
 
-8. **Reflectors are set by the Web IDL layer automatically** — The `reflector`
+7. **Reflectors are set by the Web IDL layer automatically** — The `reflector`
    field on `EventTarget` and `Event` is set by `create_interface_instance`
    via `PostCreateReflector::set_reflector`.  Domain code must never touch
    reflectors.  The binding layer must never set reflectors manually.
 
-9. **Event path building is the caller's responsibility** — `dispatch_with_path`
+8. **Event path building is the caller's responsibility** — `dispatch_with_path`
    takes a pre-built `&[EventPathItem]`.  The caller (binding, HTML event handler)
    resolves JsObjects to EventTargets and builds the path.  The dispatch algorithm
    in `dispatch.rs` operates on domain types only — no JsObject appears in the
@@ -345,10 +297,6 @@ TLA+ models under `verification/` verify critical algorithms (e.g. navigation). 
 
 Plans and temporary task notes go under `scratchpad/`.
 
-## Commands
-
-- `rustup toolchain install 1.95.0` — installs the pinned Rust toolchain.
-
 ## Build Architecture
 
 The root `Cargo.toml` defines a `[workspace]` with all project packages as
@@ -365,14 +313,10 @@ shared dependency resolution and incremental compilation.
   winit/Blitz/GPU dependencies). `winit-embedder` holds the winit windowed
   app (Blitz chrome, gated behind its `windowed` feature) **and** the
   headless app used by WPT/WebDriver/CDP. A standalone
-  `formal-web-embedder` binary is also produced for direct use.
-
-  **Automation always runs on the winit embedder — never the AppKit one.**
-  WPT, WebDriver, CDP, and the TLA+ verification scripts route through
-  `winit-embedder` exclusively.  See `embedder/README.md` ("Windowed
-  backend selection") for which automation entry points dispatch to winit,
-  what the `winit_embedder` feature gates, and why the AppKit app never
-  pulls winit.
+  `formal-web-embedder` binary is also produced for direct use.  See
+  `embedder/README.md` ("Windowed backend selection") for which automation
+  entry points dispatch to winit, what the `winit_embedder` feature gates, and
+  why the AppKit app never pulls winit.
 - **Helper processes** (`formal-web-content`, `formal-web-net`, `formal-web-graphics`): spawned by the embedder.
   - `formal-web-graphics` owns per-webview compositors and runs the media backend (video/audio
     playback) in-process. It receives `PaintFrame` and media-command payloads and sends back
@@ -441,13 +385,6 @@ rustup run 1.95.0 cargo run --release --no-default-features --features v8
 rustup run 1.95.0 cargo build --release --features winit_embedder
 rustup run 1.95.0 cargo run --release --features winit_embedder
 ```
-
-On macOS the AppKit backend is the default and the winit backend is not
-compiled unless `winit_embedder` is enabled. On other platforms the winit
-backend is the only option and needs no feature. Automation (WebDriver,
-CDP, WPT, TLA+ verification) always uses the winit embedder: headless
-automation works on any build, and headed automation on macOS needs this
-feature (the AppKit backend is never used for automation).
 
 ### Individual packages
 
@@ -629,8 +566,7 @@ Every test failure is a regression until proven otherwise.  A failure
 is NOT "pre-existing to the current session" — it might pre-exist on
 the current branch, but that still means the branch has a bug that
 needs fixing.  Never dismiss a failure as "pre-existing" without first
-verifying the test baseline (e.g., reverting changes and running the
-same test).  If you do not know the baseline, say so — do not
+verifying the test baseline.  If you do not know the baseline, say so — do not
 fabricate one.
 
 When investigating a failing test, ask: did this test ever pass on
@@ -649,9 +585,7 @@ fact rather than an inference from the test result.  Report both.
 
 # Spec Fidelity
 
-- Keep README guidance general and durable; one-off implementation details belong in source or tests, not in repository docs.
-- Use neutral, factual language.
-- Use the `web-standards` skill (see `SKILLS.md`) to read spec content instead of reading local copies or fetching directly.
+- Use the `web-standards` skill (see `SKILLS.md`) to read spec content instead of reading local copies.
 - **Reading the spec is a gate, not a reference.** Before you write or change code, an anchor URL, a `// Step N:` comment or a `// Note:`, and before you review or correct any of those, read the algorithm itself with the skill (`lookup`, `refs --read`). Quoting step text, numbering steps, or asserting what a step requires from memory is a violation even when the conclusion turns out right — you cannot claim a step that you have not just read.
 - Consult the spec **iteratively** as you write code: read the algorithm first to understand the structure, implement the corresponding code, then re-read the spec and compare each step against what you wrote. The spec is the source of truth for both the algorithm logic and the documentation annotations (`// Step N:`, anchor URLs, `// Note:` for discrepancies) that code must carry. The end-of-task spec-mapping review (step 5 below) is the final checkpoint that every algorithm in the changeset is consistently implemented and properly annotated, using the skill's `verify` command on every changed file.
 - **Step numbering uses the spec's own path.** A step nested under another step is numbered with its full dotted path (`// Step 3.14:` for step 14 of the algorithm nested under step 3), and `spec.mjs verify` checks step comments against exactly that numbering. Code written against an older rendering of the algorithm keeps its old step numbers only if the spec still numbers the step that way — re-read the algorithm and renumber.
@@ -659,7 +593,6 @@ fact rather than an inference from the test result.  Report both.
 - **Reference URLs vs canonical URLs.** In web standards, every definition (`#dfn-foo`) has corresponding reference links (`#ref-for-dfn-foo`, `#ref-for-dfn-foo①`, …) at each usage site. When documenting code that implements a specific algorithm step, prefer the *reference URL* over the canonical concept URL — your code implements "the thing as used in a particular algorithm", not the thing itself. Use the skill's `refs` command to find all reference URLs for a concept.
 - Treat `vendor/` and vendored WPT resources as read-only unless the task explicitly requires vendor changes.
 - The words "runtime", "sidecar", "carrier", "root", and "domain document" (or "domain_document") are forbidden in this repo.
-- **Method doc comments:** A method that implements a spec algorithm has only the spec link as its doc comment — no `/// Note:` continuation above the method. All explanation, step references, and context belong in `//` comments inside the method body, as notes below the relevant steps.
 - **Document only verified facts.** Never speculate about root causes, fixes, or
   explanations for observed behavior unless you have confirmed them through
   instrumentation, debugging, or testing.  When documenting an issue, state
@@ -709,8 +642,6 @@ fact rather than an inference from the test result.  Report both.
   document" — and state behavior without justifying it by what would happen if
   the code did something else ("reporting a child id would make the embedder
   request a redraw...").
-
-# Error Logging
 
 # Logging
 
@@ -779,7 +710,7 @@ subtree.  "Document only verified facts" applies throughout.
 At the end of each task, run the following steps **in order**:
 
 1. **Tear down browser/CDP infra** — Kill any formal-web processes
-   (`pkill -f "formal-web"`)`, CDP servers, or other processes that
+   (`pkill -f "formal-web"`), CDP servers, or other processes that
    were started during the session. Leftover processes can block ports and
    interfere with subsequent tasks.
 
@@ -797,8 +728,7 @@ At the end of each task, run the following steps **in order**:
    ```
 
    Fix all warnings that appear (patch and vendored warnings can be ignored;
-   focus on code-level warnings). The `vendor/` directory is excluded from
-   this repository's scope and should not be linted or modified.
+   focus on code-level warnings).
 
 4. **Run `cargo fmt`** — Format the project's code before committing. Run
    from the project root: `cargo fmt`. This formats the workspace's own
@@ -847,7 +777,10 @@ At the end of each task, run the following steps **in order**:
      `// TODO:` explaining the gap?
    Fix any issues found.
 
-6. Think very hard about any general lessons learned in the session, and what parts of the documentation chain should be updated to reflect such general lessons, and then also update it. 
+6. **Fold this task's lessons back into the chain** — A general lesson the
+   session produced (a pitfall hit twice, a rule that was restated in a lower
+   README, a fact that drifted) lands in the single README or `AGENTS.md`
+   section that covers it, per the Documentation Chain rules above.
 
 7. **Prune READMEs** — Apply the README Documentation Policy's deletion test
    to every subtree the task touched: strip completed fixes, historical
@@ -896,9 +829,6 @@ At the end of each task, run the following steps **in order**:
      The script starts the embedder headless with TLA+ tracing, runs a minimal WebDriver session, collects trace events, and validates them against TLA+ models.
 
 10. **Suggest a commit message** — Every change is delivered with a suggested commit message for it: the response that reports the change ends with one, whether or not the user asked.  Read the current diff first: run `git diff --stat HEAD`, then `git diff HEAD`, and write the message from that output alone.  Never write it from memory of the session — the working tree may hold changes the session did not make, and changes it made in an earlier turn may already be committed.  The message is for that diff (the uncommitted changes), not for the session's work; an empty diff has nothing to commit and takes no message.  The message describes what the diff changes and why, and nothing else: no test runs, verification commands or their results, WPT counts, or session narration.  Those are evidence for the session, not part of the change, and a recorded run or count goes stale in history.  Operational test: every line must describe something the diff does — if the line would read the same with the change reverted, cut it.  The message carries no `Signed-off-by` line: git inserts that trailer into the commit itself, so a proposed message that includes one commits it twice.  End the message at its last prose line.
-
-11. Review the entire session (your entire context window) and make sure that Rule Number One was respected (see top of file), and if not alert the user.
-
 
 # Forbidden commands
 

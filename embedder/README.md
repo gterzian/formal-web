@@ -11,16 +11,6 @@ The embedder crates never depend on the ipc crates (`ipc`, `ipc-channel`,
 `ipc_messages`); the `webview` crate re-exports every browser-facing type and
 interface they need.
 
-## Crate layout
-
-Three crates, sharing nothing but the `webview` crate API:
-
-| Crate | Purpose |
-|-------|---------|
-| `embedder` (root) | Thin dispatcher: CLI entry points (`run_default`, `run_webdriver`, `run_cdp`) and the windowed-backend selection (AppKit on macOS by default, winit elsewhere or when `winit_embedder` is enabled). Builds the `formal-web-embedder` binary. |
-| `mac-embedder` | Self-contained AppKit app (macOS only): `NSApplication` lifecycle, native chrome, `CADisplayLink` pacing, zero-copy IOSurface presentation. No winit, Blitz, or GPU dependencies. |
-| `winit-embedder` | Self-contained winit app: a windowed app with a Blitz-rendered chrome and a headless app for automation (WebDriver, CDP, WPT). The windowed app is gated behind the `windowed` feature (on by default); the headless app is always available and pulls no graphics dependencies. |
-
 Each embedder owns its own user-event bus (`FormalWebUserEvent`, its own
 `UserEventSink`, and its own `webview::Embedder` implementation) and its own
 copy of the shared helpers (clipboard, screenshot encoding, startup URL
@@ -56,15 +46,9 @@ fails with a clear error).
   `contentLayoutRect` minus the tab strip row.
 - **`winit-embedder`**: winit windows with a Blitz-rendered chrome. The
   only option on non-macOS platforms; on macOS it is built and used only
-  when the `winit_embedder` feature is enabled.  `WindowedApp`
-  (`winit-embedder/src/windowed.rs`) owns a `HashMap<WindowId, WindowState>`
-  of windows, each with a `ChromeUi` instance (address bar + tab strip) and
-  a set of webview-backed tabs; `HeadlessEmbedderApp`
-  (`winit-embedder/src/headless.rs`) is the headless app used by automation.
-  Tabs are created from the user agent's `NewWebview` events and tracked
-  per-tab with `pending_url`/`committed_url` until session history lands;
-  viewport changes propagate to the provider on window/tab/navigation
-  events.
+  when the `winit_embedder` feature is enabled.  It also provides
+  `HeadlessEmbedderApp` (`winit-embedder/src/headless.rs`), the headless app
+  used by automation.
 
 The AppKit backend presents a sublayer's `contents` only for the layers a
 composition presents with a surface — a clean layer arrives as topology only
@@ -88,13 +72,9 @@ page.
 
 ### Multi-window and multi-tab
 
-`WindowedApp` owns a `HashMap<WindowId, WindowState>`; a
-`webview_to_window` mapping routes `WebviewId`-scoped events
-(`NavigationRequested`, `NavigationCompleted`, `NewWebview`, `RequestNextFrame`)
-to the correct window.  When tab state changes, the chrome HTML is fully
-regenerated with one tab button per open tab; hit-testing uses the `id`
-attribute from the DOM (not node IDs) to avoid stale references after HTML
-rebuilds.
+When tab state changes, the chrome HTML is fully regenerated with one tab
+button per open tab; hit-testing uses the `id` attribute from the DOM (not
+node IDs) to avoid stale references after HTML rebuilds.
 
 ## Known gaps in the AppKit backend relative to winit
 
@@ -122,15 +102,7 @@ content process; dropping only the embedder-side state leaves the traversable
 (and a whole content process) alive. The AppKit tab-close and window-close
 paths and the winit window-close path do this; a new close path must too.
 
-## Current implementation status
-
-- Multi-window support (one winit event loop, many windows); multi-tab
-  support per window (webview-backed tabs); chrome with address bar, tab
-  strip, and a `+` button (shift+click opens a new window); tab labels show
-  the page URL (truncated) or "New Tab"; viewport tracking per window/tab;
-  automation (WebDriver/CDP) targets the active tab in the active window.
-
-Remaining work (roughly in priority order):
+## Remaining work (roughly in priority order)
 
 - **Address-bar Enter opens a new tab instead of navigating** (under
   investigation).
@@ -157,21 +129,3 @@ Remaining work (roughly in priority order):
 - **Performance** — the chrome HTML is fully rebuilt whenever tab count
   changes; a virtual-scrolling tab strip or incremental DOM updates would
   scale better for many tabs.
-
-## Key files
-
-| File | Purpose |
-|------|---------|
-| `embedder/src/main.rs` | `formal-web-embedder` CLI entry point |
-| `embedder/src/lib.rs` | CLI entry points + windowed-backend selection |
-| `mac-embedder/src/app.rs` | AppKit application, window/chrome/event routing |
-| `mac-embedder/src/window.rs` | Layer-hosting view, IOSurface presentation |
-| `mac-embedder/src/input.rs` | NSEvent → Blitz input mapping |
-| `mac-embedder/src/events.rs` | AppKit user-event bus + `webview::Embedder` impl |
-| `mac-embedder/src/platform.rs` | Clipboard, screenshot, startup/URL helpers |
-| `winit-embedder/src/windowed.rs` | `WindowedApp` — winit window/chrome/events |
-| `winit-embedder/src/headless.rs` | `HeadlessEmbedderApp` — automation-only winit app |
-| `winit-embedder/src/chrome.rs` | `ChromeUi` — Blitz-based browser chrome |
-| `winit-embedder/src/winit_integration.rs` | Winit integration (shell provider, key/mouse mapping) |
-| `winit-embedder/src/events.rs` | Winit user-event bus + `webview::Embedder` impl |
-| `winit-embedder/src/shared.rs` | Clipboard, screenshot, startup/URL helpers |

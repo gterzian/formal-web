@@ -110,12 +110,3 @@ cargo run --release --features thread-backend
 Automation runs the `formal-web-embedder` binary, which registers no
 in-process extensions, so WPT and the TLA+ verification scripts always use
 the process backend. See `ipc/ARCHITECTURE.md` for the backend itself.
-
-## Project architecture
-
-The following components, mapping to processes or extensions, are used:
-
-- **Main** (`src/main.rs`): runs the `embedder`, `webview`, and `user_agent` crates.
-- **Content** (`user_agent/src/event_loops.rs`): runs the `content` crate; one per [similar origin window agent](https://html.spec.whatwg.org/#similar-origin-window-agent).
-- **Graphics** (`graphics/src/bin/graphics_process.rs`): runs the `graphics` and `media` crates.
-- **Net** (`user_agent/src/fetch.rs`): runs the `net` crate.

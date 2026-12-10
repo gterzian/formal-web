@@ -299,12 +299,10 @@ action, and is deferred.
 
 These hold for every action added to a trace model:
 
-- **A variable no event can set is a hole in the model.** The render-cycle
-  model carried an `animating` flag that no trace event ever set, so animated
-  pages diverged from the model in a way that only surfaced as a rejected
-  trace. The user agent now traces the next cycle's notes an animating
-  composition queues (`NoteUiStateUpdate`), which is what the code does, and
-  the variable is gone.
+- **A variable no event can set is a hole in the model.** An `animating` flag
+  that no trace event sets lets animated pages diverge from the model in a way
+  that only surfaces as a rejected trace. The animation state is carried by the
+  `NoteUiStateUpdate` events an animating composition queues for the next cycle.
 - **Clear state where the code clears it.** Graphics satisfies the render
   cycle's deadline when the top-level frame is *stored* (`FrameStored`), not
   when content runs the update: a deadline composition between those two points

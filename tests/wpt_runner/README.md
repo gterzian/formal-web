@@ -33,40 +33,14 @@ target/release/formal-web-wpt dom/nodes/Element-hasAttribute.html
 
 ## Architecture
 
-### Entrypoint flow
-
-```
-cargo run --release -- wpt <args>
-  │
-  ├─ cargo builds `formal-web` (entrypoint binary)
-  │   └─ build.rs pre-builds component binaries (content, net) into
-  │      target/helper-prebuild/ and copies them to target/release/
-  │
-  ├─ formal-web starts, calls wpt_runner::run(args)
-  │   └─ maybe_reexec_test_wpt_runner() checks if the current binary
-  │      is target/release/formal-web-wpt. If not:
-  │      ├─ build_runner_executable() builds the runner binary into
-  │      │  target/wpt-prebuild/ and copies to target/release/
-  │      │  └─ component binaries are skipped if they already exist
-  │      │     (build.rs already placed them)
-  │      └─ re-execs via target/release/formal-web-wpt <args>
-  │
-  └─ formal-web-wpt starts, calls wpt_runner::run(args)
-      └─ normal execution path (no re-exec needed)
-```
-
-### Runtime flow
-
-```
-wpt_runner::run(args)
-  ├─ IncludeFilter::load("tests/wpt/include.ini") — builds test selection
-  ├─ MetaTree::load("tests/wpt/meta/") — loads expected results / skips
-  ├─ collect_selected_tests() — walks WPT + formal test roots
-  ├─ WptServeProcess::start() — launches `wpt serve` via Python
-  ├─ SharedTestRunner::start() — launches formal-web-embedder (WebDriver)
-  │   └─ each test: navigate → wait for completion → compare result
-  └─ Print summary, write report JSON, return exit code
-```
+`wpt_runner::run` loads the selection (`tests/wpt/include.ini`) and the
+expectations (`tests/wpt/meta/`), starts `wpt serve` through Python and the
+`formal-web-embedder` WebDriver server, and then per test navigates, waits for
+completion, and compares the result against the metadata.  `build.rs` prebuilds
+the helper binaries into `target/release/`; when the invoking binary is not
+`target/release/formal-web-wpt`, the runner builds that binary for the target
+profile and re-execs it, so the runner and component binaries share one
+profile.
 
 ## Python dependency
 
@@ -101,30 +75,6 @@ absolute path by running `python3 -c "import sys; print(sys.executable)"`. This
 bypasses pyenv shims and `.python-version` file interference when the
 subprocess working directory changes to `vendor/wpt/` (which contains a
 `.python-version` file requesting Python 3.9, which may not be installed).
-
-## Build details
-
-### Component binaries
-
-There are two places that build the component binaries (`formal-web-embedder`,
-`formal-web-content`, `formal-web-net`):
-
-1. **`build.rs`** (workspace entrypoint) — prebuilds into
-   `target/helper-prebuild/` and copies to `target/release/`.
-   Cleans `helper-prebuild/` before each build to prevent stale-artifact
-   dependency resolution conflicts.
-
-2. **`build_runner_executable()`** in `lib.rs` — builds the runner into
-   `target/wpt-prebuild/`. For component binaries, it skips the build if they
-   already exist in `target/release/` (placed there by `build.rs`). The runner
-   binary itself is always built.
-
-### Re-exec optimization
-
-To avoid cargo profile mismatches between the debug-mode cargo runner and
-the release build, `maybe_reexec_test_wpt_runner()` builds the runner binary
-for the target profile (release by default) and re-execs via that binary.
-This ensures the runner and component binaries share the same profile.
 
 ## Test selection
 

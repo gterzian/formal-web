@@ -65,8 +65,6 @@ into the global object's `TraceableBox`.  No factory runs while the realm is
 being created, so nothing aliases the `&mut Context` that `create_realm`
 holds.
 
-## WPT results
-
-Last recorded: `executed=280 unexpected=0`.
+## WPT
 
 Wasm tests are excluded from the default WPT run (opt-in `--features wasm`).
