@@ -125,6 +125,7 @@ pub(crate) enum Task {
     /// <https://html.spec.whatwg.org/#steps-to-fire-beforeunload>
     RunBeforeUnload {
         document_id: DocumentId,
+        navigable_id: NavigableId,
         check_id: BeforeUnloadCheckId,
         navigation_id: NavigationId,
     },

@@ -6,7 +6,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 - Trace specs live under `verification/tla_specs/`, and recorded NDJSON logs plus TLC working files live in temporary directories that are removed after validation.
 - `VerificationRun::finish()` requires all top-level `TraceSender` clones to be dropped so shutdown can observe channel closure and complete.
 - Verification uses the local TLA+ Toolbox jar at `/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar` by default.
-- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, and a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
+- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, a page whose child navigables navigate concurrently, and a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
 - Both verification scripts rebuild every helper they spawn (embedder, content, net, graphics); keep that list complete, since a stale helper can leave the embedder blocked in shutdown (see `AGENTS.md`, "IPC wire format consistency").
 - `webdriver-screenshot-check` decodes WebDriver screenshots with the `image`
   crate, which no other target in this crate uses. It is therefore behind the
@@ -20,7 +20,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`FinalizeCrossDocumentNavigation`, and the document load lifecycle's content events | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, and every document's browsing context group, origin, site and agent cluster; and each document's load lifecycle |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and the document load lifecycle's content events | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and each document's load lifecycle |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
@@ -49,6 +49,21 @@ document's content-side command is still in flight: the user agent queues that
 command before the navigation, so the document exists in the agent's content
 process before any document the navigation creates, and the model records the
 code's order rather than gating navigation on the document step.
+
+Several navigations can be in flight at once.  A navigable's ongoing
+navigation is a single navigation id that a newer navigation replaces
+([`navigate`](https://html.spec.whatwg.org/#navigate) step 21), so an older
+navigation still fetching or waiting for beforeunload finds its continuation
+stale: `navigate` step 25.2 after the beforeunload check,
+[`attempt to populate the history entry's document`](https://html.spec.whatwg.org/#populating-a-session-history-entry)
+step 5.1 after the fetch, and the finalize path's stale-continuation guard.
+Each of those traces `AbandonNavigation`; the model marks that navigation
+aborted and leaves the newer navigation's ongoing id alone.  A navigation is
+abandoned at most once, since the three checks run in sequence.
+`verify-specs.sh` records concurrent navigations with
+`verification/concurrent-navigation-trace-page.html`: two child navigables
+navigate while each other's navigation is in flight, and a third navigates
+twice in one task so the first navigation is abandoned by the second.
 
 The destination document's agent is fixed while the user agent handles the
 navigation response, which is one step
@@ -154,7 +169,8 @@ anchor as a comment above its definition.
 | `Navigate` | `navigate` step 7, which creates the navigation id |
 | `SetOngoingNavigation` | `navigate` step 21 |
 | `StepsToFireBeforeUnload` | `steps to fire beforeunload` |
-| `CheckIfUnloadingIsCanceled` | `check if unloading is canceled`, with `navigate` step 25.2 continuing unless it aborts |
+| `CheckIfUnloadingIsCanceled` | `check if unloading is canceled`, with `navigate` step 25.2 continuing unless it aborts or a newer navigation replaced the ongoing navigation |
+| `AbandonNavigation` | `navigate` step 25.2 and `attempt to populate the history entry's document` step 5.1, which abort a navigation whose navigable's ongoing navigation changed |
 
 ### MessagePort scope
 
@@ -224,7 +240,10 @@ universe at one top-level and one child (`RenderingOpportunity.cfg`) to keep
 the invariant and liveness check fast; the trace validation uses every frame
 id the trace references and a larger `TraceCommandDepth`, because a document
 that blocks its event loop while out-of-band layers keep arming cycles builds
-a deeper backlog than the base model's cap.
+a deeper backlog than the base model's cap.  A page with more concurrent child
+navigables deepens that backlog again: when a trace overflows the bound, raise
+`TraceCommandDepth` in `render_rendering_opportunity_trace_module` — the bound
+is a replay cap, not a property of the pipeline.
 
 ### RenderingOpportunity remaining work
 
@@ -304,8 +323,11 @@ action, and is deferred.
   come from the recording.  When one model multiplies two features' state
   spaces (navigation and the document load lifecycle), give each its own
   config: `Navigation.cfg` checks the navigation invariants with the document
-  universes empty, and `NavigationDocumentLoad.cfg` checks the document
-  invariants and liveness on one navigable and one document.
+  universes empty, `NavigationConcurrent.cfg` checks them with two navigation
+  ids and two navigables so concurrent navigations are explored (one group,
+  cluster, site and origin keep that graph small), and
+  `NavigationDocumentLoad.cfg` checks the document invariants and liveness on
+  one navigable and one document.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 

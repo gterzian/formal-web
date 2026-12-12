@@ -1500,6 +1500,7 @@ pub enum Command {
     },
     RunBeforeUnload {
         document_id: DocumentId,
+        navigable_id: NavigableId,
         check_id: BeforeUnloadCheckId,
         navigation_id: NavigationId,
     },

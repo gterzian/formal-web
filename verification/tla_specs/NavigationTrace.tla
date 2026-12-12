@@ -299,6 +299,13 @@ CheckIfUnloadingIsCanceledTrace ==
        /\ navigations'[nk].status = status
        /\ Advance
 
+AbandonNavigationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "AbandonNavigation"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!AbandonNavigation(EventArg(1))
+    /\ Advance
+
 Done ==
     /\ trace_index > TraceLength
     /\ UNCHANGED vars
@@ -315,6 +322,7 @@ Next ==
     \/ SetOngoingNavigationTrace
     \/ StepsToFireBeforeUnloadTrace
     \/ CheckIfUnloadingIsCanceledTrace
+    \/ AbandonNavigationTrace
     \/ DeferredScriptListedTrace
     \/ ScriptReadyTrace
     \/ StyleSheetBlockingTrace

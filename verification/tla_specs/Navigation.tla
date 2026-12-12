@@ -18,7 +18,6 @@ DocPhases          == {"none", "parsing", "interactive", "complete"}
 SpinKinds          == {"ExecuteDeferredScripts", "AsyncScripts", "LoadEventDelays"}
 DelayKinds         == {"Script", "StyleSheet", "Image"}
 NavigationStatus   == {"started", "finalized", "aborted"}
-NavigableNavStatus == {"WaitingForUnload", "Finalized", "InitiallyFinalized"}
 NavigableCreation  == {"content", "user-agent", "created"}
 
 VARIABLES
@@ -77,7 +76,6 @@ TypeOK ==
         /\ navigables[n].creation \in NavigableCreation
         /\ navigables[n].doc_status \in {"loaded", "unloaded"}
         /\ navigables[n].before_unload_status \subseteq (BeforeUnloadState \X NkIDs)
-        /\ navigables[n].nav_status \in NavigableNavStatus
         /\ navigables[n].ongoing_nav_id \in (NkIDs \cup {NONE})
         /\ navigables[n].origin \in OriginIDs
         /\ navigables[n].site \in SiteIDs
@@ -140,7 +138,6 @@ ContentCreateChildNavigable(nID, parentID, origin, site) ==
                      , creation             |-> "content"
                      , doc_status           |-> "loaded"
                      , before_unload_status |-> {}
-                     , nav_status           |-> "InitiallyFinalized"
                      , ongoing_nav_id       |-> NONE
                      , origin               |-> origin
                      , site                 |-> site
@@ -170,7 +167,6 @@ ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
                      , creation             |-> "content"
                      , doc_status           |-> "loaded"
                      , before_unload_status |-> {}
-                     , nav_status           |-> "InitiallyFinalized"
                      , ongoing_nav_id       |-> NONE
                      , origin               |-> origin
                      , site                 |-> site
@@ -199,7 +195,6 @@ UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
                      , creation             |-> "user-agent"
                      , doc_status           |-> "loaded"
                      , before_unload_status |-> {}
-                     , nav_status           |-> "InitiallyFinalized"
                      , ongoing_nav_id       |-> NONE
                      , origin               |-> origin
                      , site                 |-> site
@@ -253,6 +248,7 @@ AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, 
     /\ navigations[nk].navigable = nID
     /\ navigations[nk].status = "started"
     /\ nID \in ActiveNavigables
+    /\ navigables[nID].ongoing_nav_id = nk
     /\ doc \in DocIDs
     /\ documents[doc].phase = "none"
     /\ cluster \in ClusterIDs
@@ -364,7 +360,6 @@ SetOngoingNavigation(nk) ==
                   THEN [ navigables[n] EXCEPT
                          !.before_unload_status =
                              @ \cup {<<"Queued", nk>>},
-                         !.nav_status     = "WaitingForUnload",
                          !.ongoing_nav_id =
                              IF n = navableID THEN nk
                              ELSE navigables[n].ongoing_nav_id ]
@@ -395,7 +390,8 @@ AnyAborted(navableSet, nk) ==
 
 \* <https://html.spec.whatwg.org/#checking-if-unloading-is-canceled>
 \* The check resolves all queued beforeunload outcomes: step 25.2 of
-\* <https://html.spec.whatwg.org/#navigate> continues unless it aborts.
+\* <https://html.spec.whatwg.org/#navigate> continues unless it aborts or the
+\* ongoing navigation changed.
 CheckIfUnloadingIsCanceled(nk) ==
     /\ LET nav       == navigations[nk]
            navableID == nav.navigable
@@ -406,7 +402,9 @@ CheckIfUnloadingIsCanceled(nk) ==
        /\ affected # {}
        /\ AllResolved(affected, nk)
        /\ LET newStatus ==
-                  IF AnyAborted(affected, nk) THEN "aborted"
+                  IF AnyAborted(affected, nk)
+                     \/ navigables[navableID].ongoing_nav_id # nk
+                  THEN "aborted"
                   ELSE "finalized"
           IN
           /\ navigations' =
@@ -415,14 +413,32 @@ CheckIfUnloadingIsCanceled(nk) ==
                  [n \in ActiveNavigables |->
                      IF n \in affected
                      THEN [ navigables[n] EXCEPT
-                            !.nav_status     = "Finalized",
                             !.ongoing_nav_id =
-                                IF n = navableID THEN NONE
+                                IF n = navableID
+                                   /\ navigables[n].ongoing_nav_id = nk
+                                THEN NONE
                                 ELSE navigables[n].ongoing_nav_id ]
                      ELSE navigables[n]]
     /\ UNCHANGED <<freeNavIDs, freeNkIDs, navigationStartQueue, nav_group,
                    nav_opener, group_contexts, group_cluster, cluster_site,
                    cluster_group, documents>>
+
+\* <https://html.spec.whatwg.org/#navigate>
+\* Step 25.2 and step 5.1 of
+\* <https://html.spec.whatwg.org/#populating-a-session-history-entry> abort a
+\* navigation whose navigable's ongoing navigation changed.
+AbandonNavigation(nk) ==
+    /\ LET nav == navigations[nk]
+       IN
+       /\ nav.status = "started"
+       /\ nav.navigable \in ActiveNavigables
+       /\ nav.affected # {}
+       /\ AllResolved(nav.affected, nk)
+       /\ navigables[nav.navigable].ongoing_nav_id # nk
+    /\ navigations' = [navigations EXCEPT ![nk].status = "aborted"]
+    /\ UNCHANGED <<navigables, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster,
+                   cluster_site, cluster_group, documents>>
 
 Done ==
     /\ \A nk \in ActiveNavigations :
@@ -627,6 +643,7 @@ Next ==
           nk        \in NkIDs,
           outcome   \in {"Approved", "Aborted"}      : StepsToFireBeforeUnload(navableID, nk, outcome)
     \/ \E nk        \in ActiveNavigations            : CheckIfUnloadingIsCanceled(nk)
+    \/ \E nk        \in ActiveNavigations            : AbandonNavigation(nk)
     \/ \E doc       \in DocIDs, script \in ScriptIDs :
              DeferredScriptListed(doc, script)
     \/ \E doc       \in DocIDs, script \in ScriptIDs :

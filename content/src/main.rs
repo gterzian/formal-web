@@ -2906,38 +2906,37 @@ impl ContentProcess {
     fn run_before_unload(
         &mut self,
         document_id: DocumentId,
+        navigable_id: NavigableId,
         check_id: BeforeUnloadCheckId,
         navigation_id: NavigationId,
     ) -> Result<(), String> {
-        let (navigable_id, canceled) = if let Some(document) = self.documents.get_mut(&document_id)
-        {
-            let navigable_id = document.traversable_id;
+        let canceled = if let Some(document) = self.documents.get_mut(&document_id) {
             let time_millis = document.settings.current_time_millis();
-            let canceled = !crate::html::dispatch::steps_to_fire_beforeunload(
+            !crate::html::dispatch::steps_to_fire_beforeunload(
                 &mut document.settings.realm_execution_context,
                 "beforeunload",
                 true,
                 time_millis,
             )
-            .map_err(|error| format!("steps_to_fire_beforeunload failed: {error:?}"))?;
-            (Some(navigable_id), canceled)
+            .map_err(|error| format!("steps_to_fire_beforeunload failed: {error:?}"))?
         } else {
-            (None, false)
+            // Note: The user agent asked about a document this content process no longer
+            // holds, so no document is left that could cancel the navigation. The trace still
+            // records the navigable's outcome, which the user agent acts on.
+            false
         };
-        if let Some(navigable_id) = navigable_id {
-            let outcome = if canceled { "Aborted" } else { "Approved" };
-            info!(
-                "[nav] beforeunload result document={} check={} navigable={} outcome={}",
-                document_id, check_id, navigable_id, outcome
-            );
-            verification::tla_log!(
-                self.tla_tracer,
-                "StepsToFireBeforeUnload",
-                navigable_id,
-                navigation_id,
-                outcome
-            );
-        }
+        let outcome = if canceled { "Aborted" } else { "Approved" };
+        info!(
+            "[nav] beforeunload result document={} check={} navigable={} outcome={}",
+            document_id, check_id, navigable_id, outcome
+        );
+        verification::tla_log!(
+            self.tla_tracer,
+            "StepsToFireBeforeUnload",
+            navigable_id,
+            navigation_id,
+            outcome
+        );
         self.event_sender
             .send(ContentEvent::BeforeUnloadCompleted(
                 ipc_messages::content::BeforeUnloadResult {
@@ -5055,9 +5054,10 @@ impl ContentProcess {
             Task::DispatchEvent { events } => self.dispatch_events(events),
             Task::RunBeforeUnload {
                 document_id,
+                navigable_id,
                 check_id,
                 navigation_id,
-            } => self.run_before_unload(document_id, check_id, navigation_id),
+            } => self.run_before_unload(document_id, navigable_id, check_id, navigation_id),
             Task::RunAnimationFrameCallbacks { .. } => Err(String::from(
                 "window event loop received a worker animation-frame task",
             )),
@@ -5654,11 +5654,13 @@ impl ContentProcess {
             }
             Command::RunBeforeUnload {
                 document_id,
+                navigable_id,
                 check_id,
                 navigation_id,
             } => {
                 self.task_queue.queue_a_task(Task::RunBeforeUnload {
                     document_id,
+                    navigable_id,
                     check_id,
                     navigation_id,
                 });
