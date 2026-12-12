@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
@@ -22,6 +22,14 @@ fn canonical_document_dir(value: &str) -> &str {
     }
 }
 
+/// <https://html.spec.whatwg.org/#documentreadystate>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentReadiness {
+    Loading,
+    Interactive,
+    Complete,
+}
+
 /// <https://dom.spec.whatwg.org/#interface-document>
 #[gc_struct]
 pub struct Document {
@@ -31,6 +39,10 @@ pub struct Document {
     /// Model-local mirror of <https://html.spec.whatwg.org/#concept-environment-creation-url>.
     #[ignore_trace]
     pub creation_url: Url,
+
+    /// <https://html.spec.whatwg.org/#current-document-readiness>
+    #[ignore_trace]
+    pub current_document_readiness: Rc<Cell<DocumentReadiness>>,
 }
 
 impl Document {
@@ -43,16 +55,32 @@ impl Document {
         Self {
             node: Node::new(document, document_node_id, ec),
             creation_url,
+            current_document_readiness: Rc::new(Cell::new(DocumentReadiness::Loading)),
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-document-readystate>
+    pub(crate) fn ready_state(&self) -> &'static str {
+        // The readyState getter steps are to return this's current document readiness.
+        match self.current_document_readiness.get() {
+            DocumentReadiness::Loading => "loading",
+            DocumentReadiness::Interactive => "interactive",
+            DocumentReadiness::Complete => "complete",
         }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>
     pub(crate) fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+        // The getElementById(elementId) method steps are to return the result of
+        // getting an element by ID given this and elementId.
         self.node.document.borrow().get_element_by_id(id)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselector>
     pub(crate) fn query_selector(&self, selectors: &str) -> Result<Option<NodeId>, String> {
+        // The querySelector(selectors) method steps are to return the first
+        // result of running scope-match a selectors string selectors against
+        // this, if the result is not an empty list; otherwise null.
         self.node
             .document
             .borrow()
@@ -62,6 +90,9 @@ impl Document {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall>
     pub(crate) fn query_selector_all(&self, selectors: &str) -> Result<Vec<NodeId>, String> {
+        // The querySelectorAll(selectors) method steps are to return the static
+        // result of running scope-match a selectors string selectors against
+        // this.
         self.node
             .document
             .borrow()
@@ -70,11 +101,13 @@ impl Document {
             .map_err(|error| format!("invalid selector `{selectors}`: {error:?}"))
     }
 
-    /// <https://dom.spec.whatwg.org/#dom-parentnode-getelementsbytagname>
+    /// <https://dom.spec.whatwg.org/#dom-document-getelementsbytagname>
     pub(crate) fn get_elements_by_tag_name(
         &self,
         qualified_name: &str,
     ) -> Result<Vec<NodeId>, String> {
+        // The getElementsByTagName(qualifiedName) method steps are to return the
+        // list of elements with qualified name qualifiedName for this.
         self.node
             .document
             .borrow()
@@ -87,6 +120,8 @@ impl Document {
 
     /// <https://dom.spec.whatwg.org/#dom-document-documentelement>
     pub(crate) fn document_element(&self) -> Option<NodeId> {
+        // The documentElement getter steps are to return this's document
+        // element.
         let document = self.node.document.borrow();
         let root = document.get_node(self.node.node_id)?;
         root.children.iter().copied().find(|child_id| {
@@ -112,6 +147,9 @@ impl Document {
         namespace: Option<&str>,
         qualified_name: &str,
     ) -> Result<NodeId, String> {
+        // The createElementNS(namespace, qualifiedName, options) method steps are
+        // to return the result of running the internal createElementNS steps,
+        // given this, namespace, qualifiedName, and options.
         let namespace = match namespace {
             None | Some("") | Some("http://www.w3.org/1999/xhtml") => ns!(html),
             Some(other) => {
@@ -131,6 +169,8 @@ impl Document {
 
     /// <https://dom.spec.whatwg.org/#dom-document-createtextnode>
     pub(crate) fn create_text_node(&self, data: &str) -> NodeId {
+        // The createTextNode(data) method steps are to return the result of
+        // creating a text node given this and data.
         let mut document = self.node.document.borrow_mut();
         let mut mutator = document.mutate();
         mutator.create_text_node(data)
@@ -138,7 +178,8 @@ impl Document {
 
     /// <https://dom.spec.whatwg.org/#dom-document-createcomment>
     pub(crate) fn create_comment(&self, data: &str) -> NodeId {
-        // Step 1: "Return a new Comment node whose data is data and node document is this."
+        // The createComment(data) method steps are to return the result of
+        // creating a comment node given this and data.
         let mut document = self.node.document.borrow_mut();
         let mut mutator = document.mutate();
         mutator.create_comment_node(data)
@@ -198,6 +239,10 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir>
     pub(crate) fn dir(&self, ec: &mut dyn ExecutionContext<Types>) -> String {
+        // The dir IDL attribute on Document objects must reflect the dir content
+        // attribute of the html element, if any, limited to only known values. If
+        // there is no such element, then the attribute must return the empty
+        // string and do nothing on setting.
         self.document_element()
             .and_then(|node_id| {
                 Element::new(Rc::clone(&self.node.document), node_id, ec).get_attribute("dir")
@@ -208,6 +253,10 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir>
     pub(crate) fn set_dir(&self, dir: &str, ec: &mut dyn ExecutionContext<Types>) {
+        // The dir IDL attribute on Document objects must reflect the dir content
+        // attribute of the html element, if any, limited to only known values. If
+        // there is no such element, then the attribute must return the empty
+        // string and do nothing on setting.
         if let Some(node_id) = self.document_element() {
             Element::new(Rc::clone(&self.node.document), node_id, ec).set_attribute("dir", dir);
         }

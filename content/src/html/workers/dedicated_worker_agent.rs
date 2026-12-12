@@ -307,7 +307,8 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // Note: The realm is built on this thread with a fresh engine (its own
     // JS heap), and `new_worker_in_realm` creates the worker environment
     // settings object with the worker's own task sources.
-    // Step 10: (shared-worker fields) — Not applicable: is shared is false.
+    // Step 10: If is shared is true:
+    // Note: Those fields are shared-worker fields; is shared is false.
     // Step 11: Let destination be "sharedworker" if is shared is true, and
     //          "worker" otherwise.
     // Note: destination is "worker"; the fetch request sent to the net
@@ -972,7 +973,7 @@ impl DedicatedWorkerAgentState {
                     let Some(target) = global_scope.owned_worker_event_target(worker_id, ec) else {
                         return Ok(());
                     };
-                    fire_event(ec, &target, "error", time_millis, true)
+                    fire_event(ec, &target, "error", false, time_millis, None)
                         .map(|_| ())
                         .map_err(|error| {
                             ec.new_type_error(&format!(
@@ -1187,7 +1188,7 @@ fn run_worker_event_loop(
         let arm = operation.index();
         if arm == task_arm {
             match operation.recv(&task_queue) {
-                Ok(oldest_task) => {
+                Ok((_, oldest_task)) => {
                     if let Err(error) = state.run_task(oldest_task) {
                         error!("worker {} task error: {error}", state.worker_id);
                     }

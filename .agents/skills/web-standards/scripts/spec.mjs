@@ -262,6 +262,8 @@ function parseArguments(args) {
     limit: 30,
     read: undefined,
     json: false,
+    changed: false,
+    base: "HEAD",
   };
 
   for (let index = 0; index < args.length; index += 1) {
@@ -272,6 +274,18 @@ function parseArguments(args) {
     }
     if (argument === "--json") {
       parsed.json = true;
+      continue;
+    }
+    if (argument === "--changed") {
+      parsed.changed = true;
+      continue;
+    }
+    if (argument === "--base") {
+      const value = args[++index];
+      if (value === undefined) {
+        throw new Error("Missing value for --base");
+      }
+      parsed.base = value;
       continue;
     }
     if (argument === "--offset") {
@@ -391,10 +405,12 @@ async function runSearch(parsed) {
 
 async function runVerify(parsed) {
   if (parsed.positional.length === 0) {
-    throw new Error("Usage: spec.mjs verify <path...> [--refresh] [--json]");
+    throw new Error("Usage: spec.mjs verify <path...> [--changed] [--base <rev>] [--refresh] [--json]");
   }
   const report = await verifyPaths(parsed.positional, {
     refresh: parsed.refresh,
+    changed: parsed.changed,
+    base: parsed.base,
   });
   if (parsed.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -411,7 +427,7 @@ function printUsage() {
       "  spec.mjs lookup <spec-url> <id> [--offset N] [--max-lines N] [--refresh]",
       "  spec.mjs refs   <spec-url> <id> [--read <n>|all] [--offset N] [--max-lines N] [--refresh]",
       "  spec.mjs search <spec-url> <keyword> [--limit N] [--offset N] [--max-lines N] [--refresh]",
-      "  spec.mjs verify <path...> [--refresh] [--json]",
+      "  spec.mjs verify <path...> [--changed] [--base <rev>] [--refresh] [--json]",
       "",
     ].join("\n")
   );

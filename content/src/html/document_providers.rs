@@ -21,6 +21,7 @@ use style::stylesheets::Origin;
 use url::Url;
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
+use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};
 use crate::html::images_processing_model::{ImageFetchSink, ImageRegistry, draws_an_embed_layer};
 use crate::js::{RealmJob, RealmJobQueue};
 use crate::{LocalContentStateRef, PendingNetworkHandler};
@@ -192,6 +193,11 @@ pub(crate) struct DocumentProviders {
     event_sender: ipc::IpcSender<ContentEvent>,
     embedder_schemes: Rc<HashSet<String>>,
     image_registry: Rc<RefCell<ImageRegistry>>,
+    /// The document's script-blocking style sheets and load event delays,
+    /// which the hooks modify; shared with the `ContentDocument`, which owns
+    /// them for "the end" steps 7 and 10
+    /// (<https://html.spec.whatwg.org/#the-end>).
+    load_state: Rc<RefCell<DocumentLoadState>>,
     /// The realm's microtask queue, so DOM hooks that run without an
     /// execution context can queue their microtasks
     /// (<https://html.spec.whatwg.org/#queue-a-microtask>).  Set once the
@@ -214,6 +220,7 @@ impl DocumentProviders {
         event_sender: ipc::IpcSender<ContentEvent>,
         embedder_schemes: Rc<HashSet<String>>,
         image_registry: Rc<RefCell<ImageRegistry>>,
+        load_state: Rc<RefCell<DocumentLoadState>>,
         paint_dirty: Rc<PaintDirty>,
     ) -> Self {
         Self {
@@ -228,6 +235,7 @@ impl DocumentProviders {
             event_sender,
             embedder_schemes,
             image_registry,
+            load_state,
             job_queue: RefCell::new(None),
             paint_dirty,
         }
@@ -267,6 +275,27 @@ impl DocumentProviders {
     /// process.
     pub(crate) fn image_registry(&self) -> &RefCell<ImageRegistry> {
         &self.image_registry
+    }
+
+    /// The document's script-blocking style sheets and load event delays.
+    pub(crate) fn load_state(&self) -> Rc<RefCell<DocumentLoadState>> {
+        Rc::clone(&self.load_state)
+    }
+
+    /// Releases a load event delay from a hook, which cannot reach the content
+    /// process: the hook removes it from the shared state and sends a command
+    /// so the process can wake the document's spins.
+    /// <https://html.spec.whatwg.org/#delay-the-load-event>
+    fn release_the_load_event_delay(&self, holder: LoadEventDelayHolder) {
+        if !self.load_state.borrow_mut().release_the_load_event(holder) {
+            return;
+        }
+        let command = Command::LoadEventDelayReleased {
+            document_id: self.document_id,
+        };
+        if let Err(error) = self.content_command_sender.send(command) {
+            error!("failed to notify a released load event delay: {error}");
+        }
     }
 
     /// Mark the document as needing a repaint.  Called for the changes blitz
@@ -378,6 +407,14 @@ impl ImageFetchSink for DocumentProviders {
         handler_id: DocumentFetchId,
         url: &str,
     ) {
+        // "When delay load event is true, fetching the image must delay the load
+        // event of element's node document until the task that is queued by the
+        // networking task source once the resource has been fetched (defined
+        // below) has been run."
+        // <https://html.spec.whatwg.org/#updating-the-image-data:delay-the-load-event>
+        self.load_state
+            .borrow_mut()
+            .delay_the_load_event(LoadEventDelayHolder::Image { element_id });
         self.start_fetch(
             handler_id,
             url.to_string(),
@@ -387,6 +424,10 @@ impl ImageFetchSink for DocumentProviders {
                 element_id,
             },
         );
+    }
+
+    fn release_the_load_event_holder(&self, holder: LoadEventDelayHolder) {
+        self.release_the_load_event_delay(holder);
     }
 
     fn queue_image_element_task(
@@ -435,14 +476,32 @@ impl ResourceHooks for DocumentProviders {
                 node_id,
                 url,
                 request_id,
-            } => (
-                url.to_string(),
-                AssetRequest::Stylesheet {
-                    node_id,
-                    url: url.to_string(),
-                    request_id,
-                },
-            ),
+            } => {
+                // A style sheet linked from the document is one of its
+                // script-blocking style sheets and delays its load event until
+                // its fetch and processing are complete.
+                // <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
+                // <https://html.spec.whatwg.org/#fetching-and-processing-a-resource-from-a-link-element:delay-the-load-event>
+                // Note: Blitz reports a request id only for a style sheet
+                // linked from the head, which is the sheet whose settling
+                // `complete_asset_fetch`/`fail_asset_fetch` report; a body
+                // sheet is not recorded.
+                if let Some(request_id) = request_id {
+                    self.load_state
+                        .borrow_mut()
+                        .add_script_blocking_style_sheet(LoadEventDelayHolder::StyleSheet {
+                            request_id,
+                        });
+                }
+                (
+                    url.to_string(),
+                    AssetRequest::Stylesheet {
+                        node_id,
+                        url: url.to_string(),
+                        request_id,
+                    },
+                )
+            }
             ResourceRequest::StylesheetImport { url } => (
                 url.to_string(),
                 AssetRequest::StylesheetImport {

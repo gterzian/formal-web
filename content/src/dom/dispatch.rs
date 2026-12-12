@@ -43,18 +43,26 @@ pub(crate) fn fire_event(
     ec: &mut dyn ExecutionContext<Types>,
     target: &dyn super::event::EventTargetAccess,
     event_type: &str,
+    bubbles: bool,
     time_millis: f64,
-    legacy_target_override: bool,
+    legacy_target_override: Option<EventTarget>,
 ) -> Completion<bool, Types> {
-    // Step 1: If eventConstructor is not given, then let eventConstructor be Event.
+    // Step 1: Let recordingTimingAsTask be the result of calling
+    // start recording task time if needed given target's
+    // relevant settings object.
+    // Note: Task timing is not recorded, so recordingTimingAsTask is always
+    // false and steps 7.1-7.2 do not run.
+    // Step 2: If eventConstructor is not given, then let eventConstructor be
+    // Event.
     // (Event is always used for this code path.)
-    // Step 2: Let event be the result of creating an event given eventConstructor,
-    // in the relevant realm of target.
+    // Step 3: Let event be the result of creating an event given
+    // eventConstructor, in the relevant realm of target.
     let event_domain = Event::new(
         event_type.to_owned(),
-        // Step 3: Initialize event's type attribute to e.
-        // Step 4: Initialize any other IDL attributes of event...
-        false, // bubbles
+        // Step 4: Initialize event's type attribute to e.
+        // Step 5: Initialize any other IDL attributes of event as described in
+        // the invocation of this algorithm.
+        bubbles,
         false, // cancelable
         false, // composed
         true,  // isTrusted
@@ -69,10 +77,27 @@ pub(crate) fn fire_event(
         .and_then(|data| data.downcast_ref::<Event>().cloned())
         .ok_or_else(|| ec.new_type_error("event_object is not an Event"))?;
 
-    // Step 5: Return the result of dispatching event at target, with
+    // Step 6: Let result be the result of dispatching event at target, with
     // legacy target override flag set if set.
-    let path = build_path_for_target(target, legacy_target_override, ec);
-    dispatch_event(ec, &path, &event)
+    // Note: The override target is the target Window's associated Document,
+    // which a domain `EventTarget` carries no link to, so the caller that sets
+    // the flag supplies it.
+    let result = dispatch_with_target_override(ec, target, &event, legacy_target_override)?;
+    // Step 7: If recordingTimingAsTask is true:
+    // TODO: Task timing is not recorded.
+    // Step 8: Return result.
+    Ok(result)
+}
+
+/// <https://dom.spec.whatwg.org/#concept-event-dispatch>
+pub(crate) fn dispatch_with_target_override(
+    ec: &mut dyn ExecutionContext<Types>,
+    target: &dyn super::event::EventTargetAccess,
+    event: &Event,
+    target_override: Option<EventTarget>,
+) -> Completion<bool, Types> {
+    let path = build_path_for_target(target, target_override, ec);
+    dispatch_event(ec, &path, event)
 }
 
 /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
@@ -106,16 +131,18 @@ fn append_to_event_path(
 /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
 fn build_path_for_target(
     target_access: &dyn super::event::EventTargetAccess,
-    _legacy_target_override: bool,
+    target_override: Option<EventTarget>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Vec<EventPathItem> {
     let mut path: Vec<EventPathItem> = Vec::new();
 
+    // Step 2: Let targetOverride be target, if legacy target override flag is
+    // not given, and target's associated Document otherwise.
     // Step 6.3: Append to an event path with event, target, targetOverride,
     // relatedTarget, touchTargets, and false.
-    // Note: targetOverride, relatedTarget, and touchTargets are not yet modeled.
+    // Note: relatedTarget and touchTargets are not yet modeled.
     let et = target_access.get_event_target(ec);
-    append_to_event_path(&mut path, et.clone(), Some(et));
+    append_to_event_path(&mut path, et.clone(), Some(target_override.unwrap_or(et)));
 
     // Step 6.6: Let slottable be target, if target is a slottable…
     // Step 6.7: Let slotInClosedTree be false.
@@ -268,8 +295,7 @@ fn invoke(
     // Step 10: Let found be the result of running inner invoke with event,
     // listeners, phase, invocationTargetInShadowTree, and
     // legacyOutputDidListenersThrowFlag if given.
-    // Step 10: Let found be the result of inner invoke.
-    let _found = inner_invoke(ec, &entry.invocation_target, event, &listeners, phase)?;
+    inner_invoke(ec, &entry.invocation_target, event, &listeners, phase)?;
 
     Ok(())
 }
@@ -310,12 +336,31 @@ fn inner_invoke(
             current_target.remove_event_listener_by_id(listener.id, ec);
         }
 
-        // Step 2.9: If listener's passive is true, set event's in passive listener flag.
+        // Step 2.6: Let targetGlobal be event's currentTarget's node document's
+        // relevant global object if event's currentTarget is a node; otherwise
+        // event's currentTarget's relevant global object.
+        // Step 2.7: Let listenerGlobal be listener callback's associated realm's
+        // global object.
+        // Step 2.8: If targetGlobal or listenerGlobal is a Window object whose
+        // associated Document is not fully active, then continue.
+        // Step 2.9: Let currentEvent be undefined.
+        // Step 2.10: If listenerGlobal is a Window object:
+        // Step 2.10.1: Set currentEvent to listenerGlobal's current event.
+        // Step 2.10.2: If invocationTargetInShadowTree is false, then set
+        // listenerGlobal's current event to event.
+        // Note: The callback runs through the engine's own user-object call, so
+        // a Window's current event is not set, and a listener whose realm is not
+        // fully active is not filtered here.
+        // Step 2.11: If listener's passive is true, then set event's in passive
+        // listener flag.
         if listener.passive == Some(true) {
             *event.in_passive_listener_flag.borrow_mut(ec) = true;
         }
 
-        // Step 2.11: Call a user object's operation with listener's callback,
+        // Step 2.12: If listenerGlobal is a Window object, then record timing
+        // info for event listener given event and listener.
+        // TODO: Event listener timing is not recorded.
+        // Step 2.13: Call a user object's operation with listener's callback,
         //            "handleEvent", « event », and event's currentTarget attribute value.
         if let Some(callback) = listener.callback.as_ref() {
             // Get the Event JsObject from its reflector.
@@ -323,7 +368,8 @@ fn inner_invoke(
                 let event_value = <Types as JsTypes>::value_from_object(event_js);
                 // Get the currentTarget JsObject from its reflector, or use undefined.
                 // <https://webidl.spec.whatwg.org/#call-a-user-objects-operation>
-                // Step 2: "If thisArg was not given, let thisArg be undefined."
+                // The optional callback this value `thisArg` defaults to
+                // undefined.
                 let this_value = current_target
                     .reflector
                     .as_ref()
@@ -340,10 +386,15 @@ fn inner_invoke(
             }
         }
 
-        // Step 2.12: Unset event's in passive listener flag.
+        // Step 2.14: Unset event's in passive listener flag.
         *event.in_passive_listener_flag.borrow_mut(ec) = false;
 
-        // Step 2.14: If event's stop immediate propagation flag is set, break.
+        // Step 2.15: If listenerGlobal is a Window object, then set
+        // listenerGlobal's current event to currentEvent.
+        // Note: Step 2.10 did not set a current event, so there is nothing to
+        // restore.
+        // Step 2.16: If event's stop immediate propagation flag is set, then
+        // break.
         if *event.stop_immediate_propagation_flag.borrow(ec) {
             break;
         }

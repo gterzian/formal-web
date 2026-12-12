@@ -375,7 +375,7 @@ pub struct SessionHistoryEntry {
     pub step: usize,
     /// reference to <https://dom.spec.whatwg.org/#concept-document>
     pub document_id: DocumentId,
-    /// <https://html.spec.whatwg.org/multipage/#session-history-entry-url>
+    /// <https://html.spec.whatwg.org/multipage/#she-url>
     pub url: String,
 }
 
@@ -661,7 +661,7 @@ pub struct PendingBeforeUnloadNavigation {
     /// Whether any descendant beforeunload handler canceled the navigation.
     pub canceled: bool,
     /// The `srcdoc` body of an
-    /// <https://html.spec.whatwg.org/multipage/#navigate-to-the-srcdoc-resource>.
+    /// <https://html.spec.whatwg.org/multipage/#create-navigation-params-from-a-srcdoc-resource>.
     pub srcdoc_html: Option<String>,
     /// <https://html.spec.whatwg.org/multipage/#navigation-params-origin>
     /// The origin of the document initiating the navigation, which the
@@ -1229,8 +1229,8 @@ impl UserAgent {
             .map_err(|error| format!("failed to send navigate command: {error}"))
     }
 
-    /// queuing DOM event dispatch on the traversable's owning
-    /// <https://html.spec.whatwg.org/multipage/#event-loop>.
+    /// Queues DOM event dispatch on the traversable's owning event loop
+    /// (<https://html.spec.whatwg.org/multipage/#event-loop>).
     pub fn dispatch_event_for(
         &self,
         traversable_id: NavigableId,
@@ -3474,7 +3474,9 @@ impl UserAgentWorker {
         // reports its before-unload outcome.
 
         // Note: A document can currently be reachable through multiple candidate navigables
-        // during transitional state updates. Dispatch beforeunload once per unique document id.
+        // during transitional state updates. Dispatch beforeunload once per unique document id,
+        // carrying the navigable the check runs for: it is what the content process traces when
+        // the document is no longer in its map.
         let mut beforeunload_targets = HashMap::new();
         for candidate_navigable_id in &navigables_that_need_before_unload {
             let Ok(candidate_traversable_id) =
@@ -3487,7 +3489,7 @@ impl UserAgentWorker {
             };
             beforeunload_targets
                 .entry(document_id)
-                .or_insert(candidate_traversable_id);
+                .or_insert((candidate_traversable_id, *candidate_navigable_id));
         }
 
         let check_id = BeforeUnloadCheckId::new();
@@ -3507,10 +3509,13 @@ impl UserAgentWorker {
             },
         );
 
-        for (document_id, candidate_traversable_id) in beforeunload_targets {
+        for (document_id, (candidate_traversable_id, candidate_navigable_id)) in
+            beforeunload_targets
+        {
             let command_sender = self.command_sender_for_traversable(candidate_traversable_id)?;
             if let Err(error) = command_sender.send(ContentCommand::RunBeforeUnload {
                 document_id,
+                navigable_id: candidate_navigable_id,
                 check_id,
                 navigation_id,
             }) {
@@ -3525,17 +3530,19 @@ impl UserAgentWorker {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#navigate>
-    /// Note: This function is the async continuation of step 23a–b of the navigate algorithm.
+    /// Note: This function is the async continuation of step 25.2 of the navigate algorithm.
     /// It is invoked once all before-unload responses for the navigable's inclusive descendants
-    /// have been collected, and either proceeds to step 23q (create navigation params by
-    /// fetching) or abandons the navigation if it was canceled or superseded.
+    /// have been collected, and either proceeds to create navigation params by fetching or
+    /// abandons the navigation when a newer navigation took over the navigable.
     fn continue_navigation_after_before_unload(
         &mut self,
         pending: PendingBeforeUnloadNavigation,
     ) -> Result<(), String> {
         let traversable_id = self.traversable_id_for_navigable(pending.navigable_id)?;
-        // Step 23b: "If unloadPromptCanceled is not 'continue', or navigable's ongoing
-        // navigation is no longer navigationId: ... abort these steps."
+        // Step 25.2: If unloadPromptCanceled is not "continue", or navigable's ongoing
+        // navigation is no longer navigationId:
+        // Note: The canceled case returns from `handle_complete_before_unload_result` before
+        // this continuation runs, so only the ongoing-navigation condition can hold here.
         let navigation_is_current = self
             .state
             .navigables
@@ -3543,11 +3550,16 @@ impl UserAgentWorker {
             .and_then(|navigable| navigable.ongoing_navigation_id)
             == Some(pending.navigation_id);
         if !navigation_is_current {
+            // Step 25.2.2: "Abort these steps."
+            verification::tla_log!(self.tla_tracer, "AbandonNavigation", pending.navigation_id);
             return Ok(());
         }
 
-        // Step 23q: "Otherwise: Let navigationParams be the result of creating navigation
-        // params by fetching..."
+        // Step 4.2 of <https://html.spec.whatwg.org/#populating-a-session-history-entry>:
+        // "Otherwise, if all of the following are true: ... then set navigationParams to the
+        // result of creating navigation params by fetching given entry, navigable,
+        // sourceSnapshotParams, targetSnapshotParams, cspNavigationType, userInvolvement,
+        // navigationId, and navTimingType."
         self.create_navigation_params_by_fetching(
             pending.navigation_id,
             traversable_id,
@@ -4319,6 +4331,7 @@ impl UserAgentWorker {
         &mut self,
         traversable_id: NavigableId,
         navigation_id: NavigationId,
+        document_id: DocumentId,
         destination_origin: &Origin,
     ) -> Result<Option<BrowsingContextId>, String> {
         // Step 1: "Let unsafeNavigationStartTime be the unsafe shared current time."
@@ -4388,6 +4401,7 @@ impl UserAgentWorker {
                 "ReuseActiveWindow",
                 navigation_id,
                 traversable_id,
+                document_id,
                 group_id,
                 cluster_id,
                 destination_origin.partition_key(),
@@ -4425,6 +4439,7 @@ impl UserAgentWorker {
             "ObtainSimilarOriginWindowAgent",
             navigation_id,
             traversable_id,
+            document_id,
             browsing_context_group_id,
             cluster_id,
             destination_origin.partition_key(),
@@ -4590,6 +4605,9 @@ impl UserAgentWorker {
         // Note: Stale finalization signals are dropped when a newer navigation has already
         // replaced this continuation or the loaded document committed a different final URL.
         if pending.history_entry.url != finalized.url || !navigation_is_current {
+            if !navigation_is_current {
+                verification::tla_log!(self.tla_tracer, "AbandonNavigation", pending.navigation_id);
+            }
             self.discard_provisional_browsing_context(
                 pending.traversable_id,
                 pending.browsing_context_id,
@@ -4602,6 +4620,13 @@ impl UserAgentWorker {
             .navigables
             .get(&pending.traversable_id)
             .and_then(|navigable| navigable.active_browsing_context_id);
+
+        verification::tla_log!(
+            self.tla_tracer,
+            "FinalizeCrossDocumentNavigation",
+            pending.navigation_id,
+            finalized.document_id
+        );
 
         // Step 4: "If all of the following are true: navigable's parent is null; historyEntry's
         // document's browsing context is not an auxiliary browsing context whose opener browsing
@@ -5037,8 +5062,8 @@ impl UserAgentWorker {
         self.state.focused_frame_id.insert(root_webview_id, None);
     }
 
-    /// queuing DOM event dispatch on the traversable's owning
-    /// <https://html.spec.whatwg.org/multipage/#event-loop>.
+    /// Queues DOM event dispatch on the traversable's owning event loop
+    /// (<https://html.spec.whatwg.org/multipage/#event-loop>).
     fn handle_send_ui_event(
         &mut self,
         webview_id: WebviewId,
@@ -5616,6 +5641,8 @@ impl UserAgentWorker {
         else {
             return;
         };
+        // Step 5.1: "If navigable's ongoing navigation no longer equals navigationId, then run
+        // completionSteps and abort these steps."
         let navigation_is_current = self
             .state
             .navigables
@@ -5623,11 +5650,9 @@ impl UserAgentWorker {
             .and_then(|navigable| navigable.ongoing_navigation_id)
             == Some(pending.navigation_id);
         if !navigation_is_current {
+            verification::tla_log!(self.tla_tracer, "AbandonNavigation", pending.navigation_id);
             return;
         }
-        // Step 5.1: "If navigable's ongoing navigation no longer equals navigationId, then run
-        // completionSteps and abort these steps."
-        // Note: The navigation-is-current check above covers this guard.
 
         let final_url = response.final_url.clone();
 
@@ -5668,9 +5693,11 @@ impl UserAgentWorker {
 
         // Note: `initialise_the_document_object` selects the browsing context and event loop for
         // the new document from the destination origin.
+        let document_id = DocumentId::new();
         let browsing_context_id = match self.initialise_the_document_object(
             pending.traversable_id,
             pending.navigation_id,
+            document_id,
             &destination_origin,
         ) {
             Ok(browsing_context_id) => browsing_context_id,
@@ -5708,7 +5735,6 @@ impl UserAgentWorker {
                 return;
             }
         };
-        let document_id = DocumentId::new();
         // Note: For child navigables the compositor frame_id is forwarded so the content process
         // can identify which iframe slot this document renders into.
         let frame_id = self

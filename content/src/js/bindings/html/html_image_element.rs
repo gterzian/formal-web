@@ -1,8 +1,9 @@
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 
 use crate::html::HTMLImageElement;
+use crate::html::html_image_element::image_legacy_factory_steps;
 use crate::html::images_processing_model::{ImageElement, ImageRegistry, image_element};
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{resolve_element_object, with_global_scope};
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 use ipc_messages::content::DocumentId;
 use std::cell::RefCell;
@@ -35,6 +36,22 @@ impl WebIdlInterface<crate::js::Types> for HTMLImageElement {
         ec: &mut dyn ExecutionContext<crate::js::Types>,
     ) -> Completion<Self, crate::js::Types> {
         Err(ec.new_type_error("Illegal constructor"))
+    }
+
+    fn legacy_factory_function() -> Option<(&'static str, usize)> {
+        Some(("Image", 0))
+    }
+
+    fn run_legacy_factory_function(
+        args: &[JsValue],
+        ec: &mut dyn ExecutionContext<crate::js::Types>,
+    ) -> Completion<<crate::js::Types as JsTypes>::JsObject, crate::js::Types> {
+        // The `width` and `height` arguments are both optional `unsigned long`s.
+        let width = optional_unsigned_long(args.first().cloned(), ec)?;
+        let height = optional_unsigned_long(args.get(1).cloned(), ec)?;
+        let image = image_legacy_factory_steps(width, height, ec)?;
+        let node_id = image.html_element.element.node.node_id;
+        resolve_element_object(node_id, ec)
     }
 
     fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
@@ -76,6 +93,19 @@ impl WebIdlInterface<crate::js::Types> for HTMLImageElement {
             exposed: None,
         });
     }
+}
+
+fn optional_unsigned_long(
+    value: Option<JsValue>,
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<Option<u32>, crate::js::Types> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if crate::js::Types::value_is_undefined(&value) {
+        return Ok(None);
+    }
+    Ok(Some(ec.to_uint32(value)?))
 }
 
 fn attribute(

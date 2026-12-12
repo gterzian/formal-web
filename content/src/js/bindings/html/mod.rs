@@ -16,6 +16,7 @@ pub(crate) mod message_event;
 pub(crate) mod messageport;
 mod offscreen_canvas;
 mod offscreen_canvas_rendering_context_2d;
+pub(crate) mod page_transition_event;
 pub(crate) mod window;
 pub(crate) mod windowproxy;
 pub(crate) mod worker;

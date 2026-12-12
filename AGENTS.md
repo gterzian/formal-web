@@ -169,6 +169,16 @@ before the task is considered done.
    be the result of …` — never a prose name, and a note that names such a
    step cites the same link.  That is what tells `spec.mjs verify` which
    algorithm to check the step against.
+   **Prose definitions get their wording, not a step number.**  Many spec
+   algorithms are a single sentence with no numbered steps: an IDL attribute's
+   "The `localName` getter steps are to return this's local name.", a legacy
+   attribute's "The `persisted` attribute must return the value it was
+   initialized to.", an HTML "To fire a page transition event …".  Quote that
+   wording verbatim in the body as a plain `//` comment, exactly like a step
+   comment: the exact text, code directly below it, a blank line after the
+   code.  It is not a `// Step N:` comment because the spec has no `N`.
+   `spec.mjs verify` checks that each prose definition's wording appears in the
+   body of the function that carries its anchor.
 2. **Anchor URLs** — Every function, struct, associated constant, and
    constant definition top doc comment has **only** the correct spec anchor
    URL (`<https://html.spec.whatwg.org/#...>`).  No description, no step
@@ -524,8 +534,14 @@ Frame latency benchmarking and its CodSpeed workflow are documented in
 - Use descriptive variable names throughout. Single-letter names (`s`, `st`, `wid`, `el`, `p`,
   `cs`, `at`, `ch`) are prohibited in new code and should be expanded when touching existing
   code. A variable called `state` is always clearer than `s`.
-- Name a shared mechanism for what it is, not for its first user (`job_queue`, not
+- **Name a shared mechanism for what it is, not for its first user (`job_queue`, not
   `image_job_queue`).
+- **Keep separate things separate.**  When two spec concepts are distinct,
+  their code, modules, README sections and names stay distinct; do not group
+  them under an umbrella that exists nowhere in the spec (one module or one
+  README section titled after a combination, e.g. "spins and load event
+  delays").  A mechanism gets a name of its own only when one algorithm owns
+  it, and then that name is the spec's.
 - **Name a module after the platform or capability it covers, never after the
   framework it calls.** A platform path is one module — `renderer/image/macos.rs`
   uses Image I/O and Core Graphics inside it — so a framework file (`imageio.rs`,
@@ -642,6 +658,16 @@ fact rather than an inference from the test result.  Report both.
   document" — and state behavior without justifying it by what would happen if
   the code did something else ("reporting a child id would make the embedder
   request a redraw...").
+- **The sentence's subject performs the verb.**  Never give an abstract noun
+  the action it is named for: "the trace records", "a coverage check maps",
+  "the registry decides", "the spin tells".  Underline the subject and verb;
+  when the verb is the action the subject names, the sentence has invented an
+  actor that does not exist.  Rewrite it with the actor that does perform the
+  action (the code, the handler, the process) or in the passive: "both
+  effects are recorded as one trace event", "the runner looks each file's
+  result up in the coverage map".  A false actor doubles the reader's model —
+  one action becomes an abstract thing plus a second action — so state the
+  action plainly, even if that takes the passive voice.
 
 # Logging
 
@@ -754,7 +780,22 @@ At the end of each task, run the following steps **in order**:
      plumbing, not algorithm steps).
    - Does every domain method have `// Step N:` comments quoting the
      **exact spec step text verbatim** (not an abbreviation)?  Step
-     numbering must match the spec exactly.
+     numbering must match the spec exactly.  A definition the spec writes as
+     a single sentence instead of numbered steps (a getter, a setter, a
+     "To …" algorithm) carries that sentence verbatim in the body, without a
+     step number.
+   - Run the annotation check on every changed `.rs` file — it validates
+     anchors, step comments and prose-definition wording in the lines the
+     change adds:
+
+     ```bash
+     node .agents/skills/web-standards/scripts/spec.mjs verify --changed --base <rev> <changed .rs files>
+     ```
+
+     `--base` is the revision the change is measured against (`HEAD` for
+     uncommitted work, the branch's base to review committed work); omit
+     `--changed` to check every annotation in the files.  Fix any issue it
+     reports before finishing the review.
    - Does every domain method, function, struct, and associated
      constant top doc comment have **only** the spec anchor URL
      (`<https://html.spec.whatwg.org/#...>`)?  No description, no step

@@ -67,6 +67,25 @@ pub(crate) trait WebIdlInterface<T: JsTypes + JsTypesWithRealm>: 'static {
         Self::is_global()
     }
 
+    /// The legacy factory function's identifier and length, for an interface
+    /// declared with the `[LegacyFactoryFunction]` extended attribute.
+    /// <https://webidl.spec.whatwg.org/#legacy-factory-functions>
+    fn legacy_factory_function() -> Option<(&'static str, usize)> {
+        None
+    }
+
+    /// Step 1.6 and step 1.7 of
+    /// <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>: the
+    /// legacy factory function's only constructor operation, run by the
+    /// interface that declares it.  It returns the object it creates, which
+    /// the Web IDL layer installs on the global object.
+    fn run_legacy_factory_function(
+        _args: &[T::JsValue],
+        ec: &mut dyn ExecutionContext<T>,
+    ) -> Completion<T::JsObject, T> {
+        Err(ec.new_type_error("Illegal constructor"))
+    }
+
     /// <https://webidl.spec.whatwg.org/#call-a-user-objects-operation>
     fn create_platform_object(
         _new_target: &T::JsValue,
@@ -126,6 +145,31 @@ where
     Ok(instance)
 }
 
+/// <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>
+fn run_legacy_factory_function_steps<Ty, I>(
+    args: &[Ty::JsValue],
+    new_target_or_this: Ty::JsValue,
+    ec: &mut dyn ExecutionContext<Ty>,
+) -> Completion<Ty::JsValue, Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    I: WebIdlInterface<Ty>,
+{
+    // Step 1.1: "If NewTarget is undefined, then throw a TypeError."
+    if Ty::value_is_undefined(&new_target_or_this) {
+        return Err(ec.new_type_error("Illegal constructor"));
+    }
+    // Steps 1.2-1.5: The interface declares a single constructor operation, so
+    // overload resolution selects it for every argument count.
+    // Steps 1.6-1.7: "Let object be the result of internally creating a new
+    // object implementing I... Perform the constructor steps of constructor with
+    // object as this and values as the argument values."
+    // Note: Both run in the interface's own `run_legacy_factory_function`.
+    // Steps 1.8-1.10: "Let O be object, converted to a JavaScript value... Assert:
+    // O.[[Realm]] is realm."
+    I::run_legacy_factory_function(args, ec).map(Ty::value_from_object)
+}
+
 /// <https://webidl.spec.whatwg.org/#create-an-interface-object>
 pub(crate) fn register_interface_spec<Ty, I, E>(engine: &mut E) -> Completion<(), Ty>
 where
@@ -152,6 +196,25 @@ where
     let mut def = InterfaceDefinition::<Ty>::new();
     I::define_members(&mut def);
     let proto_val = Ty::value_from_object(proto.clone());
+
+    // <https://webidl.spec.whatwg.org/#dfn-class-string>
+    // "If an object has a class string classString, then the object must, at the
+    // time it is created, have a property whose name is the %Symbol.toStringTag%
+    // symbol with PropertyDescriptor{[[Writable]]: false, [[Enumerable]]: false,
+    // [[Configurable]]: true, [[Value]]: classString}."
+    // Note: The class string of an interface prototype object is the interface's
+    // qualified name (a partial interface's supplemental members are defined on
+    // the same prototype, so the qualified name is `I::NAME`).
+    let class_string_desc = JsPropertyDescriptor {
+        value: Some(engine.value_from_string(engine.js_string_from_str(I::NAME))),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(true),
+        get: None,
+        set: None,
+    };
+    let class_string_key = engine.property_key_from_well_known_symbol("toStringTag");
+    engine.define_property_or_throw(proto.clone(), class_string_key, class_string_desc)?;
 
     super::attribute::define_regular_attributes::<Ty, E>(engine, &proto_val, &def.attributes)?;
     super::operation::define_regular_operations::<Ty, E>(engine, &proto_val, &def.operations)?;
@@ -359,6 +422,52 @@ where
             install_desc,
         )?;
     }
+
+    if let Some((identifier, length)) = I::legacy_factory_function() {
+        // <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>
+        let factory_fn = engine.create_builtin_fn_static(
+            run_legacy_factory_function_steps::<Ty, I>,
+            length as u32,
+            engine.property_key_from_str(identifier),
+            true,
+        );
+        let factory_obj = Ty::object_from_function(factory_fn);
+
+        // Step 5 of <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>: "Let
+        // proto be the interface prototype object of interface I in realm."
+        // Step 6 of <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>:
+        // "Perform ! DefinePropertyOrThrow(F, "prototype", PropertyDescriptor{
+        // [[Value]]: proto, [[Writable]]: false, [[Enumerable]]: false,
+        // [[Configurable]]: false})."
+        let factory_proto_desc = JsPropertyDescriptor {
+            value: Some(Ty::value_from_object(proto.clone())),
+            writable: Some(false),
+            get: None,
+            set: None,
+            enumerable: Some(false),
+            configurable: Some(false),
+        };
+        engine.define_property_or_throw(
+            factory_obj.clone(),
+            engine.property_key_from_str("prototype"),
+            factory_proto_desc,
+        )?;
+
+        // The legacy factory function is a property of the global object.
+        let factory_desc = JsPropertyDescriptor {
+            value: Some(Ty::value_from_object(factory_obj)),
+            writable: Some(true),
+            get: None,
+            set: None,
+            enumerable: Some(false),
+            configurable: Some(true),
+        };
+        engine.define_property_or_throw(
+            engine.global_object(),
+            engine.property_key_from_str(identifier),
+            factory_desc,
+        )?;
+    }
     Ok(())
 }
 
@@ -389,6 +498,24 @@ where
     let mut def = InterfaceDefinition::<Ty>::new();
     I::define_members(&mut def);
     let ns_val = Ty::value_from_object(ns_obj.clone());
+
+    // <https://webidl.spec.whatwg.org/#dfn-class-string>
+    // "If an object has a class string classString, then the object must, at the
+    // time it is created, have a property whose name is the %Symbol.toStringTag%
+    // symbol with PropertyDescriptor{[[Writable]]: false, [[Enumerable]]: false,
+    // [[Configurable]]: true, [[Value]]: classString}."
+    // Note: The class string of a namespace object is the namespace's identifier.
+    let class_string_desc = JsPropertyDescriptor {
+        value: Some(engine.value_from_string(engine.js_string_from_str(I::NAME))),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(true),
+        get: None,
+        set: None,
+    };
+    let class_string_key = engine.property_key_from_well_known_symbol("toStringTag");
+    engine.define_property_or_throw(ns_obj.clone(), class_string_key, class_string_desc)?;
+
     super::attribute::define_regular_attributes::<Ty, E>(engine, &ns_val, &def.attributes)?;
     super::operation::define_regular_operations::<Ty, E>(engine, &ns_val, &def.operations)?;
     let desc = JsPropertyDescriptor {

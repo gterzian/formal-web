@@ -11,7 +11,8 @@ pub(crate) use abort::{
 };
 pub use abort::{AbortController, AbortSignal};
 pub(crate) use dispatch::{
-    EventPathItem, dispatch_event, dispatch_with_path, fire_event, simple_path,
+    EventPathItem, dispatch_event, dispatch_with_path, dispatch_with_target_override, fire_event,
+    simple_path,
 };
 pub use document::Document;
 pub use dom_exception::DOMException;

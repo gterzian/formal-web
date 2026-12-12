@@ -1891,7 +1891,7 @@ mod tests {
         snapshot: AutomationSnapshot,
         screenshot: Vec<u8>,
         evaluation_result: Value,
-        last_script: Option<String>,
+        evaluated_scripts: Vec<String>,
         event_sink: Option<mpsc::Sender<CdpEvent>>,
     }
 
@@ -2167,8 +2167,8 @@ mod tests {
         );
         assert!(box_model_events.is_empty());
         assert_eq!(
-            box_model_response["error"]["message"],
-            "DOM.getBoxModel is not supported by formal-web yet"
+            box_model_response["result"]["model"]["content"],
+            json!([1.0, 2.0, 4.0, 2.0, 4.0, 6.0, 1.0, 6.0])
         );
 
         let (content_quads_response, content_quads_events) = send_cdp_request(
@@ -2180,8 +2180,8 @@ mod tests {
         );
         assert!(content_quads_events.is_empty());
         assert_eq!(
-            content_quads_response["error"]["message"],
-            "DOM.getContentQuads is not supported by formal-web yet"
+            content_quads_response["result"]["quads"],
+            json!([[1.0, 2.0, 4.0, 2.0, 4.0, 6.0, 1.0, 6.0]])
         );
 
         let (scroll_response, scroll_events) = send_cdp_request(
@@ -2237,13 +2237,13 @@ mod tests {
         );
         assert!(evaluate_events.is_empty());
         assert_eq!(evaluate_response["result"]["result"]["value"], 2);
-        assert_eq!(
+        assert!(
             state
                 .lock()
                 .expect("mock runtime mutex poisoned")
-                .last_script
-                .as_deref(),
-            Some("1 + 1")
+                .evaluated_scripts
+                .iter()
+                .any(|script| script.contains("(1 + 1)"))
         );
 
         let (screenshot_response, screenshot_events) = send_cdp_request(
@@ -2280,7 +2280,7 @@ mod tests {
             snapshot: automation_snapshot("about:blank", NavigableId::from_u128(1)),
             screenshot: vec![0_u8, 1, 2, 3],
             evaluation_result: json!(2),
-            last_script: None,
+            evaluated_scripts: Vec::new(),
             event_sink: None,
         }));
         let runtime = mock_runtime(Arc::clone(&state));
@@ -2325,7 +2325,7 @@ mod tests {
                         let _ = reply.send(Ok(()));
                     }
                     AutomationCommand::EvaluateScript { source, reply, .. } => {
-                        state.last_script = Some(source.clone());
+                        state.evaluated_scripts.push(source.clone());
                         let _ = reply.send(Ok(mock_evaluate_script_result(
                             &source,
                             &state.evaluation_result,
@@ -2334,10 +2334,17 @@ mod tests {
                     AutomationCommand::AbortNavigation { reply } => {
                         let _ = reply.send(Ok(()));
                     }
+                    AutomationCommand::Key { reply, .. }
+                    | AutomationCommand::InsertText { reply, .. }
+                    | AutomationCommand::EmitCdpEvent { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
                     AutomationCommand::SetCdpEventSink { sink, reply } => {
                         state.event_sink = sink;
                         let _ = reply.send(Ok(()));
                     }
+                    AutomationCommand::NavigationCommitted { .. }
+                    | AutomationCommand::SetWebview { .. } => {}
                 }
                 Ok(())
             },
@@ -2347,6 +2354,14 @@ mod tests {
     }
 
     fn mock_evaluate_script_result(source: &str, fallback: &Value) -> Value {
+        if source.contains("__formalWebCdpRectNode") {
+            return json!({
+                "content": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+                "padding": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+                "border": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+                "margin": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+            });
+        }
         if source.contains("__formalWebCdpQueryPaths") {
             if source.contains("\"#click-counter-button\"") {
                 return json!([[1, 3, 9]]);

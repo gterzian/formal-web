@@ -73,10 +73,18 @@ and "Spec Fidelity". This skill only supplies the spec text.
 
 `spec.mjs verify <path...>` scans Rust sources for spec URLs in doc comments
 and `// Step N:` step comments. It checks that each anchor exists and that
-each step comment matches the first words of the numbered spec step. Anchors
-defined in prose (an IDL attribute or method, a concept) have no numbered
-steps; they are only checked for existence. It exits non-zero when it finds a
-mismatch.
+each step comment matches the first words of the numbered spec step. An
+anchor defined in prose has no numbered steps: a definition that states how
+the item behaves (a getter or setter steps sentence, a "To …" algorithm, an
+attribute's "must return" sentence) must have that wording quoted in the
+function body, and `verify` reports a definition whose wording is missing. A
+concept that only declares a term or a state (no behavior sentence) is
+checked for existence only. It exits non-zero when it finds a mismatch.
+
+`--changed` reports only issues on the lines `git diff <base>` adds or
+changes, so a task is checked for what it wrote without failing on older
+annotations in the same file; `--base <rev>` sets the revision to compare
+against (default `HEAD`, or the branch's base to review committed work).
 
 A step comment of the form `// Step N of <spec-url#anchor>: …` quotes another
 algorithm's step; `verify` checks it against that anchor instead of the
