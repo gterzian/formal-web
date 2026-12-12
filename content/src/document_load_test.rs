@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::ContentProcess;
 use crate::dom::document::DocumentReadiness;
-use crate::html::document_load::Spin;
+use crate::html::spin_the_event_loop::Spin;
 
 /// One content process whose event loop this test drives by hand: a queued
 /// task runs before a command, as `run_content_message_loop` selects them.

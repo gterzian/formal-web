@@ -179,11 +179,14 @@ impl AbortSignal {
 
     /// <https://dom.spec.whatwg.org/#dom-abortsignal-aborted>
     pub(crate) fn aborted_value(&self, ec: &mut dyn ExecutionContext<Types>) -> bool {
+        // The aborted getter steps are to return true if this is aborted;
+        // otherwise false.
         self.shared.borrow(ec).aborted
     }
 
     /// <https://dom.spec.whatwg.org/#dom-abortsignal-reason>
     pub(crate) fn reason_value(&self, ec: &mut dyn ExecutionContext<Types>) -> JsValue {
+        // The reason getter steps are to return this's abort reason.
         self.shared.borrow(ec).abort_reason.clone()
     }
 
@@ -217,6 +220,8 @@ impl AbortSignal {
         algorithm: &AbortAlgorithm,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
+        // To remove an algorithm algorithm from an AbortSignal signal, remove
+        // algorithm from signal's abort algorithms.
         self.shared
             .borrow_mut(ec)
             .abort_algorithms
@@ -349,10 +354,12 @@ impl AbortController {
 
     /// <https://dom.spec.whatwg.org/#dom-abortcontroller-signal>
     pub(crate) fn signal(&self) -> AbortSignal {
+        // The signal getter steps are to return this's signal.
         self.signal.clone()
     }
 
-    /// <https://dom.spec.whatwg.org/#dom-abortcontroller-signal>
+    /// Returns the `AbortSignal`'s wrapper object, or `None` when it has no
+    /// reflector yet.
     pub(crate) fn signal_object(&self, ec: &mut dyn ExecutionContext<Types>) -> Option<JsObject> {
         self.signal.object(ec)
     }

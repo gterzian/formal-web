@@ -24,7 +24,7 @@ pub mod webidl;
 
 use crate::dom::document::DocumentReadiness;
 use crate::dom::{EventTargetAccess, dispatch_with_path, fire_event, simple_path};
-use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder, Spin, SpinEvent};
+use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};
 use crate::html::document_providers::{
     AssetRequest, DocumentProviders, IframeMutationSteps, PaintDirty,
     PendingEmbedOnlyAttributeChange, PendingIframeSteps, install_resource,
@@ -34,6 +34,7 @@ use crate::html::event_loop::{EventLoopTaskSources, Task, TaskQueue};
 use crate::html::images_processing_model::{
     self, ImageAttributes, ImageFetchOutcome, ImageRegistry,
 };
+use crate::html::spin_the_event_loop::{Spin, SpinEvent};
 use crate::html::timers::MapOfActiveTimers;
 use crate::html::timers::TimerRealm;
 use crate::html::ui_events::{dispatch_trusted_click_event, dispatch_ui_event};
@@ -282,8 +283,8 @@ enum DeferredScriptState {
 /// document has finished parsing
 /// (<https://html.spec.whatwg.org/#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing>).
 struct DeferredScript {
-    /// Identifies the script for its fetch and its load event delay holder, so
-    /// neither is confused when an executed script leaves the head of the list.
+    /// Identifies the script for its fetch and its load event delay holder,
+    /// which outlive its place at the head of the list.
     script_id: u64,
     state: DeferredScriptState,
     /// Whether the parser must execute this script before it passes the
@@ -627,8 +628,8 @@ pub(crate) struct ContentProcess {
     active_timers: Rc<RefCell<MapOfActiveTimers>>,
     /// <https://html.spec.whatwg.org/#task-queue>
     task_queue: TaskQueue,
-    /// The spins registered by algorithms that are waiting for their goal, in
-    /// registration order.  Every access is on this content main thread.
+    /// The event-loop spins registered while an algorithm waits for its goal,
+    /// in registration order.  Every access is on this content main thread.
     /// <https://html.spec.whatwg.org/#spin-the-event-loop>
     pending_spins: Vec<Spin>,
     /// The URL schemes the embedder serves itself, received in
@@ -840,10 +841,7 @@ impl ContentProcess {
             top_level_traversable: top_level_traversable_id,
             origin,
         };
-        let load_state = Rc::new(RefCell::new(DocumentLoadState::new(
-            document_id,
-            self.trace_sender.clone(),
-        )));
+        let load_state = Rc::new(RefCell::new(DocumentLoadState::new()));
         let providers = Rc::new(DocumentProviders::new(
             document_id,
             traversable_id,
@@ -1117,7 +1115,6 @@ impl ContentProcess {
             self.run_unblocked_async_scripts(document_id);
             return;
         }
-        verification::tla_log!(self.tla_tracer, "ScriptReady", document_id, script_id);
         self.settle_deferred_script_fetch(document_id, script_id);
     }
 
@@ -1177,18 +1174,12 @@ impl ContentProcess {
                 .async_scripts
                 .retain(|script| script.script_id != script_id);
         }
-        verification::tla_log!(
-            self.tla_tracer,
-            "AsyncScriptExecuted",
-            document_id,
-            script_id
-        );
         self.notify_spins(SpinEvent::ScriptReady { document_id });
     }
 
-    /// A deferred script's fetch settled, whether it succeeded or failed: its
-    /// delay on the load event ends and the document's spins are told the head
-    /// script may be ready to be parser-executed.
+    /// A deferred script's fetch settled, whether it succeeded or failed: the
+    /// script's load event delay ends and the document's spins are notified
+    /// that the head script may be ready to be parser-executed.
     fn settle_deferred_script_fetch(&mut self, document_id: DocumentId, script_id: u64) {
         self.release_the_load_event(document_id, LoadEventDelayHolder::Script { script_id });
         self.notify_spins(SpinEvent::ScriptReady { document_id });
@@ -1283,10 +1274,7 @@ impl ContentProcess {
                     page_showing: false,
                     deferred_scripts: Vec::new(),
                     async_scripts: Vec::new(),
-                    load_state: Rc::new(RefCell::new(DocumentLoadState::new(
-                        document_id,
-                        self.trace_sender.clone(),
-                    ))),
+                    load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                     ready_for_post_load_tasks: false,
                     navigable_container_states: HashMap::new(),
                     viewport_offset_x: 0.0,
@@ -1318,7 +1306,7 @@ impl ContentProcess {
         // Note: html5ever finished the parse, so no insertion point exists.
         // Step 4: Update the current document readiness to "interactive".
         self.update_the_current_document_readiness(document_id, DocumentReadiness::Interactive)?;
-        verification::tla_log!(self.tla_tracer, "StopParsing", document_id);
+        verification::tla_log!(self.tla_tracer, "ParsingDone", document_id);
         // Step 5: Repeatedly pop the current node off the stack of open elements
         // until it is empty.
         // Note: html5ever finished the stack of open elements at the end of the
@@ -1384,12 +1372,6 @@ impl ContentProcess {
         if let Some(content_document) = self.documents.get_mut(&document_id) {
             content_document.deferred_scripts.remove(0);
         }
-        verification::tla_log!(
-            self.tla_tracer,
-            "ExecuteDeferredScript",
-            document_id,
-            script_id
-        );
         // The deferred script may have been the last parser-blocking script
         // before an async script's fetch completed.
         self.run_unblocked_async_scripts(document_id);
@@ -1431,6 +1413,7 @@ impl ContentProcess {
 
     /// <https://html.spec.whatwg.org/#the-end>
     fn resume_load_event_delays(&mut self, document_id: DocumentId) -> Result<(), String> {
+        verification::tla_log!(self.tla_tracer, "NothingDelaysLoad", document_id);
         // Step 11: Queue a global task on the DOM manipulation task source given the
         // Document's relevant global object to run the following steps:
         // Note: `CompleteLoad` runs steps 11.1-11.13.
@@ -1471,7 +1454,7 @@ impl ContentProcess {
         })
         .and_then(|outcome| outcome)
         .map_err(|error| format!("failed to fire DOMContentLoaded: {error:?}"))?;
-        verification::tla_log!(self.tla_tracer, "FireDomContentLoaded", document_id);
+        verification::tla_log!(self.tla_tracer, "DomContentLoaded", document_id);
         // Step 8.3: Set the Document's load timing info's DOM content loaded event
         // end time to the current high resolution time given the Document's
         // relevant global object.
@@ -1615,7 +1598,7 @@ impl ContentProcess {
         crate::html::fire_deferred_iframe_load_events(self, document_id)?;
         // Step 11.13: Queue the navigation timing entry for the Document.
         // TODO: Navigation timing is not implemented.
-        verification::tla_log!(self.tla_tracer, "FireLoad", document_id);
+        verification::tla_log!(self.tla_tracer, "DocumentLoad", document_id);
         log_render_state_debug(format!(
             "finalize document load document={} traversable={} url={}",
             document_id, traversable_id, finalize_url,
@@ -1658,12 +1641,6 @@ impl ContentProcess {
         if let Err(error) = self.perform_microtask_checkpoint() {
             error!("microtask checkpoint at a spin failed: {error}");
         }
-        verification::tla_log!(
-            self.tla_tracer,
-            "SpinStarted",
-            spin.document_id(),
-            spin.kind()
-        );
         if self.spin_goal_met(spin) {
             self.task_queue.queue_a_task(Task::ResumeSpin(spin));
             return;
@@ -1703,28 +1680,7 @@ impl ContentProcess {
         let Some(content_document) = self.documents.get(&spin.document_id()) else {
             return false;
         };
-        match spin {
-            Spin::ExecuteDeferredScripts { .. } => {
-                let head_is_ready =
-                    content_document
-                        .deferred_scripts
-                        .first()
-                        .is_some_and(|script| {
-                            !matches!(script.state, DeferredScriptState::ExternalPending { .. })
-                        });
-                head_is_ready
-                    && !content_document
-                        .load_state
-                        .borrow()
-                        .has_script_blocking_style_sheet()
-            }
-            // Note: The list of scripts that will execute in order as soon as
-            // possible is not modeled.
-            Spin::AsyncScripts { .. } => content_document.async_scripts.is_empty(),
-            Spin::LoadEventDelays { .. } => {
-                !content_document.load_state.borrow().has_load_event_delay()
-            }
-        }
+        spin.goal_met(content_document)
     }
 
     fn resume_spin(&mut self, spin: Spin) -> Result<(), String> {
@@ -1732,7 +1688,6 @@ impl ContentProcess {
         if !self.documents.contains_key(&document_id) {
             return Ok(());
         }
-        verification::tla_log!(self.tla_tracer, "SpinResumed", document_id, spin.kind());
         match spin {
             Spin::ExecuteDeferredScripts { document_id } => {
                 self.resume_execute_the_deferred_scripts(document_id)
@@ -1756,28 +1711,6 @@ impl ContentProcess {
             });
         if released {
             self.notify_spins(SpinEvent::LoadEventDelayReleased { document_id });
-        }
-    }
-
-    /// Records a document's initial list of scripts that will execute when the
-    /// document has finished parsing for the Navigation trace: each script is
-    /// listed, and an inline script is already ready to be parser-executed.
-    fn trace_deferred_scripts(&mut self, document_id: DocumentId, scripts: &[DeferredScript]) {
-        for script in scripts {
-            verification::tla_log!(
-                self.tla_tracer,
-                "DeferredScriptListed",
-                document_id,
-                script.script_id
-            );
-            if matches!(script.state, DeferredScriptState::Inline { .. }) {
-                verification::tla_log!(
-                    self.tla_tracer,
-                    "ScriptReady",
-                    document_id,
-                    script.script_id
-                );
-            }
         }
     }
 
@@ -1878,10 +1811,7 @@ impl ContentProcess {
                 page_showing: false,
                 deferred_scripts: Vec::new(),
                 async_scripts: Vec::new(),
-                load_state: Rc::new(RefCell::new(DocumentLoadState::new(
-                    document_id,
-                    self.trace_sender.clone(),
-                ))),
+                load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                 ready_for_post_load_tasks: false,
                 navigable_container_states: HashMap::new(),
                 viewport_offset_x: viewport_state
@@ -2257,15 +2187,6 @@ impl ContentProcess {
         } else {
             (Vec::new(), Vec::new())
         };
-        self.trace_deferred_scripts(document_id, &deferred_scripts);
-        for script in &async_scripts {
-            verification::tla_log!(
-                self.tla_tracer,
-                "AsyncScriptListed",
-                document_id,
-                script.script_id
-            );
-        }
         let load_state_for_document = providers.load_state();
 
         self.documents.insert(
@@ -4070,7 +3991,7 @@ impl ContentProcess {
 
     /// A script-blocking style sheet's fetch settled, whether it loaded or
     /// failed: it leaves the document's set, releases its load event delay, and
-    /// the document's spins are told both changed.
+    /// the document's spins are notified of both changes.
     /// <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
     fn settle_script_blocking_style_sheet(&mut self, document_id: DocumentId, request_id: usize) {
         let holder = LoadEventDelayHolder::StyleSheet { request_id };

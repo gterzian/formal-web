@@ -92,9 +92,9 @@ similar-origin window agent` resolved for the destination origin.
 `navigate` handles each navigation independently and a newer one replaces the
 navigable's ongoing navigation ([`navigate`](https://html.spec.whatwg.org/#navigate)
 step 21), which leaves the earlier navigation to be abandoned at its next
-check.  The three points where the code discovers that — after the beforeunload
-check, when the fetch completes, and when a finalization arrives for a
-superseded continuation — trace `AbandonNavigation` (see
+check.  The code finds it at three points, each tracing `AbandonNavigation`:
+after the beforeunload check, when the fetch completes, and when a
+finalization arrives for a superseded continuation (see
 `verification/README.md`, "Navigation scope").
 
 Beforeunload is dispatched to the navigable's document as the user agent tracks

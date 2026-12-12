@@ -119,28 +119,33 @@ Remaining gaps:
 - Iframe lazy loading (`loading=lazy`) is not implemented: `process the iframe
   attributes` runs its "navigate" steps immediately.
 
-## Document load: spins and load event delays
+## Spins
 
-`document_load.rs` owns the state the document load lifecycle shares between
-the content process and the document's hooks: a document's script-blocking
-style sheets and load event delays (`DocumentLoadState`), the
-`LoadEventDelayHolder` naming each delay, and the `Spin` the event loop waits
-on for "the end" steps 7, 9 and 10.  The pending spins live on
-`ContentProcess`; each resumes through `Task::ResumeSpin`, whose arm calls the
-continuation method named after the algorithm and step it resumes after.
+`spin_the_event_loop.rs` owns `Spin`, the goal an algorithm waits on at "spin
+the event
+loop", and `SpinEvent`, the change a spin can wake on.  The pending spins
+live on `ContentProcess`, and each resumes through `Task::ResumeSpin`, whose
+arm calls the continuation method named after the step it resumes after.
+
+- A spin resumes only when an event says its goal may now hold, so a goal
+  that can regress needs an event for each regression.
+
+## Load event delays
+
+`document_load.rs` owns a document's script-blocking style sheets and load
+event delays (`DocumentLoadState`) and the `LoadEventDelayHolder` naming each
+delay.  "The end" steps 7 and 10 read those sets, and the document's own
+hooks add to and release them.
 
 When adding a load event delay:
 
 - Add the holder where the fetch starts and release it on **every** path that
   ends the fetch.  Release is a no-op when the holder is absent, so an abort
   path and a completion path can both release without coordinating.
-- A hook runs while blitz holds the document (and the realm), so it records
-  the release in the shared `DocumentLoadState` itself and notifies the
-  process with `Command::LoadEventDelayReleased`; the process-side release is
-  `ContentProcess::release_the_load_event`, which calls `notify_spins`.
-- The goal must be a monotone read of the document's state: a spin resumes
-  only when an event says its goal may now hold, so a goal that can regress
-  needs an event for each regression.
+- A hook runs while blitz holds the document (and the realm), so it releases
+  the delay in the shared `DocumentLoadState` itself and sends
+  `Command::LoadEventDelayReleased`; the process-side release is
+  `ContentProcess::release_the_load_event`.
 
 An image's delay is released from the element task that reports the response
 (`run_image_event`), not when the response is processed, so the element's own

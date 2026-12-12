@@ -30,8 +30,7 @@ Base == INSTANCE Navigation WITH
     SiteIDs <- TraceSiteIDs,
     OriginIDs <- TraceOriginIDs,
     DocIDs <- TraceDocIDs,
-    HolderIDs <- TraceHolderIDs,
-    ScriptIDs <- TraceScriptIDs,
+    MaxNavigationsPerNavigable <- 16,
     NONE <- NONE,
     navigables <- navigables,
     navigations <- navigations,
@@ -146,88 +145,32 @@ ContentCompleteNavigableCreationTrace ==
                     navigationStartQueue, nav_group, nav_opener, group_contexts,
                     group_cluster, cluster_site, cluster_group, documents>>
 
-DeferredScriptListedTrace ==
+ParsingDoneTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "DeferredScriptListed"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!DeferredScriptListed(EventArg(1), EventArg(2))
-    /\ Advance
-
-ScriptReadyTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ScriptReady"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!ScriptReady(EventArg(1), EventArg(2))
-    /\ Advance
-
-StyleSheetBlockingTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "StyleSheetBlocking"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!StyleSheetBlocking(EventArg(1), EventArg(2))
-    /\ Advance
-
-StyleSheetSettledTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "StyleSheetSettled"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!StyleSheetSettled(EventArg(1), EventArg(2))
-    /\ Advance
-
-DelayTheLoadEventTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "DelayTheLoadEvent"
-    /\ Len(CurrentArgs) = 3
-    /\ Base!DelayTheLoadEvent(EventArg(1), EventArg(2), EventArg(3))
-    /\ Advance
-
-ReleaseLoadEventDelayTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ReleaseLoadEventDelay"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!ReleaseLoadEventDelay(EventArg(1), EventArg(2))
-    /\ Advance
-
-StopParsingTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "StopParsing"
+    /\ CurrentEvent = "ParsingDone"
     /\ Len(CurrentArgs) = 1
-    /\ Base!StopParsing(EventArg(1))
+    /\ Base!ParsingDone(EventArg(1))
     /\ Advance
 
-SpinStartedTrace ==
+DomContentLoadedTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "SpinStarted"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!SpinStarted(EventArg(1), EventArg(2))
-    /\ Advance
-
-SpinResumedTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "SpinResumed"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!SpinResumed(EventArg(1), EventArg(2))
-    /\ Advance
-
-ExecuteDeferredScriptTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ExecuteDeferredScript"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!ExecuteDeferredScript(EventArg(1), EventArg(2))
-    /\ Advance
-
-FireDomContentLoadedTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "FireDomContentLoaded"
+    /\ CurrentEvent = "DomContentLoaded"
     /\ Len(CurrentArgs) = 1
-    /\ Base!FireDomContentLoaded(EventArg(1))
+    /\ Base!DomContentLoaded(EventArg(1))
     /\ Advance
 
-FireLoadTrace ==
+NothingDelaysLoadTrace ==
     /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "FireLoad"
+    /\ CurrentEvent = "NothingDelaysLoad"
     /\ Len(CurrentArgs) = 1
-    /\ Base!FireLoad(EventArg(1))
+    /\ Base!NothingDelaysLoad(EventArg(1))
+    /\ Advance
+
+DocumentLoadTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DocumentLoad"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!DocumentLoad(EventArg(1))
     /\ Advance
 
 FinalizeCrossDocumentNavigationTrace ==
@@ -323,18 +266,10 @@ Next ==
     \/ StepsToFireBeforeUnloadTrace
     \/ CheckIfUnloadingIsCanceledTrace
     \/ AbandonNavigationTrace
-    \/ DeferredScriptListedTrace
-    \/ ScriptReadyTrace
-    \/ StyleSheetBlockingTrace
-    \/ StyleSheetSettledTrace
-    \/ DelayTheLoadEventTrace
-    \/ ReleaseLoadEventDelayTrace
-    \/ StopParsingTrace
-    \/ SpinStartedTrace
-    \/ SpinResumedTrace
-    \/ ExecuteDeferredScriptTrace
-    \/ FireDomContentLoadedTrace
-    \/ FireLoadTrace
+    \/ ParsingDoneTrace
+    \/ DomContentLoadedTrace
+    \/ NothingDelaysLoadTrace
+    \/ DocumentLoadTrace
     \/ FinalizeCrossDocumentNavigationTrace
     \/ Done
 
@@ -342,13 +277,7 @@ TypeOK == Base!TypeOK
 
 FinalizedImpliesAllApproved == Base!FinalizedImpliesAllApproved
 
-ScriptsExecuteInListOrder == Base!ScriptsExecuteInListOrder
-
-DomContentLoadedAfterScripts == Base!DomContentLoadedAfterScripts
-
 LoadAfterDomContentLoaded == Base!LoadAfterDomContentLoaded
-
-CompleteDocumentsHaveNoSpins == Base!CompleteDocumentsHaveNoSpins
 
 TraceAccepted == trace_index = TraceLength + 1
 

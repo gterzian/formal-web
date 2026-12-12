@@ -47,6 +47,7 @@ impl PageTransitionEvent {
 
     /// <https://html.spec.whatwg.org/#dom-pagetransitionevent-persisted>
     pub(crate) fn persisted(&self) -> bool {
+        // The persisted attribute must return the value it was initialized to.
         self.persisted
     }
 }

@@ -11,7 +11,7 @@ use ipc_messages::content::{
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::error;
 
-use crate::html::document_load::Spin;
+use crate::html::spin_the_event_loop::Spin;
 use crate::html::structured_data::safe_passing_of_structured_data::SerializeWithTransferResult;
 
 use super::timers::{MapOfActiveTimers, TimerRealm};
@@ -155,7 +155,6 @@ pub(crate) enum Task {
 /// A task and the time it was queued, so the event loop can order a due timer
 /// task (whose time is its expiry) against the tasks already queued.
 pub(crate) type QueuedTask = (Instant, Task);
-
 /// <https://html.spec.whatwg.org/#task-queue>
 /// Note: This one queue is shared by every task source: the handle the event
 /// loop waits on and the handles global scopes hold through
@@ -183,8 +182,8 @@ impl TaskQueue {
         // object set are not tracked.
         // Step 8: "Let queue be the task queue to which source is associated on event loop."
         // Step 9: "Append task to queue."
-        // Note: The enqueue time is recorded so a timer task, queued at its
-        // expiry, is ordered against the tasks queued before and after it.
+        // Note: The enqueue time orders a timer task (queued at its expiry)
+        // against the tasks queued before and after it.
         if let Err(error) = self.sender.send((Instant::now(), task)) {
             error!("failed to queue a task on the event loop: {error}");
         }

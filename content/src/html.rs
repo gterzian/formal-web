@@ -40,6 +40,7 @@ pub(crate) mod messageport;
 mod navigator;
 pub(crate) mod page_transition_event;
 pub(crate) mod sandboxing;
+pub(crate) mod spin_the_event_loop;
 pub(crate) mod structured_data;
 pub(crate) mod timers;
 pub(crate) mod ui_events;
@@ -116,7 +117,7 @@ pub(crate) type NewRealmDocument = (
 /// The document <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
 /// creates in this process, and the realm it runs in.
 pub(crate) struct CreatedDocument {
-    /// <https://html.spec.whatwg.org/#concept-document>
+    /// <https://html.spec.whatwg.org/#document>
     pub(crate) document_id: DocumentId,
     pub(crate) realm: NewRealmDocument,
 }

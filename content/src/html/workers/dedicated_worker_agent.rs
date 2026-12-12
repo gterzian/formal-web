@@ -307,7 +307,8 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // Note: The realm is built on this thread with a fresh engine (its own
     // JS heap), and `new_worker_in_realm` creates the worker environment
     // settings object with the worker's own task sources.
-    // Step 10: (shared-worker fields) — Not applicable: is shared is false.
+    // Step 10: If is shared is true:
+    // Note: Those fields are shared-worker fields; is shared is false.
     // Step 11: Let destination be "sharedworker" if is shared is true, and
     //          "worker" otherwise.
     // Note: destination is "worker"; the fetch request sent to the net

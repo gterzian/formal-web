@@ -105,6 +105,7 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-id>
     pub(crate) fn id(&self) -> String {
+        // The id attribute must reflect "id".
         let document = self.node.document.borrow();
         document
             .get_node(self.node.node_id)
@@ -115,16 +116,20 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-classname>
     pub(crate) fn class_name(&self) -> String {
+        // The className attribute must reflect "class".
         self.get_attribute("class").unwrap_or_default()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-classname>
     pub(crate) fn set_class_name(&self, value: &str) {
+        // The className attribute must reflect "class".
         self.set_attribute("class", value);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-tagname>
     pub(crate) fn tag_name(&self) -> String {
+        // The tagName getter steps are to return this's HTML-uppercased
+        // qualified name.
         let document = self.node.document.borrow();
         document
             .get_node(self.node.node_id)
@@ -135,6 +140,7 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-localname>
     pub(crate) fn local_name(&self) -> String {
+        // The localName getter steps are to return this's local name.
         let document = self.node.document.borrow();
         document
             .get_node(self.node.node_id)
@@ -145,6 +151,7 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-namespaceuri>
     pub(crate) fn namespace_uri(&self) -> Option<String> {
+        // The namespaceURI getter steps are to return this's namespace.
         let document = self.node.document.borrow();
         let namespace = document
             .get_node(self.node.node_id)
@@ -158,6 +165,8 @@ impl Element {
 
     /// <https://html.spec.whatwg.org/#dom-element-innerhtml>
     pub(crate) fn inner_html(&self) -> String {
+        // Element's innerHTML getter steps are to return the result of running
+        // fragment serializing algorithm steps with this and true.
         let document = self.node.document.borrow();
         document
             .get_node(self.node.node_id)
@@ -227,6 +236,9 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselector>
     pub(crate) fn query_selector(&self, selectors: &str) -> Result<Option<NodeId>, String> {
+        // The querySelector(selectors) method steps are to return the first
+        // result of running scope-match a selectors string selectors against
+        // this, if the result is not an empty list; otherwise null.
         let document = self.node.document.borrow();
         let selector_list = document
             .try_parse_selector_list(selectors)
@@ -240,6 +252,9 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall>
     pub(crate) fn query_selector_all(&self, selectors: &str) -> Result<Vec<NodeId>, String> {
+        // The querySelectorAll(selectors) method steps are to return the static
+        // result of running scope-match a selectors string selectors against
+        // this.
         let document = self.node.document.borrow();
         let selector_list = document
             .try_parse_selector_list(selectors)
@@ -480,6 +495,8 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
     pub(crate) fn remove_attribute(&self, qualified_name: &str) {
+        // The removeAttribute(qualifiedName) method steps are to remove an
+        // attribute given qualifiedName and this, and then return undefined.
         let normalized_name = self.normalized_attribute_qualified_name(qualified_name);
         let name = {
             let document = self.node.document.borrow();

@@ -424,10 +424,7 @@ fn create_a_new_child_navigable(
                     page_showing: false,
                     deferred_scripts: Vec::new(),
                     async_scripts: Vec::new(),
-                    load_state: Rc::new(RefCell::new(DocumentLoadState::new(
-                        new_document_id,
-                        process.trace_sender.clone(),
-                    ))),
+                    load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                     ready_for_post_load_tasks: false,
                     navigable_container_states: HashMap::new(),
                     viewport_offset_x: 0.0,
@@ -626,8 +623,8 @@ pub(crate) fn run_iframe_load_event_steps_for_traversable(
 
     // Only the window between "the end" step 7 and step 11 defers the child's
     // load event: that is when the parent's deferred scripts have yet to run.
-    // A document that never reaches step 7 (an initial about:blank) reports its
-    // child's load event at once.
+    // For a document that never reaches step 7 (an initial about:blank), the
+    // child's load event fires at once.
     let parent_not_loaded = process
         .documents
         .get(&parent_document_id)

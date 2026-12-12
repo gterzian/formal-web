@@ -20,7 +20,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
-| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and the document load lifecycle's content events | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and each document's load lifecycle |
+| `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and content `ParsingDone`/`DomContentLoaded`/`NothingDelaysLoad`/`DocumentLoad` for the document load lifecycle | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and the asynchronous points of each document's load lifecycle |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
@@ -119,40 +119,28 @@ validation.  The verification pages create same-origin children only.
 
 ### Document load scope
 
-`Navigation` also models each document's load lifecycle, from the moment the
-user agent places a navigation response on a navigable to
-`finalize a cross-document navigation`.  One action per algorithm step, each
-guarded by the state the code reaches it from:
+`Navigation` models each document's load lifecycle from the moment the user
+agent places a navigation response on a navigable to
+`finalize a cross-document navigation`.  It models the asynchronous points,
+not each step of the code:
 
-| Action | Spec algorithm |
+| Action | Async point |
 |---|---|
-| `DeferredScriptListed` | `prepare the script element`, which appends to the list of scripts that will execute when the document has finished parsing |
-| `ScriptReady` | a script's `ready to be parser-executed` flag |
-| `AsyncScriptListed` / `AsyncScriptExecuted` | `set of scripts that will execute as soon as possible`: a parsed `async` script joins it, and an executed one leaves it |
-| `StyleSheetBlocking` / `StyleSheetSettled` | `has a style sheet that is blocking scripts` |
-| `DelayTheLoadEvent` / `ReleaseLoadEventDelay` | `delay the load event` |
-| `StopParsing` | `the end` steps 3 to 6 |
-| `SpinStarted` / `SpinResumed` | `spin the event loop`: the spin is registered, then resumed once its goal holds |
-| `ExecuteDeferredScript` | `execute the deferred scripts` steps 1.2 and 1.3 |
-| `FireDomContentLoaded` | `the end` step 8 |
-| `FireLoad` | `the end` step 11 |
-| `FinalizeCrossDocumentNavigation` | `finalize a cross-document navigation` |
+| `ParsingDone` | parsing stops and `the end` starts; a parse-time fetch may leave the load event delayed |
+| `DomContentLoaded` | the task `the end` step 8 queues fires `DOMContentLoaded` |
+| `NothingDelaysLoad` | the spins of steps 9 and 10 end: no script can run later and nothing delays the load event any more |
+| `DocumentLoad` | the task step 11 queues fires `load`, after the `DOMContentLoaded` task it shares a queue with |
+
+`DocumentLoad` requires `DomContentLoaded` and no load event delay, so the
+model checks that `load` never precedes `DOMContentLoaded`;
+`InteractiveDocumentCompletes` is the liveness property: a document that
+stopped parsing and fired `DOMContentLoaded` eventually completes.
 
 `AttemptToPopulateTheHistoryEntrysDocument` records the destination document
 itself (it places the document on the navigable, in phase `parsing`).  The
 model's `FinalizeCrossDocumentNavigation` requires the document to be
 `complete`: the user agent finalizes after the content process reported the
 load, which is the order the code runs.
-
-Each spin kind's goal is a predicate over the document's state (the head
-script's readiness and the absence of a script-blocking style sheet; the set
-of scripts that will execute as soon as possible empty — the in-order list is
-not modeled; no load event delay).  A spin that is registered with
-its goal already met still traces `SpinStarted` and resumes through its queued
-task, so the trace's `SpinStarted`/`SpinResumed` pairs always balance.
-
-A document not yet created holds the default record, so per-document state
-stays a total function over `DocIDs`.
 
 ### Actions and their spec algorithms
 
@@ -317,19 +305,15 @@ action, and is deferred.
   reason the spec exists. The model's definitions, action names, and invariants
   are the documentation — explanatory paragraphs about the modeled system live in
   this README and the owning feature's README, not in the spec.
-- **Every base model is a capped instance.**  The configuration's constant sets
-  are the cap: keep each universe small enough that TLC finishes the complete
-  state graph, including every `PROPERTIES` temporal formula, in seconds.  A
-  graph in the millions of states is not more thorough — it is a check nobody
-  waits for.  Unbounded input is the trace consumer's job, since its universes
-  come from the recording.  When one model multiplies two features' state
-  spaces (navigation and the document load lifecycle), give each its own
-  config: `Navigation.cfg` checks the navigation invariants with the document
-  universes empty, `NavigationConcurrent.cfg` checks them with two navigation
-  ids and two navigables so concurrent navigations are explored (one group,
-  cluster, site and origin keep that graph small), and
-  `NavigationDocumentLoad.cfg` checks the document invariants and liveness on
-  one navigable and one document.
+- **Every base model is a capped instance, one config per spec.**  Keep every
+  constant universe at **two or more ids** — a one-id universe hides the
+  ordering and aliasing the model exists to check — and cap the graph by
+  removing re-entrancy instead of shrinking a universe: `Navigation.cfg`
+  gives a navigable one navigation (`MaxNavigationsPerNavigable`) and retires
+  a destroyed navigable's id, so creation and destruction cannot repeat.  The
+  trace consumer's config takes its universes from the recording and allows
+  the navigations the recording contains.  Unbounded input is the trace
+  consumer's job.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 

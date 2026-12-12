@@ -194,8 +194,8 @@ pub(crate) struct DocumentProviders {
     embedder_schemes: Rc<HashSet<String>>,
     image_registry: Rc<RefCell<ImageRegistry>>,
     /// The document's script-blocking style sheets and load event delays,
-    /// which the hooks add to and release; shared with the `ContentDocument`,
-    /// which owns them for "the end" steps 7 and 10
+    /// which the hooks modify; shared with the `ContentDocument`, which owns
+    /// them for "the end" steps 7 and 10
     /// (<https://html.spec.whatwg.org/#the-end>).
     load_state: Rc<RefCell<DocumentLoadState>>,
     /// The realm's microtask queue, so DOM hooks that run without an
@@ -283,8 +283,8 @@ impl DocumentProviders {
     }
 
     /// Releases a load event delay from a hook, which cannot reach the content
-    /// process: the release is recorded here and the process notifies the
-    /// document's spins through a command of its own.
+    /// process: the hook removes it from the shared state and sends a command
+    /// so the process can wake the document's spins.
     /// <https://html.spec.whatwg.org/#delay-the-load-event>
     fn release_the_load_event_delay(&self, holder: LoadEventDelayHolder) {
         if !self.load_state.borrow_mut().release_the_load_event(holder) {

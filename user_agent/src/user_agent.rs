@@ -375,7 +375,7 @@ pub struct SessionHistoryEntry {
     pub step: usize,
     /// reference to <https://dom.spec.whatwg.org/#concept-document>
     pub document_id: DocumentId,
-    /// <https://html.spec.whatwg.org/multipage/#session-history-entry-url>
+    /// <https://html.spec.whatwg.org/multipage/#she-url>
     pub url: String,
 }
 
@@ -661,7 +661,7 @@ pub struct PendingBeforeUnloadNavigation {
     /// Whether any descendant beforeunload handler canceled the navigation.
     pub canceled: bool,
     /// The `srcdoc` body of an
-    /// <https://html.spec.whatwg.org/multipage/#navigate-to-the-srcdoc-resource>.
+    /// <https://html.spec.whatwg.org/multipage/#create-navigation-params-from-a-srcdoc-resource>.
     pub srcdoc_html: Option<String>,
     /// <https://html.spec.whatwg.org/multipage/#navigation-params-origin>
     /// The origin of the document initiating the navigation, which the
@@ -1229,8 +1229,8 @@ impl UserAgent {
             .map_err(|error| format!("failed to send navigate command: {error}"))
     }
 
-    /// queuing DOM event dispatch on the traversable's owning
-    /// <https://html.spec.whatwg.org/multipage/#event-loop>.
+    /// Queues DOM event dispatch on the traversable's owning event loop
+    /// (<https://html.spec.whatwg.org/multipage/#event-loop>).
     pub fn dispatch_event_for(
         &self,
         traversable_id: NavigableId,
@@ -5062,8 +5062,8 @@ impl UserAgentWorker {
         self.state.focused_frame_id.insert(root_webview_id, None);
     }
 
-    /// queuing DOM event dispatch on the traversable's owning
-    /// <https://html.spec.whatwg.org/multipage/#event-loop>.
+    /// Queues DOM event dispatch on the traversable's owning event loop
+    /// (<https://html.spec.whatwg.org/multipage/#event-loop>).
     fn handle_send_ui_event(
         &mut self,
         webview_id: WebviewId,
