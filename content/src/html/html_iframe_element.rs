@@ -17,13 +17,14 @@ use url::Url;
 
 use crate::{
     ContentDocument, ContentProcess, NavigableContainerState,
+    dom::document::DocumentReadiness,
     dom::event::EventTargetAccess,
     dom::fire_event,
     html::BrowsingContextCreation,
     html::HTMLElement,
     html::SandboxingFlagSet,
     html::create_a_new_browsing_context_and_document,
-    html::document_load::{DocumentLoadState, DocumentReadiness},
+    html::document_load::DocumentLoadState,
     html::document_providers::PaintDirty,
     html::navigate,
     html::sandboxing::{determine_the_creation_sandboxing_flags, parse_a_sandboxing_directive},
@@ -180,10 +181,10 @@ pub(crate) fn matches_about_blank(url: &Url) -> bool {
     // Step 1: "A URL matches about:blank if its scheme is "about", its path
     //          contains a single string "blank", its username and password are
     //          the empty string, and its host is null."
+    // Note: about:blank is a cannot-be-a-base URL, so its path is read with
+    // `path()`; `path_segments()` returns `None` for it.
     url.scheme() == "about"
-        && url.path_segments().is_some_and(|mut segments| {
-            segments.next() == Some("blank") && segments.next().is_none()
-        })
+        && url.path() == "blank"
         && url.username().is_empty()
         && url.password().is_none()
         && url.host().is_none()
@@ -420,8 +421,9 @@ fn create_a_new_child_navigable(
                     settings,
                     providers: None,
                     finalize_url: String::new(),
-                    readiness: DocumentReadiness::Loading,
+                    page_showing: false,
                     deferred_scripts: Vec::new(),
+                    async_scripts: Vec::new(),
                     load_state: Rc::new(RefCell::new(DocumentLoadState::new(
                         new_document_id,
                         process.trace_sender.clone(),
@@ -577,7 +579,7 @@ fn run_iframe_load_event_steps(
             msg
         })?;
 
-    fire_event(ec, &event_target, "load", false, time_millis, false)
+    fire_event(ec, &event_target, "load", false, time_millis, None)
         .map_err(|error| format!("fire_event failed: {error:?}"))?;
 
     // Step 7: "Unset childDocument's iframe load in progress flag."
@@ -629,7 +631,10 @@ pub(crate) fn run_iframe_load_event_steps_for_traversable(
     let parent_not_loaded = process
         .documents
         .get(&parent_document_id)
-        .map(|document| document.readiness == DocumentReadiness::Interactive)
+        .map(|document| {
+            document.settings.document.current_document_readiness.get()
+                == DocumentReadiness::Interactive
+        })
         .unwrap_or(false);
     if parent_not_loaded {
         if let Some(content_document) = process.documents.get_mut(&parent_document_id)

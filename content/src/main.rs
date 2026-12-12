@@ -22,10 +22,9 @@ pub mod ui_events;
 pub mod wasm;
 pub mod webidl;
 
+use crate::dom::document::DocumentReadiness;
 use crate::dom::{EventTargetAccess, dispatch_with_path, fire_event, simple_path};
-use crate::html::document_load::{
-    DocumentLoadState, DocumentReadiness, LoadEventDelayHolder, Spin, SpinEvent,
-};
+use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder, Spin, SpinEvent};
 use crate::html::document_providers::{
     AssetRequest, DocumentProviders, IframeMutationSteps, PaintDirty,
     PendingEmbedOnlyAttributeChange, PendingIframeSteps, install_resource,
@@ -44,7 +43,7 @@ use crate::html::workers::dedicated_worker_agent::{
 use crate::html::{
     EnvironmentSettingsObject, HTMLImageElement, HTMLVideoElement, JsHtmlParserProvider,
     MessageEvent, PendingParserScript, SandboxingFlagSet, Window, execute_parser_scripts,
-    parse_html_into_document, process_iframe_attributes,
+    fire_a_page_transition_event, parse_html_into_document, process_iframe_attributes,
     run_dom_post_connection_steps_for_document, run_dom_removing_steps_for_document,
     run_iframe_load_event_steps_for_traversable, run_iframe_post_connection_steps,
     run_iframe_removing_steps,
@@ -59,7 +58,7 @@ use crate::js::Engine;
 use crate::js::downcast::{
     event_target_from_js_object, try_with_event_target_mut, with_cloned_platform_mut,
 };
-use crate::js::platform_objects::{resolve_element_object, with_global_scope};
+use crate::js::platform_objects::{document_object, resolve_element_object, with_global_scope};
 use crate::ui_event::deserialize_ui_event;
 #[cfg(all(boa_backend, feature = "wasm"))]
 use crate::wasm::{WasmResult, compile_continuation, compile_rejection, instantiate_continuation};
@@ -287,6 +286,11 @@ struct DeferredScript {
     /// neither is confused when an executed script leaves the head of the list.
     script_id: u64,
     state: DeferredScriptState,
+    /// Whether the parser must execute this script before it passes the
+    /// element: an inline script, or an external one without `defer` and
+    /// `async`.  A script in the async set executes only once every
+    /// parser-blocking script before it has executed.
+    parser_blocking: bool,
 }
 
 #[derive(Clone)]
@@ -396,10 +400,12 @@ pub(crate) struct ContentDocument {
     /// created outside the navigation path (an initial about:blank), which
     /// never reports a commit.
     finalize_url: String,
-    /// <https://html.spec.whatwg.org/#current-document-readiness>
-    readiness: DocumentReadiness,
+    /// <https://html.spec.whatwg.org/#page-showing>
+    page_showing: bool,
     /// <https://html.spec.whatwg.org/#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing>
     deferred_scripts: Vec<DeferredScript>,
+    /// <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
+    async_scripts: Vec<DeferredScript>,
     /// <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
     /// <https://html.spec.whatwg.org/#delay-the-load-event>
     /// Shared with the document's `DocumentProviders`, whose hooks add and
@@ -1002,7 +1008,9 @@ impl ContentProcess {
     fn deferred_script_state(script: PendingParserScript) -> DeferredScriptState {
         match script {
             PendingParserScript::Inline { source } => DeferredScriptState::Inline { source },
-            PendingParserScript::External { src } => DeferredScriptState::ExternalPending { src },
+            PendingParserScript::External { src, .. } => {
+                DeferredScriptState::ExternalPending { src }
+            }
         }
     }
 
@@ -1011,12 +1019,53 @@ impl ContentProcess {
         document_id: DocumentId,
         script_id: u64,
     ) -> Option<&mut DeferredScriptState> {
-        self.documents
-            .get_mut(&document_id)?
+        let content_document = self.documents.get_mut(&document_id)?;
+        content_document
             .deferred_scripts
             .iter_mut()
+            .chain(content_document.async_scripts.iter_mut())
             .find(|script| script.script_id == script_id)
             .map(|script| &mut script.state)
+    }
+
+    /// Whether `script_id` names a script in the document's set of scripts
+    /// that will execute as soon as possible.
+    /// <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
+    fn is_async_script(&self, document_id: DocumentId, script_id: u64) -> bool {
+        self.documents
+            .get(&document_id)
+            .is_some_and(|content_document| {
+                content_document
+                    .async_scripts
+                    .iter()
+                    .any(|script| script.script_id == script_id)
+            })
+    }
+
+    /// The state of one of the document's parser-discovered scripts, whether it
+    /// is in the deferred list or the async set.
+    fn script_state(&self, document_id: DocumentId, script_id: u64) -> Option<DeferredScriptState> {
+        let content_document = self.documents.get(&document_id)?;
+        content_document
+            .deferred_scripts
+            .iter()
+            .chain(content_document.async_scripts.iter())
+            .find(|script| script.script_id == script_id)
+            .map(|script| script.state.clone())
+    }
+
+    /// Runs a script's source in the document's realm, unless scripting is
+    /// disabled for the document.
+    fn run_script_source(&mut self, document_id: DocumentId, script_id: u64, source: &str) {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        if !content_document.settings.scripts_allowed() {
+            return;
+        }
+        if let Err(error) = content_document.settings.evaluate_script(source) {
+            error!("[script eval #{script_id}] content error: {error}");
+        }
     }
 
     fn mark_deferred_script_failed(&mut self, document_id: DocumentId, script_id: u64) {
@@ -1034,6 +1083,10 @@ impl ContentProcess {
         };
         if let Some(script) = self.deferred_script_state_mut(document_id, script_id) {
             *script = DeferredScriptState::ExternalFailed { src: failed_src };
+        }
+        if self.is_async_script(document_id, script_id) {
+            self.run_unblocked_async_scripts(document_id);
+            return;
         }
         self.settle_deferred_script_fetch(document_id, script_id);
     }
@@ -1060,8 +1113,77 @@ impl ContentProcess {
         if !became_ready {
             return;
         }
+        if self.is_async_script(document_id, script_id) {
+            self.run_unblocked_async_scripts(document_id);
+            return;
+        }
         verification::tla_log!(self.tla_tracer, "ScriptReady", document_id, script_id);
         self.settle_deferred_script_fetch(document_id, script_id);
+    }
+
+    /// <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
+    // Note: The spec's "steps to run when the result is ready" for a script in
+    // this set are "execute the script element el" and "remove el from scripts";
+    // the fetch's `onComplete` runs them.  Because this parser has already
+    // passed every element in the document, a script in the set runs no earlier
+    // than the parser reached it: it waits until every earlier
+    // parser-blocking script has executed, which is the order the parser would
+    // have produced.  Its load event delay is held until it does run, so the
+    // window's load event does not pass an async script that is waiting.
+    fn run_unblocked_async_scripts(&mut self, document_id: DocumentId) {
+        let Some(content_document) = self.documents.get(&document_id) else {
+            return;
+        };
+        let ready_script_ids = content_document
+            .async_scripts
+            .iter()
+            .filter(|script| {
+                matches!(
+                    script.state,
+                    DeferredScriptState::ExternalReady { .. }
+                        | DeferredScriptState::ExternalFailed { .. }
+                )
+            })
+            .filter(|script| {
+                !content_document
+                    .deferred_scripts
+                    .iter()
+                    .any(|earlier| earlier.parser_blocking && earlier.script_id < script.script_id)
+            })
+            .map(|script| script.script_id)
+            .collect::<Vec<_>>();
+        for script_id in ready_script_ids {
+            self.execute_async_script(document_id, script_id);
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#execute-the-script-block>
+    fn execute_async_script(&mut self, document_id: DocumentId, script_id: u64) {
+        let Some(state) = self.script_state(document_id, script_id) else {
+            return;
+        };
+        self.release_the_load_event(document_id, LoadEventDelayHolder::Script { script_id });
+        match &state {
+            DeferredScriptState::ExternalReady { source } => {
+                self.run_script_source(document_id, script_id, source);
+            }
+            // Note: The spec fires an event named `error` at the script element
+            // whose fetch failed; the element's `error` event is not implemented.
+            DeferredScriptState::ExternalFailed { .. } => {}
+            DeferredScriptState::Inline { .. } | DeferredScriptState::ExternalPending { .. } => {}
+        }
+        if let Some(content_document) = self.documents.get_mut(&document_id) {
+            content_document
+                .async_scripts
+                .retain(|script| script.script_id != script_id);
+        }
+        verification::tla_log!(
+            self.tla_tracer,
+            "AsyncScriptExecuted",
+            document_id,
+            script_id
+        );
+        self.notify_spins(SpinEvent::ScriptReady { document_id });
     }
 
     /// A deferred script's fetch settled, whether it succeeded or failed: its
@@ -1158,8 +1280,9 @@ impl ContentProcess {
                     settings,
                     providers: None,
                     finalize_url: String::new(),
-                    readiness: DocumentReadiness::Loading,
+                    page_showing: false,
                     deferred_scripts: Vec::new(),
+                    async_scripts: Vec::new(),
                     load_state: Rc::new(RefCell::new(DocumentLoadState::new(
                         document_id,
                         self.trace_sender.clone(),
@@ -1194,11 +1317,7 @@ impl ContentProcess {
         // Step 3: Set the insertion point to undefined.
         // Note: html5ever finished the parse, so no insertion point exists.
         // Step 4: Update the current document readiness to "interactive".
-        // Note: Records the readiness on the content document; the `readyState`
-        // attribute and its `readystatechange` event are not implemented.
-        if let Some(content_document) = self.documents.get_mut(&document_id) {
-            content_document.readiness = DocumentReadiness::Interactive;
-        }
+        self.update_the_current_document_readiness(document_id, DocumentReadiness::Interactive)?;
         verification::tla_log!(self.tla_tracer, "StopParsing", document_id);
         // Step 5: Repeatedly pop the current node off the stack of open elements
         // until it is empty.
@@ -1247,28 +1366,17 @@ impl ContentProcess {
         let (script_id, state) = first_script;
         // Step 1.2: Execute the script element given by the first script in document's
         // list of scripts that will execute when the document has finished parsing.
-        {
-            let content_document = self
-                .documents
-                .get_mut(&document_id)
-                .ok_or_else(|| format!("unknown document id: {document_id}"))?;
-            if content_document.settings.scripts_allowed() {
-                match &state {
-                    DeferredScriptState::Inline { source }
-                    | DeferredScriptState::ExternalReady { source } => {
-                        if let Err(error) = content_document.settings.evaluate_script(source) {
-                            error!("[deferred eval #{script_id}] content error: {error}");
-                        }
-                    }
-                    // Note: The spec fires an event named `error` at the script
-                    // element whose fetch failed; the element's `error` event is
-                    // not implemented.
-                    DeferredScriptState::ExternalFailed { .. } => {}
-                    // Note: The spin only resumes once the head script is ready,
-                    // so a pending fetch is never executed.
-                    DeferredScriptState::ExternalPending { .. } => {}
-                }
+        match &state {
+            DeferredScriptState::Inline { source }
+            | DeferredScriptState::ExternalReady { source } => {
+                self.run_script_source(document_id, script_id, source);
             }
+            // Note: The spec fires an event named `error` at the script element
+            // whose fetch failed; the element's `error` event is not implemented.
+            DeferredScriptState::ExternalFailed { .. } => {}
+            // Note: The spin only resumes once the head script is ready, so a
+            // pending fetch is never executed.
+            DeferredScriptState::ExternalPending { .. } => {}
         }
         // Step 1.3: Remove the first script element from document's list of scripts
         // that will execute when the document has finished parsing (i.e. shift out
@@ -1282,6 +1390,9 @@ impl ContentProcess {
             document_id,
             script_id
         );
+        // The deferred script may have been the last parser-blocking script
+        // before an async script's fetch completed.
+        self.run_unblocked_async_scripts(document_id);
         // The script may have inserted, changed or removed an iframe.
         self.drain_dom_hook_steps();
         self.drain_detached_nodes();
@@ -1300,9 +1411,10 @@ impl ContentProcess {
         // Step 9: Spin the event loop until the set of scripts that will execute as
         // soon as possible and the list of scripts that will execute in order as
         // soon as possible are empty.
-        // Note: Both sets are empty until async scripts are modeled, so the spin's
-        // goal holds when it is registered and its continuation
-        // (`resume_async_scripts`) runs in its own task.
+        // Note: The set of scripts that will execute as soon as possible holds the
+        // parser-discovered `async` scripts whose fetch has not settled; the list
+        // of scripts that will execute in order as soon as possible is not
+        // modeled (it holds only dom-created `async = false` scripts).
         self.register_spin(Spin::AsyncScripts { document_id });
         Ok(())
     }
@@ -1346,7 +1458,7 @@ impl ContentProcess {
         // TODO: load timing info is not tracked.
         let document_object = {
             let ec = &mut content_document.settings.realm_execution_context;
-            crate::js::platform_objects::document_object(ec)
+            document_object(ec)
                 .map_err(|error| format!("failed to read the document object: {error:?}"))?
         };
         let document_value = crate::js::Types::value_from_object(document_object);
@@ -1355,7 +1467,7 @@ impl ContentProcess {
         try_with_event_target_mut(&document_value, ec, |target, ec| {
             // Step 8.2: Fire an event named DOMContentLoaded at the Document object,
             // with its bubbles attribute initialized to true.
-            fire_event(ec, target, "DOMContentLoaded", true, time_millis, false)
+            fire_event(ec, target, "DOMContentLoaded", true, time_millis, None)
         })
         .and_then(|outcome| outcome)
         .map_err(|error| format!("failed to fire DOMContentLoaded: {error:?}"))?;
@@ -1376,13 +1488,53 @@ impl ContentProcess {
         Ok(())
     }
 
-    /// <https://html.spec.whatwg.org/#the-end>
-    fn complete_load(&mut self, document_id: DocumentId) -> Result<(), String> {
+    /// <https://html.spec.whatwg.org/#update-the-current-document-readiness>
+    fn update_the_current_document_readiness(
+        &mut self,
+        document_id: DocumentId,
+        readiness_value: DocumentReadiness,
+    ) -> Result<(), String> {
         let Some(content_document) = self.documents.get_mut(&document_id) else {
             return Ok(());
         };
+        let current_document_readiness = Rc::clone(
+            &content_document
+                .settings
+                .document
+                .current_document_readiness,
+        );
+        // Step 1: If document's current document readiness equals readinessValue,
+        // then return.
+        if current_document_readiness.get() == readiness_value {
+            return Ok(());
+        }
+        // Step 2: Set document's current document readiness to readinessValue.
+        current_document_readiness.set(readiness_value);
+        // Step 3: If document is associated with an HTML parser:
+        // Note: Load timing info is not tracked, so steps 3.1-3.3 (setting the
+        // DOM complete and DOM interactive times) are not implemented.  The
+        // parser's own `stop_parsing` calls 3.3 and `complete_load` calls 3.2.
+        // Step 4: Fire an event named readystatechange at document.
+        let time_millis = content_document.settings.current_time_millis();
+        let ec = &mut content_document.settings.realm_execution_context;
+        let document_object = document_object(ec)
+            .map_err(|error| format!("failed to read the document object: {error:?}"))?;
+        let document_value = crate::js::Types::value_from_object(document_object);
+        try_with_event_target_mut(&document_value, ec, |target, ec| {
+            fire_event(ec, target, "readystatechange", false, time_millis, None)
+        })
+        .and_then(|outcome| outcome)
+        .map_err(|error| format!("failed to fire readystatechange: {error:?}"))?;
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/#the-end>
+    fn complete_load(&mut self, document_id: DocumentId) -> Result<(), String> {
         // Step 11.1: Update the current document readiness to "complete".
-        content_document.readiness = DocumentReadiness::Complete;
+        self.update_the_current_document_readiness(document_id, DocumentReadiness::Complete)?;
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
         // Step 11.2: If the Document object's browsing context is null, then abort
         // these steps.
         // Note: A document whose browsing context is gone has been removed from
@@ -1409,8 +1561,23 @@ impl ContentProcess {
             })?;
         // Step 11.5: Fire an event named load at window, with legacy target override
         // flag set.
-        fire_event(ec, &window_target, "load", false, time_millis, true)
-            .map_err(|error| format!("fire_event failed: {error:?}"))?;
+        // Note: The override target is window's associated Document, which the
+        // domain EventTarget does not carry.
+        let document_object = document_object(ec)
+            .map_err(|error| format!("failed to read the document object: {error:?}"))?;
+        let document_value = crate::js::Types::value_from_object(document_object);
+        let document_target =
+            try_with_event_target_mut(&document_value, ec, |target, _ec| target.clone())
+                .map_err(|error| format!("failed to read the document event target: {error:?}"))?;
+        fire_event(
+            ec,
+            &window_target,
+            "load",
+            false,
+            time_millis,
+            Some(document_target.clone()),
+        )
+        .map_err(|error| format!("fire_event failed: {error:?}"))?;
         let traversable_id = content_document.traversable_id;
         let finalize_url = content_document.finalize_url.clone();
         // Step 11.6: Invoke WebDriver BiDi load complete with the Document's browsing
@@ -1425,10 +1592,19 @@ impl ContentProcess {
         // current high resolution time given window.
         // TODO: load timing info is not tracked.
         // Step 11.9: Assert: Document's page showing is false.
+        debug_assert!(!content_document.page_showing);
         // Step 11.10: Set the Document's page showing to true.
-        // TODO: The page showing flag is not tracked.
+        content_document.page_showing = true;
         // Step 11.11: Fire a page transition event named pageshow at window with false.
-        // TODO: `pageshow` is not implemented.
+        fire_a_page_transition_event(
+            ec,
+            &window_target,
+            "pageshow",
+            false,
+            time_millis,
+            document_target,
+        )
+        .map_err(|error| format!("failed to fire pageshow: {error:?}"))?;
         // Step 11.12: Completely finish loading the Document.
         self.active_documents_by_traversable
             .insert(traversable_id, document_id);
@@ -1542,9 +1718,9 @@ impl ContentProcess {
                         .borrow()
                         .has_script_blocking_style_sheet()
             }
-            // Note: Both async script sets are empty until async scripts are
-            // modeled.
-            Spin::AsyncScripts { .. } => true,
+            // Note: The list of scripts that will execute in order as soon as
+            // possible is not modeled.
+            Spin::AsyncScripts { .. } => content_document.async_scripts.is_empty(),
             Spin::LoadEventDelays { .. } => {
                 !content_document.load_state.borrow().has_load_event_delay()
             }
@@ -1699,8 +1875,9 @@ impl ContentProcess {
                 settings,
                 providers: Some(providers),
                 finalize_url: String::new(),
-                readiness: DocumentReadiness::Loading,
+                page_showing: false,
                 deferred_scripts: Vec::new(),
+                async_scripts: Vec::new(),
                 load_state: Rc::new(RefCell::new(DocumentLoadState::new(
                     document_id,
                     self.trace_sender.clone(),
@@ -2046,19 +2223,49 @@ impl ContentProcess {
         // its list of scripts that will execute when the document has finished parsing, and
         // the task that has the parser process the implied EOF character is queued.
 
-        let deferred_scripts = if settings.scripts_allowed() {
-            parser_scripts
-                .into_iter()
-                .enumerate()
-                .map(|(index, parser_script)| DeferredScript {
+        // The async branch of <https://html.spec.whatwg.org/#prepare-the-script-element>
+        // adds a classic script with a `src` and either the `async` content
+        // attribute or the force async flag to the document's set of scripts
+        // that will execute as soon as possible instead of the list of scripts
+        // that will execute when the document has finished parsing.
+        // Note: The parser's script list is collected after the parse, so the
+        // partition selects the set by the `async` content attribute and leaves
+        // the force async flag (dom-created scripts) to the unimplemented
+        // dynamic script path.
+        let (deferred_scripts, async_scripts) = if settings.scripts_allowed() {
+            let mut deferred_scripts = Vec::new();
+            let mut async_scripts = Vec::new();
+            for (index, parser_script) in parser_scripts.into_iter().enumerate() {
+                let (is_async, parser_blocking) = match &parser_script {
+                    PendingParserScript::External {
+                        is_async, is_defer, ..
+                    } => (*is_async, !is_async && !is_defer),
+                    PendingParserScript::Inline { .. } => (false, true),
+                };
+                let script = DeferredScript {
                     script_id: index as u64,
                     state: Self::deferred_script_state(parser_script),
-                })
-                .collect::<Vec<_>>()
+                    parser_blocking,
+                };
+                if is_async {
+                    async_scripts.push(script);
+                } else {
+                    deferred_scripts.push(script);
+                }
+            }
+            (deferred_scripts, async_scripts)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         self.trace_deferred_scripts(document_id, &deferred_scripts);
+        for script in &async_scripts {
+            verification::tla_log!(
+                self.tla_tracer,
+                "AsyncScriptListed",
+                document_id,
+                script.script_id
+            );
+        }
         let load_state_for_document = providers.load_state();
 
         self.documents.insert(
@@ -2073,8 +2280,9 @@ impl ContentProcess {
                 settings,
                 providers: Some(providers),
                 finalize_url: final_url.clone(),
-                readiness: DocumentReadiness::Loading,
+                page_showing: false,
                 deferred_scripts,
+                async_scripts,
                 load_state: load_state_for_document,
                 ready_for_post_load_tasks: false,
                 navigable_container_states: HashMap::new(),
@@ -2121,6 +2329,7 @@ impl ContentProcess {
                 content_document
                     .deferred_scripts
                     .iter()
+                    .chain(content_document.async_scripts.iter())
                     .filter_map(|script| match &script.state {
                         DeferredScriptState::ExternalPending { src } => {
                             Some((script.script_id, src.clone()))
@@ -3738,16 +3947,81 @@ impl ContentProcess {
             error!("[content] complete_asset_fetch: document {document_id} not found");
             return Ok(());
         };
-        install_resource(&mut document.borrow_mut(), &request, response_url, body)?;
-        if let AssetRequest::Stylesheet {
-            request_id: Some(request_id),
-            ..
-        } = &request
-        {
-            self.settle_script_blocking_style_sheet(document_id, *request_id);
+        let installed = install_resource(&mut document.borrow_mut(), &request, response_url, body);
+        match &request {
+            AssetRequest::Stylesheet {
+                node_id,
+                request_id,
+                ..
+            } => self.process_the_linked_stylesheet_resource(
+                document_id,
+                *node_id,
+                *request_id,
+                installed.is_ok(),
+            )?,
+            _ => installed?,
         }
         self.mark_document_dirty(document_id);
         self.note_ui_state_update(traversable_id);
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/#link-type-stylesheet>
+    fn process_the_linked_stylesheet_resource(
+        &mut self,
+        document_id: DocumentId,
+        node_id: NodeId,
+        request_id: Option<usize>,
+        success: bool,
+    ) -> Result<(), String> {
+        // Step 1: If the resource's Content-Type metadata is not text/css, then
+        // set success to false.
+        // Note: The fetched response's Content-Type metadata is not tracked; a
+        // body that is not UTF-8 is reported as a failed install by
+        // `install_resource`.
+        // Step 2: If el no longer creates an external resource link that
+        // contributes to the styling processing model, or if, since the
+        // resource in question was fetched, it has become appropriate to fetch it
+        // again:
+        // Note: Not modeled: a sheet whose element was changed or removed while
+        // its fetch was in flight still installs its response.
+        // Step 3: If el has an associated CSS style sheet, remove the CSS style
+        // sheet.
+        // Note: `install_resource` installs the sheet and blitz replaces the
+        // element's previous sheet with it.
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let time_millis = content_document.settings.current_time_millis();
+        let ec = &mut content_document.settings.realm_execution_context;
+        let element_object = resolve_element_object(node_id, ec)
+            .map_err(|error| format!("failed to resolve the link element: {error:?}"))?;
+        let Some(event_target) = event_target_from_js_object(ec, &element_object) else {
+            return Err(String::from("the link element is not an EventTarget"));
+        };
+        if success {
+            // Step 4: If success is true:
+            // Step 4.2: Fire an event named load at el.
+            fire_event(ec, &event_target, "load", false, time_millis, None)
+                .map_err(|error| format!("failed to fire the link load event: {error:?}"))?;
+        } else {
+            // Step 5: Otherwise, fire an event named error at el.
+            fire_event(ec, &event_target, "error", false, time_millis, None)
+                .map_err(|error| format!("failed to fire the link error event: {error:?}"))?;
+        }
+        // Step 6: If el contributes a script-blocking style sheet:
+        // Step 6.1: Assert: el's node document's script-blocking style sheet set
+        // contains el.
+        // Step 6.2: Remove el from its node document's script-blocking style
+        // sheet set.
+        // Note: Step 6.2 and the load event delay the sheet holds are released
+        // together by `settle_script_blocking_style_sheet`; a sheet linked from
+        // the document body holds no request id and neither applies.
+        // Step 7: Unblock rendering on el.
+        // Note: Render blocking is blitz's own bookkeeping, not modeled here.
+        if let Some(request_id) = request_id {
+            self.settle_script_blocking_style_sheet(document_id, request_id);
+        }
         Ok(())
     }
 
@@ -3762,18 +4036,26 @@ impl ContentProcess {
             .map(|content_document| content_document.traversable_id);
         match request {
             AssetRequest::Stylesheet {
-                request_id: Some(request_id),
+                node_id,
+                request_id,
                 ..
             } => {
-                if let Some(content_document) = self.documents.get(&document_id) {
+                if let Some(request_id) = request_id
+                    && let Some(content_document) = self.documents.get(&document_id)
+                {
                     content_document
                         .document
                         .borrow_mut()
                         .cancel_pending_resource(request_id);
                 }
-                self.settle_script_blocking_style_sheet(document_id, request_id);
+                self.process_the_linked_stylesheet_resource(
+                    document_id,
+                    node_id,
+                    request_id,
+                    false,
+                )?;
             }
-            AssetRequest::Stylesheet { .. } | AssetRequest::StylesheetImport { .. } => {
+            AssetRequest::StylesheetImport { .. } => {
                 // A stylesheet that failed to load is not retried; the
                 // document load continues without it.
             }
@@ -4704,7 +4986,7 @@ impl ContentProcess {
             let Some(target) = global_scope.owned_worker_event_target(worker_id, ec) else {
                 return Ok(());
             };
-            fire_event(ec, &target, "error", false, time_millis, true)
+            fire_event(ec, &target, "error", false, time_millis, None)
                 .map(|_| ())
                 .map_err(|error| {
                     ec.new_type_error(&format!("failed to fire worker error event: {error:?}"))
@@ -5211,7 +5493,7 @@ impl ContentProcess {
             MediaElementEvent::LoadedMetadata => "loadedmetadata",
             MediaElementEvent::Resize => "resize",
         };
-        if let Err(error) = fire_event(ec, &event_target, event_type, false, time_millis, false) {
+        if let Err(error) = fire_event(ec, &event_target, event_type, false, time_millis, None) {
             warn!("failed to fire {event_type} event for <video>: {error:?}");
         }
         self.event_sender
@@ -5281,7 +5563,7 @@ impl ContentProcess {
             ImageEvent::Load => "load",
             ImageEvent::Error => "error",
         };
-        if let Err(error) = fire_event(ec, &event_target, event_type, false, time_millis, false) {
+        if let Err(error) = fire_event(ec, &event_target, event_type, false, time_millis, None) {
             warn!("failed to fire {event_type} event for <img>: {error:?}");
         }
         // The load/error handler can change the DOM, and the UI state update
@@ -5380,7 +5662,7 @@ impl ContentProcess {
     }
 
     /// <https://html.spec.whatwg.org/#run-steps-after-a-timeout>
-    fn run_steps_after_a_timeout(&mut self) {
+    fn run_steps_after_a_timeout(&mut self) -> Result<Vec<(Instant, Task)>, String> {
         // Step 1: "Let timerKey be a new unique internal value."
         // Step 2: "Let startTime be the current high resolution time given global."
         // Step 3: "Set global's map of active timers[timerKey] to startTime plus milliseconds."
@@ -5408,20 +5690,25 @@ impl ContentProcess {
 
         // Step 4.4: "Perform completionSteps."
         // Note: The completion step of the timer initialization steps queues a
-        // global task on the timer task source to run the timer's task, so an
-        // expired timer becomes a queued task rather than running here; the
-        // channel the event loop waits on only wakes it for the earliest expiry.
+        // global task on the timer task source to run the timer's task.  The
+        // returned tasks carry the timer's expiry time as the time they were
+        // queued, so the event loop runs a due timer task ahead of the tasks
+        // queued after the timer expired (see `run_content_message_loop`).
+        let mut due_tasks = Vec::new();
         for timer in expired {
             // The window agent's timer map only ever holds document timers:
             // worker timers live in each worker's own map, reaped by the
             // worker's event loop.
             if let TimerRealm::Document(document_id) = timer.realm {
-                self.task_queue.queue_a_task(Task::RunWindowTimer {
-                    document_id,
-                    timer_id: timer.timer_id,
-                    timer_key: timer.timer_key,
-                    nesting_level: timer.nesting_level,
-                });
+                due_tasks.push((
+                    timer.expiry_time,
+                    Task::RunWindowTimer {
+                        document_id,
+                        timer_id: timer.timer_id,
+                        timer_key: timer.timer_key,
+                        nesting_level: timer.nesting_level,
+                    },
+                ));
             }
         }
 
@@ -5432,6 +5719,7 @@ impl ContentProcess {
         // Step 5: "Return timerKey."
         // Note: Nothing to return: the id was already handed back when the timer
         // was scheduled.
+        Ok(due_tasks)
     }
 
     /// <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
@@ -5861,97 +6149,132 @@ fn run_content_message_loop(
     wasm_rx: &crossbeam_channel::Receiver<()>,
     process: &mut ContentProcess,
 ) -> Result<(), String> {
+    // A task already taken from the queue (to compare its enqueue time with
+    // the due timers' expiry times) and the expired timers' tasks not yet run.
+    let mut pending_task: Option<(Instant, Task)> = None;
+    let mut due_timer_tasks: Vec<(Instant, Task)> = Vec::new();
     loop {
-        // The select borrows the process's receivers; this block ends those
-        // borrows before the drain below mutates the process.
+        // The event loop chooses between a due timer task and the oldest queued
+        // task by time: a timer task is queued at its expiry, so it runs ahead
+        // of the tasks enqueued after that time and behind those enqueued
+        // before it (the choice of task queue is implementation-defined).
+        if pending_task.is_none()
+            && let Some(queued) = process.task_queue.take_queued_task()
         {
-            // Step 3: "Let taskEndTime be the unsafe shared current time."
-            // Step 4: "If oldestTask is not null:"
-            // Step 5: "If this is a window event loop that has no runnable task in
-            // this event loop's task queues:"
-            // Step 6: "If this is a worker event loop:"
-            // Note: Steps 3-4 (long task reporting) and step 5 (idle periods) are
-            // not implemented, and step 6 does not apply: this event loop is a
-            // window event loop.  The loop waits here for the next input: the oldest
-            // task on the task queue, a command from the user agent, a WebAssembly
-            // result, or the earliest expiry time in the map of active timers.  One
-            // task runs per iteration, so a task that queues another task (a message
-            // event handler posting a message) does not starve the other inputs.
-            let timer_expiry = match process.earliest_timer_expiry_wait() {
-                Some(wait) => crossbeam_channel::after(wait),
-                None => crossbeam_channel::never(),
-            };
-            let task_queue = process.task_queue.receiver();
+            pending_task = Some(queued);
+        }
+        match process.run_steps_after_a_timeout() {
+            Ok(mut due) => due_timer_tasks.append(&mut due),
+            Err(error) => error!("content error: {error}"),
+        }
+        // A timer scheduled while an earlier one was due can expire sooner than
+        // that earlier one runs, so order each batch by expiry.
+        due_timer_tasks.sort_by_key(|(expiry_time, _)| *expiry_time);
+        let due_timer_is_next = match (due_timer_tasks.first(), pending_task.as_ref()) {
+            (Some((expiry_time, _)), Some((queued_at, _))) => expiry_time <= queued_at,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if due_timer_is_next {
+            let (_, timer_task) = due_timer_tasks.remove(0);
+            if let Err(error) = process.run_task(timer_task) {
+                error!("content error: {error}");
+            }
+        } else if let Some((_, task)) = pending_task.take() {
+            if let Err(error) = process.run_task(task) {
+                error!("content error: {error}");
+            }
+        } else {
+            // Nothing is runnable: wait for an input.  The select borrows the
+            // process's receivers; this block ends those borrows before the
+            // drain below mutates the process.
+            {
+                // Step 3: "Let taskEndTime be the unsafe shared current time."
+                // Step 4: "If oldestTask is not null:"
+                // Step 5: "If this is a window event loop that has no runnable task in
+                // this event loop's task queues:"
+                // Step 6: "If this is a worker event loop:"
+                // Note: Steps 3-4 (long task reporting) and step 5 (idle periods) are
+                // not implemented, and step 6 does not apply: this event loop is a
+                // window event loop.  The loop waits here for the next input: the oldest
+                // task on the task queue, a command from the user agent, a WebAssembly
+                // result, or the earliest expiry time in the map of active timers.  One
+                // task runs per iteration, so a task that queues another task (a message
+                // event handler posting a message) does not starve the other inputs.
+                let timer_expiry = match process.earliest_timer_expiry_wait() {
+                    Some(wait) => crossbeam_channel::after(wait),
+                    None => crossbeam_channel::never(),
+                };
+                let task_queue = process.task_queue.receiver();
 
-            let mut select = crossbeam_channel::Select::new();
-            let task_arm = select.recv(&task_queue);
-            let wasm_arm = select.recv(wasm_rx);
-            let timer_arm = select.recv(&timer_expiry);
-            // The command and worker-event channels join the wait only
-            // while no task is queued.  Their steps run as soon as they are
-            // read, so reading one with tasks already queued would run those
-            // steps ahead of them.
-            let command_arm = if process.task_queue.is_empty() {
-                Some(select.recv(cmd_rx))
-            } else {
-                None
-            };
-            // The window agent's worker inbox: the registration, posted messages
-            // and lifecycle reports of the workers its documents own.  A posted
-            // message queues a message task at the worker's Worker object (a
-            // task source, so the inbox joins the wait always, like the task
-            // queue itself); its handling runs through the owner document's
-            // realm.  Worker-owned (nested) workers report to their owner
-            // worker agent's own inbox instead.
-            let worker_event_arm = select.recv(&process.worker_event_receiver);
+                let mut select = crossbeam_channel::Select::new();
+                let task_arm = select.recv(&task_queue);
+                let wasm_arm = select.recv(wasm_rx);
+                let timer_arm = select.recv(&timer_expiry);
+                // The command and worker-event channels join the wait only
+                // while no task is queued.  Their steps run as soon as they are
+                // read, so reading one with tasks already queued would run those
+                // steps ahead of them.
+                let command_arm = if process.task_queue.is_empty() {
+                    Some(select.recv(cmd_rx))
+                } else {
+                    None
+                };
+                // The window agent's worker inbox: the registration, posted messages
+                // and lifecycle reports of the workers its documents own.  A posted
+                // message queues a message task at the worker's Worker object (a
+                // task source, so the inbox joins the wait always, like the task
+                // queue itself); its handling runs through the owner document's
+                // realm.  Worker-owned (nested) workers report to their owner
+                // worker agent's own inbox instead.
+                let worker_event_arm = select.recv(&process.worker_event_receiver);
 
-            let operation = select.select();
-            let arm = operation.index();
-            if arm == task_arm {
-                match operation.recv(&task_queue) {
-                    Ok(oldest_task) => {
-                        if let Err(error) = process.run_task(oldest_task) {
-                            error!("content error: {error}");
-                        }
+                let operation = select.select();
+                let arm = operation.index();
+                if arm == task_arm {
+                    match operation.recv(&task_queue) {
+                        Ok(oldest_task) => pending_task = Some(oldest_task),
+                        Err(_) => return Ok(()),
                     }
-                    Err(_) => return Ok(()),
-                }
-            } else if arm == wasm_arm {
-                match operation.recv(wasm_rx) {
-                    Ok(()) => {
-                        process.drain_all_pending_wasm_requests();
-                        process.drain_wasm_results();
+                } else if arm == wasm_arm {
+                    match operation.recv(wasm_rx) {
+                        Ok(()) => {
+                            process.drain_all_pending_wasm_requests();
+                            process.drain_wasm_results();
 
-                        // <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
-                        // Wasm compilation results resolve promises, so run a
-                        // microtask checkpoint after they are processed.
-                        if let Err(error) = process.perform_microtask_checkpoint() {
-                            error!("microtask checkpoint after wasm failed: {error}");
+                            // <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
+                            // Wasm compilation results resolve promises, so run a
+                            // microtask checkpoint after they are processed.
+                            if let Err(error) = process.perform_microtask_checkpoint() {
+                                error!("microtask checkpoint after wasm failed: {error}");
+                            }
                         }
+                        Err(_) => return Ok(()),
                     }
-                    Err(_) => return Ok(()),
-                }
-            } else if arm == timer_arm {
-                if operation.recv(&timer_expiry).is_ok() {
-                    process.run_steps_after_a_timeout();
-                }
-            } else if Some(arm) == command_arm {
-                match operation.recv(cmd_rx) {
-                    Ok(incoming) => match process.handle_command(incoming.payload) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(()),
-                        Err(error) => error!("content error: {error}"),
-                    },
-                    Err(_) => return Ok(()),
-                }
-            } else if arm == worker_event_arm {
-                match operation.recv(&process.worker_event_receiver) {
-                    Ok(event) => {
-                        if let Err(error) = process.handle_worker_event(event) {
-                            error!("worker event error: {error}");
+                } else if arm == timer_arm {
+                    // The expiry only wakes the loop: the next iteration's reap
+                    // runs the expired timers' tasks.
+                    if let Err(error) = operation.recv(&timer_expiry) {
+                        error!("failed to receive the timer expiry signal: {error}");
+                    }
+                } else if Some(arm) == command_arm {
+                    match operation.recv(cmd_rx) {
+                        Ok(incoming) => match process.handle_command(incoming.payload) {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(()),
+                            Err(error) => error!("content error: {error}"),
+                        },
+                        Err(_) => return Ok(()),
+                    }
+                } else if arm == worker_event_arm {
+                    match operation.recv(&process.worker_event_receiver) {
+                        Ok(event) => {
+                            if let Err(error) = process.handle_worker_event(event) {
+                                error!("worker event error: {error}");
+                            }
                         }
+                        Err(_) => return Ok(()),
                     }
-                    Err(_) => return Ok(()),
                 }
             }
         }

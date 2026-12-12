@@ -4,7 +4,9 @@ use std::rc::Rc;
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 
 use crate::dom::Document;
-use crate::js::bindings::html::global_event_handlers::define_global_event_handlers;
+use crate::js::bindings::html::global_event_handlers::{
+    define_document_event_handlers, define_global_event_handlers,
+};
 use crate::js::platform_objects::{
     document_object, queue_detached_candidates, resolve_element_object,
     resolve_or_create_text_node_object,
@@ -24,6 +26,7 @@ impl WebIdlInterface<crate::js::Types> for Document {
 
     fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
         define_global_event_handlers(def);
+        define_document_event_handlers(def);
         // §3.7.7: Regular operations
         def.add_operation(OperationDef {
             id: "getElementById",
@@ -142,6 +145,19 @@ impl WebIdlInterface<crate::js::Types> for Document {
             id: "dir",
             getter: get_dir,
             setter: Some(set_dir),
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
+            id: "readyState",
+            getter: get_ready_state,
+            setter: None,
             static_: false,
             unforgeable: false,
             promise_type: false,
@@ -381,6 +397,15 @@ fn get_dir(
 ) -> Completion<JsValue, crate::js::Types> {
     let dir = try_with_document(this, ec, |document, ec| document.dir(ec))?;
     Ok(ec.value_from_string(ec.js_string_from_str(dir.as_str())))
+}
+
+fn get_ready_state(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let ready_state = try_with_document(this, ec, |document, _ec| document.ready_state())?;
+    Ok(ec.value_from_string(ec.js_string_from_str(ready_state)))
 }
 
 fn set_dir(

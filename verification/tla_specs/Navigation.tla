@@ -43,6 +43,7 @@ DefaultDocument ==
     , navigable               |-> NONE
     , navigation              |-> NONE
     , scripts                 |-> <<>>
+    , asyncScripts            |-> {}
     , listed                  |-> <<>>
     , executed                |-> <<>>
     , styleSheets             |-> {}
@@ -99,6 +100,7 @@ TypeOK ==
         /\ documents[d].navigable \in (NavIDs \cup {NONE})
         /\ documents[d].navigation \in (NkIDs \cup {NONE})
         /\ documents[d].scripts \in Seq([id : ScriptIDs, ready : BOOLEAN])
+        /\ documents[d].asyncScripts \subseteq ScriptIDs
         /\ documents[d].listed \in Seq(ScriptIDs)
         /\ documents[d].executed \in Seq([id : ScriptIDs, ready : BOOLEAN])
         /\ documents[d].styleSheets \subseteq HolderIDs
@@ -290,6 +292,7 @@ AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, 
            , navigable               |-> nID
            , navigation              |-> nk
            , scripts                 |-> <<>>
+           , asyncScripts            |-> {}
            , listed                  |-> <<>>
            , executed                |-> <<>>
            , styleSheets             |-> {}
@@ -474,6 +477,31 @@ ScriptReady(doc, script) ==
                    nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
                    cluster_group>>
 
+\* The script's src script joined the document's set of scripts that will
+\* execute as soon as possible (it was parsed with the async attribute).
+\* <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
+AsyncScriptListed(doc, script) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "parsing"
+    /\ script \notin documents[doc].asyncScripts
+    /\ documents' = [documents EXCEPT
+           ![doc].asyncScripts = documents[doc].asyncScripts \cup {script}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* The script's fetch settled and, once no earlier parser-blocking script was
+\* left, it executed and left the set.
+\* <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
+AsyncScriptExecuted(doc, script) ==
+    /\ doc \in DocIDs
+    /\ script \in documents[doc].asyncScripts
+    /\ documents' = [documents EXCEPT
+           ![doc].asyncScripts = documents[doc].asyncScripts \ {script}]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
 \* <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
 StyleSheetBlocking(doc, sheet) ==
     /\ doc \in DocIDs
@@ -536,7 +564,7 @@ SpinGoalHolds(doc, kind) ==
              /\ Len(documents[doc].scripts) > 0
              /\ documents[doc].scripts[1].ready
              /\ documents[doc].styleSheets = {}
-      [] kind = "AsyncScripts" -> TRUE
+      [] kind = "AsyncScripts" -> documents[doc].asyncScripts = {}
       [] OTHER -> documents[doc].delays = {}
 
 \* <https://html.spec.whatwg.org/#spin-the-event-loop>
@@ -648,6 +676,10 @@ Next ==
              DeferredScriptListed(doc, script)
     \/ \E doc       \in DocIDs, script \in ScriptIDs :
              ScriptReady(doc, script)
+    \/ \E doc       \in DocIDs, script \in ScriptIDs :
+             AsyncScriptListed(doc, script)
+    \/ \E doc       \in DocIDs, script \in ScriptIDs :
+             AsyncScriptExecuted(doc, script)
     \/ \E doc       \in DocIDs, sheet \in HolderIDs :
              StyleSheetBlocking(doc, sheet)
     \/ \E doc       \in DocIDs, sheet \in HolderIDs :
@@ -767,6 +799,7 @@ LoadAfterDomContentLoaded ==
             /\ documents[doc].domContentLoaded
             /\ documents[doc].spins = {}
             /\ documents[doc].delays = {}
+            /\ documents[doc].asyncScripts = {}
 
 \* A complete document has no pending spins.
 CompleteDocumentsHaveNoSpins ==
@@ -786,6 +819,7 @@ InteractiveDocumentCompletes ==
     \A doc \in DocIDs :
         (documents[doc].phase = "interactive"
          /\ documents[doc].scripts = <<>>
+         /\ documents[doc].asyncScripts = {}
          /\ documents[doc].spins = {}
          /\ documents[doc].delays = {})
         ~> (documents[doc].phase = "complete")

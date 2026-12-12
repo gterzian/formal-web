@@ -84,6 +84,39 @@ macro_rules! define_event_handler_attrs {
     };
 }
 
+/// Defines the `on*` event handler IDL attributes on Document.
+/// <https://html.spec.whatwg.org/#handler-onreadystatechange>
+pub(crate) fn define_document_event_handlers(def: &mut InterfaceDefinition<Types>) {
+    define_event_handler_attrs!(def, (onreadystatechange, readystatechange));
+}
+
+/// <https://html.spec.whatwg.org/#windoweventhandlers>
+/// Note: `onbeforeunload` is an `OnBeforeUnloadEventHandler` (its value is
+/// converted to a string and it has its own return-value processing), not an
+/// `EventHandler`, so it is not part of this list.
+pub(crate) fn define_window_event_handlers(def: &mut InterfaceDefinition<Types>) {
+    define_event_handler_attrs!(
+        def,
+        (onafterprint, afterprint),
+        (onbeforeprint, beforeprint),
+        (onhashchange, hashchange),
+        (onlanguagechange, languagechange),
+        (onmessage, message),
+        (onmessageerror, messageerror),
+        (onoffline, offline),
+        (ononline, online),
+        (onpagehide, pagehide),
+        (onpagereveal, pagereveal),
+        (onpageshow, pageshow),
+        (onpageswap, pageswap),
+        (onpopstate, popstate),
+        (onrejectionhandled, rejectionhandled),
+        (onstorage, storage),
+        (onunhandledrejection, unhandledrejection),
+        (onunload, unload),
+    );
+}
+
 /// Defines the `on*` event handler IDL attributes on an interface prototype.
 /// <https://html.spec.whatwg.org/#globaleventhandlers>
 pub(crate) fn define_global_event_handlers(def: &mut InterfaceDefinition<Types>) {
@@ -136,8 +169,6 @@ pub(crate) fn define_global_event_handlers(def: &mut InterfaceDefinition<Types>)
         (onmouseout, mouseout),
         (onmouseover, mouseover),
         (onmouseup, mouseup),
-        (onmessage, message),
-        (onmessageerror, messageerror),
         (onpaste, paste),
         (onpause, pause),
         (onplay, play),

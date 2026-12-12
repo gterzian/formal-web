@@ -405,7 +405,7 @@ fn run_abort_steps(
         algorithm.run(ec)?;
     }
 
-    fire_event(ec, signal, "abort", false, 0.0, false)?;
+    fire_event(ec, signal, "abort", false, 0.0, None)?;
     Ok(())
 }
 

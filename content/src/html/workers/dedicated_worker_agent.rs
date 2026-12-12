@@ -972,7 +972,7 @@ impl DedicatedWorkerAgentState {
                     let Some(target) = global_scope.owned_worker_event_target(worker_id, ec) else {
                         return Ok(());
                     };
-                    fire_event(ec, &target, "error", false, time_millis, true)
+                    fire_event(ec, &target, "error", false, time_millis, None)
                         .map(|_| ())
                         .map_err(|error| {
                             ec.new_type_error(&format!(
@@ -1187,7 +1187,7 @@ fn run_worker_event_loop(
         let arm = operation.index();
         if arm == task_arm {
             match operation.recv(&task_queue) {
-                Ok(oldest_task) => {
+                Ok((_, oldest_task)) => {
                     if let Err(error) = state.run_task(oldest_task) {
                         error!("worker {} task error: {error}", state.worker_id);
                     }

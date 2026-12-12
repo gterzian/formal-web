@@ -133,6 +133,29 @@ impl Element {
             .unwrap_or_default()
     }
 
+    /// <https://dom.spec.whatwg.org/#dom-element-localname>
+    pub(crate) fn local_name(&self) -> String {
+        let document = self.node.document.borrow();
+        document
+            .get_node(self.node.node_id)
+            .and_then(|node| node.element_data())
+            .map(|element| element.name.local.to_string())
+            .unwrap_or_default()
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-element-namespaceuri>
+    pub(crate) fn namespace_uri(&self) -> Option<String> {
+        let document = self.node.document.borrow();
+        let namespace = document
+            .get_node(self.node.node_id)
+            .and_then(|node| node.element_data())
+            .map(|element| element.name.ns.to_string())?;
+        if namespace.is_empty() {
+            return None;
+        }
+        Some(namespace)
+    }
+
     /// <https://html.spec.whatwg.org/#dom-element-innerhtml>
     pub(crate) fn inner_html(&self) -> String {
         let document = self.node.document.borrow();

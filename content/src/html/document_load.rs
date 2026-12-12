@@ -4,15 +4,6 @@ use std::fmt;
 use ipc_messages::content::{DocumentId, ImageElementId};
 use verification::{TLATracer, TraceSender};
 
-/// <https://html.spec.whatwg.org/#current-document-readiness>
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DocumentReadiness {
-    #[default]
-    Loading,
-    Interactive,
-    Complete,
-}
-
 /// <https://html.spec.whatwg.org/#spin-the-event-loop>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Spin {
@@ -51,9 +42,13 @@ impl Spin {
                     | SpinEvent::StyleSheetSettled { .. }
                     | SpinEvent::DocumentDestroyed { .. }
             ),
-            // Note: Both async script sets are empty until async scripts are
-            // modeled, so only the document's destruction can end this spin.
-            Self::AsyncScripts { .. } => matches!(event, SpinEvent::DocumentDestroyed { .. }),
+            // Note: The list of scripts that will execute in order as soon as
+            // possible is not modeled, so a script's readiness is the only
+            // reported input besides the document's destruction.
+            Self::AsyncScripts { .. } => matches!(
+                event,
+                SpinEvent::ScriptReady { .. } | SpinEvent::DocumentDestroyed { .. }
+            ),
             Self::LoadEventDelays { .. } => matches!(
                 event,
                 SpinEvent::LoadEventDelayReleased { .. } | SpinEvent::DocumentDestroyed { .. }

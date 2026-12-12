@@ -14,7 +14,8 @@ use ipc_messages::sandboxing::SandboxingFlagSet;
 use serde_json::{Value, json};
 
 use crate::ContentProcess;
-use crate::html::document_load::{DocumentReadiness, Spin};
+use crate::dom::document::DocumentReadiness;
+use crate::html::document_load::Spin;
 
 /// One content process whose event loop this test drives by hand: a queued
 /// task runs before a command, as `run_content_message_loop` selects them.
@@ -101,7 +102,7 @@ impl LoadTest {
     /// command, then the events the process sent.
     fn step(&mut self) -> bool {
         self.collect_events();
-        if let Ok(task) = self.process.task_queue.receiver().try_recv() {
+        if let Ok((_, task)) = self.process.task_queue.receiver().try_recv() {
             self.process.run_task(task).expect("run a queued task");
             self.collect_events();
             return true;
@@ -211,7 +212,11 @@ fn an_external_script_holds_the_load_event_until_it_settles() {
         "the load event waits for the deferred script's fetch"
     );
     assert_eq!(
-        test.document().readiness,
+        test.document()
+            .settings
+            .document
+            .current_document_readiness
+            .get(),
         DocumentReadiness::Interactive,
         "the document is interactive while the script fetch is pending"
     );
@@ -222,7 +227,11 @@ fn an_external_script_holds_the_load_event_until_it_settles() {
 
     assert!(test.loaded(), "the load event fires once the script ran");
     assert_eq!(
-        test.document().readiness,
+        test.document()
+            .settings
+            .document
+            .current_document_readiness
+            .get(),
         DocumentReadiness::Complete,
         "the load event makes the document complete"
     );

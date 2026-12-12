@@ -149,6 +149,51 @@ An image's delay is released from the element task that reports the response
 `content/src/document_load_test.rs` drives the event loop by hand to cover the
 ordering these handlers produce.
 
+Remaining blockers for the `the-end`/load-order tests that are not in the
+default selection:
+
+- **No script can run while the parser is running.**  The net layer delivers a
+  document's body in one `CompleteDocumentFetch` message and the parse runs
+  html5ever over the whole buffered body (`parse_html_into_document`) before
+  any script executes, so neither a script element's position in the document
+  nor `document.write`'s insertion point exists at the moment they are needed.
+  Executing classic scripts at their parser position needs a streaming body
+  and an incremental parser that can block on a script fetch and resume.  Until
+  then: `document.readyState` is already `interactive` when the first inline
+  script runs
+  (`html/dom/documents/resource-metadata-management/document-readyState.html`
+  and its `readystatechange` subtest), an image task can run its `load` event
+  before a script later in the document defines the element's handler
+  (`image-loading-eager.html`), the link-element ordering tests
+  (`link-load-fired-before-scripting-unblocked.html`,
+  `link-error-fired-before-scripting-unblocked.html`) see the link's event
+  before their early script, and `document.write`/`document.open`
+  (`html/webappapis/dynamic-markup-insertion/`, and `execution-timing`
+  `005.html` onward) have no input stream to write into.
+- **The script element processing model is not implemented.**  There is no
+  `HTMLScriptElement` platform object and no "prepare the script element"
+  step, so a script inserted through the DOM never runs, a script's `load` and
+  `error` events never fire, and `async_001.htm`, `load-error-events-*.html`
+  and the `execution-timing` tests that insert scripts through the DOM fail.
+  This is independent of the parser blocker above: what is missing is the
+  element's prepare/execute algorithm over the DOM mutation hooks and its own
+  event firing.
+- **`history` and the initial `about:blank` base URL are missing.**
+  `History` is not implemented (`history.length` throws `ReferenceError`), and
+  an initial about:blank document's about base URL is its own URL rather than
+  its creator's, so a relative `location.href = "..."` on a
+  `window.open()` initial document throws `SyntaxError` where the spec
+  resolves it against the creator's URL.  Blocks
+  `initial-empty-document/load-event-iframe-element.html`,
+  `iframe-src-aboutblank-navigate-immediately.html`,
+  `window-open-nourl.html`, `window-open-aboutblank.html` and
+  `window-open-history-length.html`.
+- **A script-created iframe's `contentWindow` is null immediately after
+  insertion** — the child navigable steps run at the end of the operation
+  (see "Remaining gaps" above), so
+  `initial-empty-document/load-pageshow-events-iframe-contentWindow.html`
+  cannot attach its listeners.
+
 ## Sandboxing
 
 `sandboxing.rs` owns the [sandboxing flag set](https://html.spec.whatwg.org/#sandboxing-flag-set):
@@ -489,16 +534,19 @@ Known gaps in the processing model:
   live document.
 - Lazy loading (`loading=lazy`), animation restart, EXIF density
   correction, CORS enforcement, and progressive/multipart image decoding
-  are not modeled.
+  are not modeled.  `empty-src-no-current-request.html` relies on lazy
+  loading to withhold the empty-source `error` event until the element is
+  inserted, so it fails when the element task runs before the two timers the
+  test waits on.
 - The `img` adopting steps are not observed, so adopting an element into
   another document does not re-run the algorithm.
 - Subresource URLs resolve against the document's URL only: a `<base href>`
   change is not reflected in the base URL captured by `DocumentProviders`.
-- The `Image(width, height)` legacy factory function is not implemented, so
-  `new Image()` throws; `available-images-onload.html`,
-  `Image-constructor.html` and WPT's `the-img-element/decode/` tests (which
-  construct their elements with it) are blocked on it, which leaves `decode()`
-  covered only indirectly by the enabled `the-img-element` tests.
+- `available-images-onload.html` needs `CanvasRenderingContext2D.drawImage`
+  (`CanvasDrawImage` is not implemented), and the `the-img-element/decode/`
+  tests fail on the decode itself (an `EncodingError`) and on the missing
+  `document.createHTMLDocument`, which leaves `decode()` covered only
+  indirectly by the enabled `the-img-element` tests.
 - The graphics process is the only image decoder, so the content process never
   reads image bytes itself: it ships each response body to graphics and runs
   step 27 of <https://html.spec.whatwg.org/#update-the-image-data> when

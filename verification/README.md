@@ -128,6 +128,7 @@ guarded by the state the code reaches it from:
 |---|---|
 | `DeferredScriptListed` | `prepare the script element`, which appends to the list of scripts that will execute when the document has finished parsing |
 | `ScriptReady` | a script's `ready to be parser-executed` flag |
+| `AsyncScriptListed` / `AsyncScriptExecuted` | `set of scripts that will execute as soon as possible`: a parsed `async` script joins it, and an executed one leaves it |
 | `StyleSheetBlocking` / `StyleSheetSettled` | `has a style sheet that is blocking scripts` |
 | `DelayTheLoadEvent` / `ReleaseLoadEventDelay` | `delay the load event` |
 | `StopParsing` | `the end` steps 3 to 6 |
@@ -144,8 +145,9 @@ model's `FinalizeCrossDocumentNavigation` requires the document to be
 load, which is the order the code runs.
 
 Each spin kind's goal is a predicate over the document's state (the head
-script's readiness and the absence of a script-blocking style sheet; both
-async script sets empty; no load event delay).  A spin that is registered with
+script's readiness and the absence of a script-blocking style sheet; the set
+of scripts that will execute as soon as possible empty — the in-order list is
+not modeled; no load event delay).  A spin that is registered with
 its goal already met still traces `SpinStarted` and resumes through its queued
 task, so the trace's `SpinStarted`/`SpinResumed` pairs always balance.
 

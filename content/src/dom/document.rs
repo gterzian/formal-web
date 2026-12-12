@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
@@ -22,6 +22,14 @@ fn canonical_document_dir(value: &str) -> &str {
     }
 }
 
+/// <https://html.spec.whatwg.org/#documentreadystate>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentReadiness {
+    Loading,
+    Interactive,
+    Complete,
+}
+
 /// <https://dom.spec.whatwg.org/#interface-document>
 #[gc_struct]
 pub struct Document {
@@ -31,6 +39,10 @@ pub struct Document {
     /// Model-local mirror of <https://html.spec.whatwg.org/#concept-environment-creation-url>.
     #[ignore_trace]
     pub creation_url: Url,
+
+    /// <https://html.spec.whatwg.org/#current-document-readiness>
+    #[ignore_trace]
+    pub current_document_readiness: Rc<Cell<DocumentReadiness>>,
 }
 
 impl Document {
@@ -43,6 +55,17 @@ impl Document {
         Self {
             node: Node::new(document, document_node_id, ec),
             creation_url,
+            current_document_readiness: Rc::new(Cell::new(DocumentReadiness::Loading)),
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-document-readystate>
+    pub(crate) fn ready_state(&self) -> &'static str {
+        // The readyState getter steps are to return this's current document readiness.
+        match self.current_document_readiness.get() {
+            DocumentReadiness::Loading => "loading",
+            DocumentReadiness::Interactive => "interactive",
+            DocumentReadiness::Complete => "complete",
         }
     }
 

@@ -45,7 +45,7 @@ pub(crate) fn fire_event(
     event_type: &str,
     bubbles: bool,
     time_millis: f64,
-    legacy_target_override: bool,
+    legacy_target_override: Option<EventTarget>,
 ) -> Completion<bool, Types> {
     // Step 1: If eventConstructor is not given, then let eventConstructor be Event.
     // (Event is always used for this code path.)
@@ -72,8 +72,21 @@ pub(crate) fn fire_event(
 
     // Step 5: Return the result of dispatching event at target, with
     // legacy target override flag set if set.
-    let path = build_path_for_target(target, legacy_target_override, ec);
-    dispatch_event(ec, &path, &event)
+    // Note: The override target is the target Window's associated Document,
+    // which a domain `EventTarget` carries no link to, so the caller that sets
+    // the flag supplies it.
+    dispatch_with_target_override(ec, target, &event, legacy_target_override)
+}
+
+/// <https://dom.spec.whatwg.org/#concept-event-dispatch>
+pub(crate) fn dispatch_with_target_override(
+    ec: &mut dyn ExecutionContext<Types>,
+    target: &dyn super::event::EventTargetAccess,
+    event: &Event,
+    target_override: Option<EventTarget>,
+) -> Completion<bool, Types> {
+    let path = build_path_for_target(target, target_override, ec);
+    dispatch_event(ec, &path, event)
 }
 
 /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
@@ -107,16 +120,18 @@ fn append_to_event_path(
 /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
 fn build_path_for_target(
     target_access: &dyn super::event::EventTargetAccess,
-    _legacy_target_override: bool,
+    target_override: Option<EventTarget>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Vec<EventPathItem> {
     let mut path: Vec<EventPathItem> = Vec::new();
 
+    // Step 2: Let targetOverride be target, if legacy target override flag is
+    // not given, and target's associated Document otherwise.
     // Step 6.3: Append to an event path with event, target, targetOverride,
     // relatedTarget, touchTargets, and false.
-    // Note: targetOverride, relatedTarget, and touchTargets are not yet modeled.
+    // Note: relatedTarget and touchTargets are not yet modeled.
     let et = target_access.get_event_target(ec);
-    append_to_event_path(&mut path, et.clone(), Some(et));
+    append_to_event_path(&mut path, et.clone(), Some(target_override.unwrap_or(et)));
 
     // Step 6.6: Let slottable be target, if target is a slottable…
     // Step 6.7: Let slotInClosedTree be false.
