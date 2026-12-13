@@ -15,11 +15,12 @@ VARIABLES
     group_cluster,
     cluster_site,
     cluster_group,
+    documents,
     trace_index
 
 vars == <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
           nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
-          cluster_group, trace_index>>
+          cluster_group, documents, trace_index>>
 
 Base == INSTANCE Navigation WITH
     NavIDs <- TraceNavIDs,
@@ -28,6 +29,8 @@ Base == INSTANCE Navigation WITH
     ClusterIDs <- TraceClusterIDs,
     SiteIDs <- TraceSiteIDs,
     OriginIDs <- TraceOriginIDs,
+    DocIDs <- TraceDocIDs,
+    MaxNavigationsPerNavigable <- 16,
     NONE <- NONE,
     navigables <- navigables,
     navigations <- navigations,
@@ -39,7 +42,8 @@ Base == INSTANCE Navigation WITH
     group_contexts <- group_contexts,
     group_cluster <- group_cluster,
     cluster_site <- cluster_site,
-    cluster_group <- cluster_group
+    cluster_group <- cluster_group,
+    documents <- documents
 
 TraceLength == Len(Trace)
 
@@ -103,15 +107,16 @@ UserAgentCompleteNavigableCreationTrace ==
 AttemptToPopulateTheHistoryEntrysDocumentTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent \in {"ObtainSimilarOriginWindowAgent", "ReuseActiveWindow"}
-    /\ Len(CurrentArgs) = 6
+    /\ Len(CurrentArgs) = 7
     /\ LET nk      == EventArg(1)
            nID     == EventArg(2)
-           group   == EventArg(3)
-           cluster == EventArg(4)
-           origin  == EventArg(5)
-           site    == EventArg(6)
+           doc     == EventArg(3)
+           group   == EventArg(4)
+           cluster == EventArg(5)
+           origin  == EventArg(6)
+           site    == EventArg(7)
        IN
-       /\ Base!AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
+       /\ Base!AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, site)
        /\ Advance
 
 UserAgentCreateNavigableTrace ==
@@ -138,7 +143,42 @@ ContentCompleteNavigableCreationTrace ==
     /\ Advance
     /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs,
                     navigationStartQueue, nav_group, nav_opener, group_contexts,
-                    group_cluster, cluster_site, cluster_group>>
+                    group_cluster, cluster_site, cluster_group, documents>>
+
+ParsingDoneTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ParsingDone"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!ParsingDone(EventArg(1))
+    /\ Advance
+
+DomContentLoadedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DomContentLoaded"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!DomContentLoaded(EventArg(1))
+    /\ Advance
+
+NothingDelaysLoadTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "NothingDelaysLoad"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!NothingDelaysLoad(EventArg(1))
+    /\ Advance
+
+DocumentLoadTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DocumentLoad"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!DocumentLoad(EventArg(1))
+    /\ Advance
+
+FinalizeCrossDocumentNavigationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "FinalizeCrossDocumentNavigation"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!FinalizeCrossDocumentNavigation(EventArg(1), EventArg(2))
+    /\ Advance
 
 \* A navigable is destroyed. The user agent removes the traversable it was
 \* told about, so the first event for a subtree runs the destruction, and the
@@ -156,7 +196,7 @@ DestroyChildNavigableTrace ==
           /\ Advance
        \/ /\ navID \notin DOMAIN navigables
           /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs,
-                         navigationStartQueue>>
+                         navigationStartQueue, documents>>
           /\ Advance
 
 NavigateTrace ==
@@ -202,6 +242,13 @@ CheckIfUnloadingIsCanceledTrace ==
        /\ navigations'[nk].status = status
        /\ Advance
 
+AbandonNavigationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "AbandonNavigation"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!AbandonNavigation(EventArg(1))
+    /\ Advance
+
 Done ==
     /\ trace_index > TraceLength
     /\ UNCHANGED vars
@@ -218,11 +265,19 @@ Next ==
     \/ SetOngoingNavigationTrace
     \/ StepsToFireBeforeUnloadTrace
     \/ CheckIfUnloadingIsCanceledTrace
+    \/ AbandonNavigationTrace
+    \/ ParsingDoneTrace
+    \/ DomContentLoadedTrace
+    \/ NothingDelaysLoadTrace
+    \/ DocumentLoadTrace
+    \/ FinalizeCrossDocumentNavigationTrace
     \/ Done
 
 TypeOK == Base!TypeOK
 
 FinalizedImpliesAllApproved == Base!FinalizedImpliesAllApproved
+
+LoadAfterDomContentLoaded == Base!LoadAfterDomContentLoaded
 
 TraceAccepted == trace_index = TraceLength + 1
 

@@ -713,10 +713,10 @@ mod tests {
     use url::Url;
 
     use crate::dom::{DOMException, EventTarget};
-    use crate::html::EnvironmentSettingsObject;
     use crate::html::structured_data::safe_passing_of_structured_data::{
         SerializeWithTransferResult, structured_clone, structured_deserialize_with_transfer,
     };
+    use crate::html::{EnvironmentSettingsObject, SandboxingFlagSet};
     use crate::js::Engine;
     use crate::webidl::bindings::register_interface_spec;
 
@@ -817,8 +817,15 @@ mod tests {
 
     fn production_settings() -> EnvironmentSettingsObject {
         let document = Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())));
-        EnvironmentSettingsObject::new(document, Url::parse("about:blank").expect("the URL parses"))
-            .expect("the production realm builds")
+        EnvironmentSettingsObject::new_in_realm(
+            None,
+            document,
+            Url::parse("about:blank").expect("the URL parses"),
+            None,
+            SandboxingFlagSet::default(),
+            None,
+        )
+        .expect("the production realm builds")
     }
 
     fn register_dom_exception(engine: &mut Engine) {

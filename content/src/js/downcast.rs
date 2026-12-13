@@ -10,7 +10,7 @@ use crate::html::{
     CanvasRenderingContext2D, DedicatedWorkerGlobalScope, HTMLAnchorElement, HTMLCanvasElement,
     HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement,
     HTMLVideoElement, MessageEvent, MessagePort, OffscreenCanvas,
-    OffscreenCanvasRenderingContext2D, Window, Worker, WorkerGlobalScope,
+    OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, Worker, WorkerGlobalScope,
 };
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -37,6 +37,10 @@ pub(crate) fn event_from_js_object(
             .or_else(|| {
                 data.downcast_ref::<MessageEvent>()
                     .map(|message_event| message_event.event().clone())
+            })
+            .or_else(|| {
+                data.downcast_ref::<PageTransitionEvent>()
+                    .map(|page_transition_event| page_transition_event.event().clone())
             })
             .or_else(|| {
                 data.downcast_ref::<MouseEvent>()
@@ -209,6 +213,9 @@ fn with_platform_reflector_slot_mut<R>(
     }
     if let Some(message_event) = data.downcast_mut::<MessageEvent>() {
         return Some(f(&mut message_event.event_mut().reflector));
+    }
+    if let Some(page_transition_event) = data.downcast_mut::<PageTransitionEvent>() {
+        return Some(f(&mut page_transition_event.event_mut().reflector));
     }
     if let Some(ui_event) = data.downcast_mut::<UIEvent>() {
         return Some(f(&mut ui_event.event_mut().reflector));

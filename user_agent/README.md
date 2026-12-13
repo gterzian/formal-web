@@ -87,6 +87,26 @@ similar-origin window agent` resolved for the destination origin.
 - The destination process booted with fallback viewport state, so the move
   re-sends the traversable's recorded viewport to it.
 
+## Overlapping navigations
+
+`navigate` handles each navigation independently and a newer one replaces the
+navigable's ongoing navigation ([`navigate`](https://html.spec.whatwg.org/#navigate)
+step 21), which leaves the earlier navigation to be abandoned at its next
+check.  The code finds it at three points, each tracing `AbandonNavigation`:
+after the beforeunload check, when the fetch completes, and when a
+finalization arrives for a superseded continuation (see
+`verification/README.md`, "Navigation scope").
+
+Beforeunload is dispatched to the navigable's document as the user agent tracks
+it.  Observed with overlapping navigations of one child navigable: the user
+agent completed a beforeunload check for a document the content process no
+longer held — no `StepsToFireBeforeUnload` was traced for that check, and the
+content process's `[nav] beforeunload result` line was absent, which is the
+`run_before_unload` branch that reports the navigable's outcome without running
+"steps to fire beforeunload".  The content process now traces that outcome (the
+one the user agent acts on) so the trace model stays complete.  The stale
+document dispatch itself is unfixed, and its cause was not investigated.
+
 ## One implementation per spec algorithm
 
 A spec algorithm the user agent and the content process both take part in gets

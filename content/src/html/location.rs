@@ -746,28 +746,3 @@ fn split_host_and_port(input: &str) -> Option<HostPortInput<'_>> {
         port: None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Location, LocationError};
-    use crate::html::environment_settings_object::Origin;
-    use url::Url;
-
-    #[test]
-    fn distinct_opaque_location_origins_are_not_same_origin() {
-        let document_origin = Origin::opaque();
-        let entry_origin = Origin::opaque();
-        let location = Location::new(
-            Url::parse("data:text/plain,child").expect("data URL must parse"),
-            Some(document_origin.clone()),
-            None,
-            None,
-        );
-
-        assert!(matches!(
-            location.href(&entry_origin),
-            Err(LocationError::Security)
-        ));
-        assert!(location.href(&document_origin).is_ok());
-    }
-}

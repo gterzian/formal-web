@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Concurrent navigation trace page</title>
+  </head>
+  <body>
+    <h1>Concurrent navigation trace page</h1>
+    <!-- Two child navigables navigate while each other's navigation is in
+         flight, so two navigation ids are used at the same time. -->
+    <iframe
+      src="concurrent-navigation-child-a.html"
+      width="200"
+      height="120"
+      title="Concurrent child A"
+    ></iframe>
+    <iframe
+      src="concurrent-navigation-child-b.html"
+      width="200"
+      height="120"
+      title="Concurrent child B"
+    ></iframe>
+    <!-- One child navigable navigates twice in one task: the second navigation
+         replaces the ongoing navigation, so the first is abandoned. -->
+    <iframe
+      src="concurrent-navigation-superseded.html"
+      width="200"
+      height="120"
+      title="Superseded child"
+    ></iframe>
+  </body>
+</html>

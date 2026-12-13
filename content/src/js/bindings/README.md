@@ -236,6 +236,19 @@ Bindings-layer mistakes the higher-level rules do not spell out:
 | Adding domain-specific conditionals to `content/src/webidl/bindings/` | The infra must stay generic; use the trait methods (`legacy_namespace()`, `constructor_length()`) to customize |
 | **Manually installing a namespace via `create_plain_object` + `create_builtin_fn`** | Use `WebIdlNamespace` + `register_namespace_spec` from `content/src/webidl/bindings/` instead.  The Web IDL infra handles namespace-object creation, member installation, and global registration automatically.  See `content/src/js/bindings/wasm/mod.rs` for a correct example, or `content/src/js/bindings/testutils/mod.rs`. |
 
+### Legacy factory functions
+
+`[LegacyFactoryFunction]` (e.g. `Image()` on `HTMLImageElement`) is a trait knob,
+not a conditional in the infra: the interface's `WebIdlInterface` impl returns
+the identifier and length from `legacy_factory_function()` and implements
+`run_legacy_factory_function(args, ec)`, which converts the IDL arguments, runs
+the domain algorithm, and returns the created platform object.
+`register_interface_spec` creates the built-in function, points its
+`prototype` at the interface prototype object (step 6 of "create a legacy
+factory function") and installs it on the global object.  A created node must
+be returned through the node wrapper cache (`resolve_element_object`) so a
+later lookup returns the same object instead of a second wrapper.
+
 ## Web IDL mixins
 
 A Web IDL [mixin](https://webidl.spec.whatwg.org/#idl-mixins) is included by

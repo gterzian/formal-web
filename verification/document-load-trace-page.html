@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Document load trace page</title>
+    <link rel="stylesheet" href="document-load-trace.css" />
+  </head>
+  <body>
+    <h1>Document load trace page</h1>
+    <!-- An image whose fetch delays the load event and settles on its own. -->
+    <img id="settling" src="../artifacts/images/sunset.png" alt="" width="32" height="32" />
+    <!-- An image whose fetch the deferred script below aborts. -->
+    <img id="cleared" src="../artifacts/images/checker.jpg" alt="" width="32" height="32" />
+    <script src="document-load-trace.js"></script>
+  </body>
+</html>

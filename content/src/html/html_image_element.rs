@@ -401,3 +401,40 @@ impl HTMLImageElement {
         Ok(promise)
     }
 }
+
+/// <https://html.spec.whatwg.org/#dom-image>
+pub(crate) fn image_legacy_factory_steps(
+    width: Option<u32>,
+    height: Option<u32>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<HTMLImageElement, Types> {
+    // Step 1: Let document be the current global object's associated Document.
+    let document_object = crate::js::platform_objects::document_object(ec)
+        .map_err(|error| ec.new_type_error(&format!("no current global object: {error:?}")))?;
+    let document = ec
+        .with_object_any(&document_object)
+        .and_then(|data| data.downcast_ref::<crate::dom::Document>().cloned())
+        .ok_or_else(|| ec.new_type_error("the current global object has no associated Document"))?;
+    // Step 2: Let img be the result of creating an element given document, "img",
+    // and the HTML namespace.
+    let node_id = document.create_element("img");
+    let image = HTMLImageElement::new(Rc::clone(&document.node.document), node_id, ec);
+    // Step 3: If width is given, then set an attribute value for img using "width"
+    // and width.
+    if let Some(width) = width {
+        image
+            .html_element
+            .element
+            .set_attribute("width", &width.to_string());
+    }
+    // Step 4: If height is given, then set an attribute value for img using
+    // "height" and height.
+    if let Some(height) = height {
+        image
+            .html_element
+            .element
+            .set_attribute("height", &height.to_string());
+    }
+    // Step 5: Return img.
+    Ok(image)
+}

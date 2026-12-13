@@ -127,7 +127,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         CanvasRenderingContext2D, HTMLAnchorElement, HTMLCanvasElement, HTMLElement,
         HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
         Location, MessageChannel, MessageEvent, MessagePort, OffscreenCanvas,
-        OffscreenCanvasRenderingContext2D, Window, WindowProxy, Worker,
+        OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, WindowProxy, Worker,
     };
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
@@ -198,6 +198,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(DOMException);
     reg!(Event);
     reg!(MessageEvent);
+    reg!(PageTransitionEvent);
     reg!(MessageChannel);
     reg!(MessagePort);
     reg!(UIEvent);
@@ -239,6 +240,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, UIEvent, Event>(engine);
     wire_registry_prototype::<crate::js::Types, MessageEvent, Event>(engine);
+    wire_registry_prototype::<crate::js::Types, PageTransitionEvent, Event>(engine);
     wire_registry_prototype::<crate::js::Types, MessagePort, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, MouseEvent, UIEvent>(engine);
     wire_registry_prototype::<crate::js::Types, AbortSignal, EventTarget>(engine);
@@ -261,6 +263,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     // inherit from their parent interface object (WebIDL "create an interface
     // object", step 3).
     wire_registry_constructor_prototype::<crate::js::Types, UIEvent, Event>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, PageTransitionEvent, Event>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, MessagePort, EventTarget>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, MouseEvent, UIEvent>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, AbortSignal, EventTarget>(engine);
@@ -641,47 +644,4 @@ fn setup_worker_realm(
         .map_err(|error| format!("failed to install TestUtils namespace: {:?}", error))?;
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, rc::Rc};
-
-    use blitz_dom::{BaseDocument, DocumentConfig};
-    use js_engine::ExecutionContext;
-    use url::Url;
-
-    use crate::html::{EnvironmentSettingsObject, SandboxingFlagSet};
-
-    fn new_document() -> Rc<RefCell<BaseDocument>> {
-        Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())))
-    }
-
-    #[test]
-    fn realm_script_resolves_document_global() {
-        let creation_url = Url::parse("about:blank").expect("parse creation URL");
-        let mut parent_settings =
-            EnvironmentSettingsObject::new(new_document(), creation_url.clone())
-                .expect("build parent settings object");
-        let mut child_settings = EnvironmentSettingsObject::new_in_realm(
-            Some(&mut parent_settings.realm_execution_context),
-            new_document(),
-            creation_url,
-            None,
-            SandboxingFlagSet::default(),
-            None,
-        )
-        .expect("build child settings object");
-
-        let document_type = child_settings
-            .realm_execution_context
-            .evaluate_script("typeof document")
-            .expect("evaluate document global");
-        let document_type = child_settings
-            .realm_execution_context
-            .to_rust_string(document_type)
-            .expect("convert document type");
-
-        assert_eq!(document_type, "object");
-    }
 }

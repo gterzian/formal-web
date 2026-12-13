@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use std::time::Instant;
+
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ipc_messages::content::{
     BeforeUnloadCheckId, DispatchEventEntry, DocumentId, NavigableId, NavigationId, PortId,
@@ -9,6 +11,7 @@ use ipc_messages::content::{
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::error;
 
+use crate::html::spin_the_event_loop::Spin;
 use crate::html::structured_data::safe_passing_of_structured_data::SerializeWithTransferResult;
 
 use super::timers::{MapOfActiveTimers, TimerRealm};
@@ -124,19 +127,42 @@ pub(crate) enum Task {
     /// <https://html.spec.whatwg.org/#steps-to-fire-beforeunload>
     RunBeforeUnload {
         document_id: DocumentId,
+        navigable_id: NavigableId,
         check_id: BeforeUnloadCheckId,
         navigation_id: NavigationId,
     },
+
+    /// The task step 3 of <https://html.spec.whatwg.org/#navigate-html> queues
+    /// ("have the parser process the implied EOF character"): it stops parsing
+    /// and runs "the end".
+    ProcessImpliedEof { document_id: DocumentId },
+
+    /// The task step 6.2 of
+    /// <https://html.spec.whatwg.org/#spin-the-event-loop> queues: it resumes
+    /// the algorithm that spun at the point after the spin.
+    ResumeSpin(Spin),
+
+    /// The task step 8 of <https://html.spec.whatwg.org/#the-end> queues: it
+    /// fires `DOMContentLoaded` at the document.
+    FireDomContentLoaded { document_id: DocumentId },
+
+    /// The task step 11 of <https://html.spec.whatwg.org/#the-end> queues: it
+    /// makes the document complete, fires `load` at the window and completely
+    /// finishes loading the document.
+    CompleteLoad { document_id: DocumentId },
 }
 
+/// A task and the time it was queued, so the event loop can order a due timer
+/// task (whose time is its expiry) against the tasks already queued.
+pub(crate) type QueuedTask = (Instant, Task);
 /// <https://html.spec.whatwg.org/#task-queue>
 /// Note: This one queue is shared by every task source: the handle the event
 /// loop waits on and the handles global scopes hold through
 /// [`EventLoopTaskSources`] are clones of the same channel.
 #[derive(Clone)]
 pub(crate) struct TaskQueue {
-    sender: Sender<Task>,
-    receiver: Receiver<Task>,
+    sender: Sender<QueuedTask>,
+    receiver: Receiver<QueuedTask>,
 }
 
 impl TaskQueue {
@@ -156,13 +182,21 @@ impl TaskQueue {
         // object set are not tracked.
         // Step 8: "Let queue be the task queue to which source is associated on event loop."
         // Step 9: "Append task to queue."
-        if let Err(error) = self.sender.send(task) {
+        // Note: The enqueue time orders a timer task (queued at its expiry)
+        // against the tasks queued before and after it.
+        if let Err(error) = self.sender.send((Instant::now(), task)) {
             error!("failed to queue a task on the event loop: {error}");
         }
     }
 
-    pub(crate) fn receiver(&self) -> Receiver<Task> {
+    pub(crate) fn receiver(&self) -> Receiver<QueuedTask> {
         self.receiver.clone()
+    }
+
+    /// Takes the oldest queued task without blocking, or `None` when the queue
+    /// is empty.
+    pub(crate) fn take_queued_task(&self) -> Option<QueuedTask> {
+        self.receiver.try_recv().ok()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

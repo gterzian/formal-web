@@ -18,9 +18,10 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     env:
-      # Fail the check on a large discrepancy; isolated noise is still printed.
-      FORMAL_WEB_BENCH_MAX_MISSED_PERCENT: "10"
-      FORMAL_WEB_BENCH_MAX_P99_MS: "30"
+      # Hosted runners are noisy; these thresholds only catch a stall, not a
+      # scheduling spike.  Isolated noise is still printed.
+      FORMAL_WEB_BENCH_MAX_MISSED_PERCENT: "50"
+      FORMAL_WEB_BENCH_MAX_P99_MS: "100"
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain

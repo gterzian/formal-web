@@ -80,6 +80,11 @@ subprocess working directory changes to `vendor/wpt/` (which contains a
 
 - **`tests/wpt/include.ini`** — Controls which WPT tests run by default.
   Uses `skip: true` at the root with `skip: false` opt-ins per file/directory.
+  A section's path is built from its indentation: every two spaces of indent
+  is one path component, and a section appends to the sections above it that
+  are less indented, so `html/foo/bar.html` is `[html]`, then `  [foo]`, then
+  `    [bar.html]`.  A section indented under the wrong parent selects the
+  wrong path, and the runner reports that path as missing.
 - **`tests/formal/include.ini`** — Same for local formal tests under
   `tests/formal/tests/`.
 - **`tests/wpt/meta/`** — WPT metadata (`.ini` files) that declare expected

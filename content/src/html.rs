@@ -16,6 +16,7 @@ pub(crate) mod channel_messaging;
 pub(crate) use channel_messaging::ChannelMessaging;
 pub(crate) mod common_microsyntaxes;
 pub(crate) mod dispatch;
+pub(crate) mod document_load;
 pub(crate) mod document_providers;
 pub(crate) mod dom_trees;
 pub(crate) mod environment_settings_object;
@@ -37,7 +38,9 @@ mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
 mod navigator;
+pub(crate) mod page_transition_event;
 pub(crate) mod sandboxing;
+pub(crate) mod spin_the_event_loop;
 pub(crate) mod structured_data;
 pub(crate) mod timers;
 pub(crate) mod ui_events;
@@ -91,6 +94,7 @@ pub use location::Location;
 pub(crate) use location::LocationError;
 pub(crate) use message_event::{MessageEvent, MessageEventInit};
 pub(crate) use messageport::{MessageChannel, MessagePort};
+pub(crate) use page_transition_event::{PageTransitionEvent, fire_a_page_transition_event};
 pub use window::Window;
 pub(crate) use window::window_computed_style_properties_for_element;
 pub(crate) use window::{PostMessageOptions, window_post_message_steps};
@@ -113,7 +117,7 @@ pub(crate) type NewRealmDocument = (
 /// The document <https://html.spec.whatwg.org/#creating-a-new-browsing-context>
 /// creates in this process, and the realm it runs in.
 pub(crate) struct CreatedDocument {
-    /// <https://html.spec.whatwg.org/#concept-document>
+    /// <https://html.spec.whatwg.org/#document>
     pub(crate) document_id: DocumentId,
     pub(crate) realm: NewRealmDocument,
 }

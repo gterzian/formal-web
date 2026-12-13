@@ -193,6 +193,13 @@ navigate() {
 navigate "verification/iframe-trace-page.html"
 settle 10
 
+# A page whose child navigables navigate while each other's navigation is in
+# flight, plus one child that navigates twice in one task (the second
+# navigation replaces the first): the Navigation model sees several navigation
+# ids used at the same time and a navigation abandoned by its successor.
+navigate "verification/concurrent-navigation-trace-page.html"
+settle 20
+
 # A page exercising the MessagePort workflow (channel creation, routed
 # messaging, and a transfer), so the MessagePort trace consumer has events to
 # validate.
@@ -217,6 +224,13 @@ settle 30
 # keeps the pipeline going.
 navigate "verification/animating-trace-page.html"
 settle 30
+
+# A page whose document load lifecycle the Navigation model records: a head
+# style sheet and a deferred external script gate script execution, two images
+# delay the load event, and the script's abort of the second image's fetch
+# releases that delay before `load`.
+navigate "verification/document-load-trace-page.html"
+settle 20
 
 webdriver_request DELETE "/session/${SESSION_ID}" >/dev/null
 SESSION_ID=""

@@ -8,11 +8,13 @@ CONSTANTS
     ClusterIDs,
     SiteIDs,
     OriginIDs,
+    DocIDs,
+    MaxNavigationsPerNavigable,
     NONE
 
 BeforeUnloadState  == {"Queued", "Approved", "Aborted"}
+DocPhases          == {"none", "parsing", "interactive", "complete"}
 NavigationStatus   == {"started", "finalized", "aborted"}
-NavigableNavStatus == {"WaitingForUnload", "Finalized", "InitiallyFinalized"}
 NavigableCreation  == {"content", "user-agent", "created"}
 
 VARIABLES
@@ -26,11 +28,19 @@ VARIABLES
     group_contexts,
     group_cluster,
     cluster_site,
-    cluster_group
+    cluster_group,
+    documents
 
 vars == <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
           nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
-          cluster_group>>
+          cluster_group, documents>>
+
+DefaultDocument ==
+    [ phase            |-> "none"
+    , navigable        |-> NONE
+    , navigation       |-> NONE
+    , delays           |-> FALSE
+    , domContentLoaded |-> FALSE ]
 
 ActiveNavigables  == DOMAIN navigables
 ActiveNavigations == DOMAIN navigations
@@ -56,11 +66,11 @@ TypeOK ==
         /\ navigables[n].creation \in NavigableCreation
         /\ navigables[n].doc_status \in {"loaded", "unloaded"}
         /\ navigables[n].before_unload_status \subseteq (BeforeUnloadState \X NkIDs)
-        /\ navigables[n].nav_status \in NavigableNavStatus
         /\ navigables[n].ongoing_nav_id \in (NkIDs \cup {NONE})
         /\ navigables[n].origin \in OriginIDs
         /\ navigables[n].site \in SiteIDs
         /\ navigables[n].cluster \in (ClusterIDs \cup {NONE})
+        /\ navigables[n].navigations_started \in 0..MaxNavigationsPerNavigable
     /\ \A nk \in ActiveNavigations :
         /\ navigations[nk].navigable \in NavIDs
         /\ navigations[nk].status \in NavigationStatus
@@ -75,6 +85,12 @@ TypeOK ==
     /\ group_cluster \in [GroupIDs -> [SiteIDs -> ClusterIDs \cup {NONE}]]
     /\ cluster_site \in [ClusterIDs -> SiteIDs \cup {NONE}]
     /\ cluster_group \in [ClusterIDs -> GroupIDs \cup {NONE}]
+    /\ \A d \in DocIDs :
+        /\ documents[d].phase \in DocPhases
+        /\ documents[d].navigable \in (NavIDs \cup {NONE})
+        /\ documents[d].navigation \in (NkIDs \cup {NONE})
+        /\ documents[d].delays \in BOOLEAN
+        /\ documents[d].domContentLoaded \in BOOLEAN
 
 Init ==
     /\ navigables  = [x \in {} |-> 0]
@@ -88,6 +104,7 @@ Init ==
     /\ group_cluster = [g \in GroupIDs |-> [s \in SiteIDs |-> NONE]]
     /\ cluster_site = [c \in ClusterIDs |-> NONE]
     /\ cluster_group = [c \in ClusterIDs |-> NONE]
+    /\ documents = [d \in DocIDs |-> DefaultDocument]
 
 \* Content creates the initial about:blank document of a child navigable in
 \* this process (the origin is the creator's, so the agent cluster is the
@@ -105,8 +122,8 @@ ContentCreateChildNavigable(nID, parentID, origin, site) ==
                      , creation             |-> "content"
                      , doc_status           |-> "loaded"
                      , before_unload_status |-> {}
-                     , nav_status           |-> "InitiallyFinalized"
                      , ongoing_nav_id       |-> NONE
+                     , navigations_started  |-> 0
                      , origin               |-> origin
                      , site                 |-> site
                      , cluster              |-> NONE ]
@@ -116,7 +133,7 @@ ContentCreateChildNavigable(nID, parentID, origin, site) ==
        /\ nav_opener' = [nav_opener EXCEPT ![nID] = NONE]
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* Content creates a top-level browsing context's initial about:blank document
 \* in this process: an auxiliary one (opener non-null, in the opener's group)
@@ -135,8 +152,8 @@ ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
                      , creation             |-> "content"
                      , doc_status           |-> "loaded"
                      , before_unload_status |-> {}
-                     , nav_status           |-> "InitiallyFinalized"
                      , ongoing_nav_id       |-> NONE
+                     , navigations_started  |-> 0
                      , origin               |-> origin
                      , site                 |-> site
                      , cluster              |-> NONE ]
@@ -147,7 +164,7 @@ ContentCreateTopLevelNavigable(nID, openerID, origin, site) ==
        /\ nav_opener' = [nav_opener EXCEPT ![nID] = openerID]
        /\ freeNavIDs' = freeNavIDs \ {nID}
     /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* The user agent creates a top-level browsing context and document itself: a
 \* new group, the agent cluster for the origin, the browsing context set and
@@ -164,8 +181,8 @@ UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
                      , creation             |-> "user-agent"
                      , doc_status           |-> "loaded"
                      , before_unload_status |-> {}
-                     , nav_status           |-> "InitiallyFinalized"
                      , ongoing_nav_id       |-> NONE
+                     , navigations_started  |-> 0
                      , origin               |-> origin
                      , site                 |-> site
                      , cluster              |-> cluster ]
@@ -178,7 +195,7 @@ UserAgentCreateNavigable(nID, group, cluster, origin, site) ==
        /\ group_cluster' = [group_cluster EXCEPT ![group][site] = cluster]
        /\ cluster_site' = [cluster_site EXCEPT ![cluster] = site]
        /\ cluster_group' = [cluster_group EXCEPT ![cluster] = group]
-    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue>>
+    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, documents>>
 
 \* The user agent completes a content-initiated creation: it resolves the
 \* agent cluster for the navigable's origin in its group (the group's cluster
@@ -205,7 +222,7 @@ UserAgentCompleteNavigableCreation(nID, group, cluster) ==
                             ![group] = IF navigables[nID].parent = NONE
                                        THEN @ \cup {nID} ELSE @]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
-                   nav_group, nav_opener>>
+                   nav_group, nav_opener, documents>>
 
 \* <https://html.spec.whatwg.org/#attempt-to-populate-the-history-entry's-document>
 \* One step: obtain a browsing context to use for the navigation response
@@ -213,11 +230,14 @@ UserAgentCompleteNavigableCreation(nID, group, cluster) ==
 \* document-owning steps of <https://html.spec.whatwg.org/#initialise-the-document-object>
 \* (step 10 reuses the initial about:blank document's Window, step 11.4 obtains
 \* a similar-origin window agent), and dispatch the load.
-AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site) ==
+AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, site) ==
     /\ nk \in ActiveNavigations
     /\ navigations[nk].navigable = nID
     /\ navigations[nk].status = "started"
     /\ nID \in ActiveNavigables
+    /\ navigables[nID].ongoing_nav_id = nk
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "none"
     /\ cluster \in ClusterIDs
     /\ \/ \* Step 9.2: the navigable keeps its browsing context and its group.
           /\ group = nav_group[nID]
@@ -252,12 +272,20 @@ AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
                          ![nID].origin = origin,
                          ![nID].site = site,
                          ![nID].cluster = cluster]
+    /\ documents' = [documents EXCEPT ![doc] =
+           [ phase            |-> "parsing"
+           , navigable        |-> nID
+           , navigation       |-> nk
+           , delays           |-> FALSE
+           , domContentLoaded |-> FALSE ]]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue>>
 
 \* A child navigable is destroyed (destroy a child navigable): it and its
 \* descendants leave the user agent's navigable set.  A top-level browsing
 \* context that leaves the browsing context set empties its group, which the
-\* user agent removes with its clusters.
+\* user agent removes with its clusters.  The destroyed ids are retired, not
+\* freed: reusing one would let creation and destruction repeat without
+\* bound.
 \* <https://html.spec.whatwg.org/#destroy-a-child-navigable>
 DestroyChildNavigable(nID) ==
     /\ nID \in ActiveNavigables
@@ -266,7 +294,6 @@ DestroyChildNavigable(nID) ==
        /\ \A n \in removed, nk \in ActiveNavigations :
               <<"Queued", nk>> \notin navigables[n].before_unload_status
        /\ navigables' = [n \in ActiveNavigables \ removed |-> navigables[n]]
-       /\ freeNavIDs' = freeNavIDs \cup removed
        /\ nav_group' = [n \in NavIDs |->
               IF n \in removed THEN NONE ELSE nav_group[n]]
        /\ nav_opener' = [n \in NavIDs |->
@@ -274,8 +301,8 @@ DestroyChildNavigable(nID) ==
               ELSE nav_opener[n]]
        /\ group_contexts' = [g \in GroupIDs |->
               group_contexts[g] \ removed]
-    /\ UNCHANGED <<navigations, freeNkIDs, navigationStartQueue, group_cluster,
-                   cluster_site, cluster_group>>
+    /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue, group_cluster,
+                   cluster_site, cluster_group, documents>>
 
 \* <https://html.spec.whatwg.org/#navigate>
 \* Step 7 creates the navigation id; the navigable must already have its
@@ -284,6 +311,7 @@ Navigate(navableID) ==
     /\ freeNkIDs # {}
     /\ navableID \in ActiveNavigables
     /\ navigables[navableID].creation \in {"user-agent", "created"}
+    /\ navigables[navableID].navigations_started < MaxNavigationsPerNavigable
     /\ LET nk == CHOOSE x \in freeNkIDs : TRUE
        IN
        /\ navigations' = navigations @@
@@ -292,8 +320,10 @@ Navigate(navableID) ==
                       , affected  |-> {} ])
        /\ freeNkIDs' = freeNkIDs \ {nk}
        /\ navigationStartQueue' = Append(navigationStartQueue, nk)
-    /\ UNCHANGED <<navigables, freeNavIDs, nav_group, nav_opener, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+    /\ navigables' = [navigables EXCEPT
+           ![navableID].navigations_started = @ + 1]
+    /\ UNCHANGED <<freeNavIDs, nav_group, nav_opener, group_contexts,
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* <https://html.spec.whatwg.org/#navigate>
 \* Step 21 sets the ongoing navigation; the navigable's inclusive descendants
@@ -314,14 +344,13 @@ SetOngoingNavigation(nk) ==
                   THEN [ navigables[n] EXCEPT
                          !.before_unload_status =
                              @ \cup {<<"Queued", nk>>},
-                         !.nav_status     = "WaitingForUnload",
                          !.ongoing_nav_id =
                              IF n = navableID THEN nk
                              ELSE navigables[n].ongoing_nav_id ]
                   ELSE navigables[n]]
     /\ navigationStartQueue' = Tail(navigationStartQueue)
     /\ UNCHANGED <<freeNavIDs, freeNkIDs, nav_group, nav_opener, group_contexts,
-                   group_cluster, cluster_site, cluster_group>>
+                   group_cluster, cluster_site, cluster_group, documents>>
 
 \* <https://html.spec.whatwg.org/#steps-to-fire-beforeunload>
 StepsToFireBeforeUnload(navableID, nk, outcome) ==
@@ -332,7 +361,7 @@ StepsToFireBeforeUnload(navableID, nk, outcome) ==
                    (@ \ {<<"Queued", nk>>}) \cup {<<outcome, nk>>}]
     /\ UNCHANGED <<navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
                    nav_group, nav_opener, group_contexts, group_cluster,
-                   cluster_site, cluster_group>>
+                   cluster_site, cluster_group, documents>>
 
 AllResolved(navableSet, nk) ==
     \A n \in navableSet \cap ActiveNavigables :
@@ -345,7 +374,8 @@ AnyAborted(navableSet, nk) ==
 
 \* <https://html.spec.whatwg.org/#checking-if-unloading-is-canceled>
 \* The check resolves all queued beforeunload outcomes: step 25.2 of
-\* <https://html.spec.whatwg.org/#navigate> continues unless it aborts.
+\* <https://html.spec.whatwg.org/#navigate> continues unless it aborts or the
+\* ongoing navigation changed.
 CheckIfUnloadingIsCanceled(nk) ==
     /\ LET nav       == navigations[nk]
            navableID == nav.navigable
@@ -356,7 +386,9 @@ CheckIfUnloadingIsCanceled(nk) ==
        /\ affected # {}
        /\ AllResolved(affected, nk)
        /\ LET newStatus ==
-                  IF AnyAborted(affected, nk) THEN "aborted"
+                  IF AnyAborted(affected, nk)
+                     \/ navigables[navableID].ongoing_nav_id # nk
+                  THEN "aborted"
                   ELSE "finalized"
           IN
           /\ navigations' =
@@ -365,18 +397,93 @@ CheckIfUnloadingIsCanceled(nk) ==
                  [n \in ActiveNavigables |->
                      IF n \in affected
                      THEN [ navigables[n] EXCEPT
-                            !.nav_status     = "Finalized",
                             !.ongoing_nav_id =
-                                IF n = navableID THEN NONE
+                                IF n = navableID
+                                   /\ navigables[n].ongoing_nav_id = nk
+                                THEN NONE
                                 ELSE navigables[n].ongoing_nav_id ]
                      ELSE navigables[n]]
     /\ UNCHANGED <<freeNavIDs, freeNkIDs, navigationStartQueue, nav_group,
                    nav_opener, group_contexts, group_cluster, cluster_site,
-                   cluster_group>>
+                   cluster_group, documents>>
+
+\* <https://html.spec.whatwg.org/#navigate>
+\* Step 25.2 and step 5.1 of
+\* <https://html.spec.whatwg.org/#populating-a-session-history-entry> abort a
+\* navigation whose navigable's ongoing navigation changed.
+AbandonNavigation(nk) ==
+    /\ LET nav == navigations[nk]
+       IN
+       /\ nav.status = "started"
+       /\ nav.navigable \in ActiveNavigables
+       /\ nav.affected # {}
+       /\ AllResolved(nav.affected, nk)
+       /\ navigables[nav.navigable].ongoing_nav_id # nk
+    /\ navigations' = [navigations EXCEPT ![nk].status = "aborted"]
+    /\ UNCHANGED <<navigables, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster,
+                   cluster_site, cluster_group, documents>>
 
 Done ==
     /\ \A nk \in ActiveNavigations :
            navigations[nk].status \in {"finalized", "aborted"}
+    /\ UNCHANGED vars
+
+\* <https://html.spec.whatwg.org/#the-end>
+\* The document stops parsing and "the end" starts.  Whether a parse-time fetch
+\* delayed the load event past this point is the environment's choice.
+ParsingDone(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "parsing"
+    /\ \E delayed \in BOOLEAN :
+         documents' = [documents EXCEPT
+                ![doc].phase = "interactive",
+                ![doc].delays = delayed]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#the-end>
+\* The task step 8 queued fires DOMContentLoaded.
+DomContentLoaded(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ ~documents[doc].domContentLoaded
+    /\ documents' = [documents EXCEPT ![doc].domContentLoaded = TRUE]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#the-end>
+\* The spins of steps 9 and 10 are resumed at once: the set of scripts that
+\* will execute as soon as possible is empty and nothing delays the load event.
+NothingDelaysLoad(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ documents[doc].delays
+    /\ documents' = [documents EXCEPT ![doc].delays = FALSE]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#the-end>
+\* The task step 11 queued fires load.  It shares a task queue with the
+\* DOMContentLoaded task, so it runs only after that task did.
+DocumentLoad(doc) ==
+    /\ doc \in DocIDs
+    /\ documents[doc].phase = "interactive"
+    /\ documents[doc].domContentLoaded
+    /\ ~documents[doc].delays
+    /\ documents' = [documents EXCEPT ![doc].phase = "complete"]
+    /\ UNCHANGED <<navigables, navigations, freeNavIDs, freeNkIDs, navigationStartQueue,
+                   nav_group, nav_opener, group_contexts, group_cluster, cluster_site,
+                   cluster_group>>
+
+\* <https://html.spec.whatwg.org/#finalize-a-cross-document-navigation>
+\* The user agent finalizes after the content process reported the load
+\* ("the end" step 11).
+FinalizeCrossDocumentNavigation(nk, doc) ==
+    /\ documents[doc].phase = "complete"
     /\ UNCHANGED vars
 
 Next ==
@@ -395,16 +502,29 @@ Next ==
     \/ \E nID       \in ActiveNavigables             : DestroyChildNavigable(nID)
     \/ \E nk        \in ActiveNavigations            : SetOngoingNavigation(nk)
     \/ \E nk        \in ActiveNavigations, nID \in ActiveNavigables,
+          doc      \in DocIDs,
           group    \in GroupIDs, cluster \in ClusterIDs,
           origin   \in OriginIDs, site \in SiteIDs :
-             AttemptToPopulateTheHistoryEntrysDocument(nk, nID, group, cluster, origin, site)
+             AttemptToPopulateTheHistoryEntrysDocument(nk, nID, doc, group, cluster, origin, site)
     \/ \E navableID \in ActiveNavigables,
           nk        \in NkIDs,
           outcome   \in {"Approved", "Aborted"}      : StepsToFireBeforeUnload(navableID, nk, outcome)
     \/ \E nk        \in ActiveNavigations            : CheckIfUnloadingIsCanceled(nk)
+    \/ \E nk        \in ActiveNavigations            : AbandonNavigation(nk)
+    \/ \E doc       \in DocIDs : ParsingDone(doc)
+    \/ \E doc       \in DocIDs : DomContentLoaded(doc)
+    \/ \E doc       \in DocIDs : NothingDelaysLoad(doc)
+    \/ \E doc       \in DocIDs : DocumentLoad(doc)
+    \/ \E nk        \in NkIDs, doc \in DocIDs : FinalizeCrossDocumentNavigation(nk, doc)
     \/ Done
 
-Spec == Init /\ [][Next]_vars
+Fairness ==
+    /\ \A doc \in DocIDs : WF_vars(ParsingDone(doc))
+    /\ \A doc \in DocIDs : WF_vars(DomContentLoaded(doc))
+    /\ \A doc \in DocIDs : WF_vars(NothingDelaysLoad(doc))
+    /\ \A doc \in DocIDs : WF_vars(DocumentLoad(doc))
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 FinalizedImpliesAllApproved ==
     \A nk \in ActiveNavigations :
@@ -474,5 +594,23 @@ AuxiliaryInOpenerGroup ==
                    /\ navigables[nav_opener[n]].cluster # NONE
                 THEN navigables[n].cluster = navigables[nav_opener[n]].cluster
                 ELSE TRUE
+
+\* ---- Document load lifecycle invariants ----
+
+\* load fires after DOMContentLoaded.
+LoadAfterDomContentLoaded ==
+    \A doc \in DocIDs :
+        documents[doc].phase = "complete" =>
+            documents[doc].domContentLoaded
+
+\* ---- Document load lifecycle liveness ----
+
+\* A document that stopped parsing and fired DOMContentLoaded is completed once
+\* nothing delays its load event.
+InteractiveDocumentCompletes ==
+    \A doc \in DocIDs :
+        (documents[doc].phase = "interactive"
+         /\ documents[doc].domContentLoaded)
+        ~> (documents[doc].phase = "complete")
 
 =============================================================================

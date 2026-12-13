@@ -17,12 +17,14 @@ use url::Url;
 
 use crate::{
     ContentDocument, ContentProcess, NavigableContainerState,
+    dom::document::DocumentReadiness,
     dom::event::EventTargetAccess,
     dom::fire_event,
     html::BrowsingContextCreation,
     html::HTMLElement,
     html::SandboxingFlagSet,
     html::create_a_new_browsing_context_and_document,
+    html::document_load::DocumentLoadState,
     html::document_providers::PaintDirty,
     html::navigate,
     html::sandboxing::{determine_the_creation_sandboxing_flags, parse_a_sandboxing_directive},
@@ -179,10 +181,10 @@ pub(crate) fn matches_about_blank(url: &Url) -> bool {
     // Step 1: "A URL matches about:blank if its scheme is "about", its path
     //          contains a single string "blank", its username and password are
     //          the empty string, and its host is null."
+    // Note: about:blank is a cannot-be-a-base URL, so its path is read with
+    // `path()`; `path_segments()` returns `None` for it.
     url.scheme() == "about"
-        && url.path_segments().is_some_and(|mut segments| {
-            segments.next() == Some("blank") && segments.next().is_none()
-        })
+        && url.path() == "blank"
         && url.username().is_empty()
         && url.password().is_none()
         && url.host().is_none()
@@ -418,7 +420,12 @@ fn create_a_new_child_navigable(
                     document: new_document,
                     settings,
                     providers: None,
-                    pending_document_load: None,
+                    finalize_url: String::new(),
+                    page_showing: false,
+                    deferred_scripts: Vec::new(),
+                    async_scripts: Vec::new(),
+                    load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
+                    ready_for_post_load_tasks: false,
                     navigable_container_states: HashMap::new(),
                     viewport_offset_x: 0.0,
                     viewport_offset_y: 0.0,
@@ -569,7 +576,7 @@ fn run_iframe_load_event_steps(
             msg
         })?;
 
-    fire_event(ec, &event_target, "load", time_millis, false)
+    fire_event(ec, &event_target, "load", false, time_millis, None)
         .map_err(|error| format!("fire_event failed: {error:?}"))?;
 
     // Step 7: "Unset childDocument's iframe load in progress flag."
@@ -588,13 +595,12 @@ pub(crate) fn run_iframe_load_event_steps_for_traversable(
     // steps given container") the iframe load event steps run on this
     // document's container.  The queued element task runs only after the
     // container document's parser-blocking scripts have executed ("the end"
-    // step 5 executes the scripts that will execute when the document has
+    // step 7 executes the scripts that will execute when the document has
     // finished parsing).  Here the container's parser-discovered scripts are
     // deferred to its document load completion instead, so while the
-    // container's load has not completed yet (pending_document_load is still
-    // set) the iframe load event steps are held back and fired by the
-    // container's load completion (fire_deferred_iframe_load_events) once its
-    // scripts have run.
+    // container's readiness is `interactive` (its list of scripts may still
+    // run) the iframe load event steps are held back and fired by the
+    // container's load completion (fire_deferred_iframe_load_events).
     let Some(document_id) = process
         .active_documents_by_traversable
         .get(&traversable_id)
@@ -615,10 +621,17 @@ pub(crate) fn run_iframe_load_event_steps_for_traversable(
         return Ok(());
     };
 
+    // Only the window between "the end" step 7 and step 11 defers the child's
+    // load event: that is when the parent's deferred scripts have yet to run.
+    // For a document that never reaches step 7 (an initial about:blank), the
+    // child's load event fires at once.
     let parent_not_loaded = process
         .documents
         .get(&parent_document_id)
-        .map(|document| document.pending_document_load.is_some())
+        .map(|document| {
+            document.settings.document.current_document_readiness.get()
+                == DocumentReadiness::Interactive
+        })
         .unwrap_or(false);
     if parent_not_loaded {
         if let Some(content_document) = process.documents.get_mut(&parent_document_id)
@@ -640,8 +653,8 @@ pub(crate) fn fire_deferred_iframe_load_events(
 ) -> Result<(), String> {
     // Preserves the ordering that "completely finish loading" step 4 gives via
     // its queued element task: the iframe load event steps run only after the
-    // container document's parser-discovered scripts, which this implementation
-    // defers to the parent's document load completion ("the end", steps 5-9).
+    // container document's parser-discovered scripts, which run at "the end"
+    // step 7, before the parent's own `load` (step 11).
     // Called by the parent's load completion.
     let pending: Vec<NodeId> = {
         let Some(content_document) = process.documents.get(&parent_document_id) else {

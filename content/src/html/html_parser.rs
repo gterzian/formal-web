@@ -243,8 +243,14 @@ impl<'m, 'doc> TreeSink for JsTreeSink<'m, 'doc> {
 }
 
 pub enum PendingParserScript {
-    External { src: String },
-    Inline { source: String },
+    External {
+        src: String,
+        is_async: bool,
+        is_defer: bool,
+    },
+    Inline {
+        source: String,
+    },
 }
 
 fn normalized_script_type(script_type: &str) -> String {
@@ -301,7 +307,7 @@ pub fn execute_parser_scripts(
 ) -> Result<(), String> {
     for script in scripts {
         match script {
-            PendingParserScript::External { src } => {
+            PendingParserScript::External { src, .. } => {
                 warn!("external script fetch is not implemented yet: {src}");
             }
             PendingParserScript::Inline { source } => {
@@ -327,6 +333,8 @@ fn parser_script_for_node(document: &BaseDocument, node_id: NodeId) -> Option<Pe
     if let Some(src) = element.attr(blitz_dom::local_name!("src")) {
         return Some(PendingParserScript::External {
             src: src.to_owned(),
+            is_async: element.attr(blitz_dom::local_name!("async")).is_some(),
+            is_defer: element.attr(blitz_dom::local_name!("defer")).is_some(),
         });
     }
     let source = node.text_content();

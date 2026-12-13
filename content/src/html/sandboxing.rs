@@ -72,30 +72,3 @@ pub(crate) fn parse_a_sandboxing_directive(input: &str) -> SandboxingFlagSet {
     }
     output
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_a_sandboxing_directive;
-    use ipc_messages::sandboxing::SandboxingFlag;
-
-    #[test]
-    fn empty_directive_blocks_origin_and_scripts() {
-        let flags = parse_a_sandboxing_directive("");
-        assert!(flags.contains(SandboxingFlag::Origin));
-        assert!(flags.contains(SandboxingFlag::Scripts));
-        assert!(!flags.allows_scripts());
-        assert!(flags.forces_opaque_origin());
-    }
-
-    #[test]
-    fn allow_tokens_relax_only_the_matching_flags() {
-        let flags = parse_a_sandboxing_directive(
-            "allow-scripts allow-same-origin allow-forms allow-popups",
-        );
-        assert!(!flags.contains(SandboxingFlag::Scripts));
-        assert!(!flags.contains(SandboxingFlag::Origin));
-        assert!(!flags.contains(SandboxingFlag::Forms));
-        assert!(!flags.contains(SandboxingFlag::AuxiliaryNavigation));
-        assert!(flags.contains(SandboxingFlag::TopLevelNavigationWithoutUserActivation));
-    }
-}

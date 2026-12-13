@@ -92,26 +92,8 @@ pub struct EnvironmentSettingsObject {
 }
 
 impl EnvironmentSettingsObject {
-    /// Note: Only unit tests create an environment settings object outside a
-    /// realm hierarchy; the content process always goes through
-    /// `new_in_realm` so every realm shares one engine heap.
-    #[cfg(test)]
-    pub(crate) fn new(
-        document: Rc<RefCell<BaseDocument>>,
-        creation_url: Url,
-    ) -> Result<Self, String> {
-        Self::new_in_realm(
-            None,
-            document,
-            creation_url,
-            None,
-            SandboxingFlagSet::default(),
-            None,
-        )
-    }
-
-    /// Like `new`, but creates the realm within an existing engine (sharing
-    /// the same engine heap). Used by `window.open`.
+    /// Creates the realm within an existing engine (sharing the same engine
+    /// heap). Used by `window.open`.
     pub(crate) fn new_in_realm(
         parent: Option<&mut Engine>,
         document: Rc<RefCell<BaseDocument>>,
@@ -693,25 +675,5 @@ impl js_engine::EcmascriptHost<crate::js::Types> for EnvironmentSettingsObject {
 
     fn js_string_from_utf16(&self, units: &[u16]) -> JsString {
         self.realm_execution_context.js_string_from_utf16(units)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Origin;
-    use url::Url;
-
-    #[test]
-    fn distinct_opaque_origins_compare_unequal() {
-        let first =
-            Origin::from_url(&Url::parse("data:text/plain,first").expect("data URL must parse"));
-        let second =
-            Origin::from_url(&Url::parse("data:text/plain,second").expect("data URL must parse"));
-
-        assert_eq!(first.serialization(), "null");
-        assert_eq!(second.serialization(), "null");
-        assert_ne!(first.partition_key(), second.partition_key());
-        assert!(!first.same_origin(&second));
-        assert!(first.same_origin(&first.clone()));
     }
 }

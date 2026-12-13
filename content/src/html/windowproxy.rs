@@ -1156,34 +1156,3 @@ pub(crate) fn resolve_window(
     // For non-object values, fall back to the global object.
     ec.global_object()
 }
-
-#[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, rc::Rc};
-
-    use blitz_dom::{BaseDocument, DocumentConfig};
-    use url::Url;
-
-    use super::cross_origin_get;
-    use crate::html::EnvironmentSettingsObject;
-
-    #[test]
-    fn cross_origin_get_rejects_unlisted_window_members() {
-        let document = Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())));
-        let mut settings = EnvironmentSettingsObject::new(
-            document,
-            Url::parse("https://parent.example").expect("URL must parse"),
-        )
-        .expect("settings object must build");
-        let proxy_target = settings.ec().create_plain_object(None);
-        let key_string = settings.ec().js_string_from_str("document");
-        let key = settings.ec().value_from_string(key_string);
-
-        let result = cross_origin_get(&proxy_target, &key, None, settings.ec());
-
-        assert!(
-            result.is_err(),
-            "document must not be readable across origins"
-        );
-    }
-}

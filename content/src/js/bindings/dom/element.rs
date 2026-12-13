@@ -65,6 +65,32 @@ impl WebIdlInterface<crate::js::Types> for Element {
             exposed: None,
         });
         def.add_attribute(AttributeDef {
+            id: "localName",
+            getter: get_local_name,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
+            id: "namespaceURI",
+            getter: get_namespace_uri,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
             id: "innerHTML",
             getter: get_inner_html,
             setter: Some(set_inner_html),
@@ -269,6 +295,29 @@ fn get_tag_name(
 ) -> Completion<JsValue, crate::js::Types> {
     let name = try_with_element_ref(this, ec, |element| element.tag_name())?;
     Ok(ec.value_from_string(ec.js_string_from_str(name.as_str())))
+}
+
+fn get_local_name(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let local_name = try_with_element_ref(this, ec, |element| element.local_name())?;
+    Ok(ec.value_from_string(ec.js_string_from_str(local_name.as_str())))
+}
+
+fn get_namespace_uri(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let namespace_uri = try_with_element_ref(this, ec, |element| element.namespace_uri())?;
+    match namespace_uri {
+        Some(namespace_uri) => {
+            Ok(ec.value_from_string(ec.js_string_from_str(namespace_uri.as_str())))
+        }
+        None => Ok(ec.value_null()),
+    }
 }
 
 fn get_inner_html(

@@ -7,7 +7,9 @@ use crate::html::{
     structured_data::safe_passing_of_structured_data::StructuredCloneOptions,
     window_computed_style_properties_for_element,
 };
-use crate::js::bindings::html::global_event_handlers::define_global_event_handlers;
+use crate::js::bindings::html::global_event_handlers::{
+    define_global_event_handlers, define_window_event_handlers,
+};
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 use crate::webidl::callback_function_value;
 
@@ -28,6 +30,7 @@ impl WebIdlInterface<crate::js::Types> for Window {
 
     fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
         define_global_event_handlers(def);
+        define_window_event_handlers(def);
         def.add_attribute(AttributeDef {
             id: "window",
             getter: get_window,
@@ -506,15 +509,30 @@ fn parse_transfer_sequence(
     Ok(transfer)
 }
 
+/// Reads an optional `USVString` argument, using its IDL default when the
+/// argument is omitted or `undefined`.
+fn optional_string(
+    args: &[JsValue],
+    index: usize,
+    default: &str,
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<String, crate::js::Types> {
+    match args.get(index) {
+        Some(value) if !crate::js::Types::value_is_undefined(value) => {
+            ec.to_rust_string(value.clone())
+        }
+        _ => Ok(String::from(default)),
+    }
+}
+
 fn open_method(
     this: &JsValue,
     args: &[JsValue],
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<JsValue, crate::js::Types> {
-    let undefined = ec.value_undefined();
-    let url = ec.to_rust_string(args.first().cloned().unwrap_or_else(|| undefined.clone()))?;
-    let target = ec.to_rust_string(args.get(1).cloned().unwrap_or_else(|| undefined.clone()))?;
-    let features = ec.to_rust_string(args.get(2).cloned().unwrap_or(undefined))?;
+    let url = optional_string(args, 0, "", ec)?;
+    let target = optional_string(args, 1, "_blank", ec)?;
+    let features = optional_string(args, 2, "", ec)?;
 
     let window = window_domain_from(this, ec)?;
     window.open(&url, &target, &features, ec)

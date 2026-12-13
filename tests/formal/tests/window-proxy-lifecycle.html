@@ -32,7 +32,7 @@ test(() => {
 async_test((t) => {
   const w = window.open('/__formal__/window-proxy-popup.html');
   assert_not_equals(w, null, 'popup opened');
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + 8000;
   function poll() {
     if (w.document !== null && w.document.title === 'window-proxy-popup target') {
       // The initial about:blank window was replaced by the popup page's
@@ -66,7 +66,7 @@ async_test((t) => {
   // cross-origin destination; the navigable's document is then created in
   // another content process.
   const crossSiteUrl = 'http://127.0.0.1:' + location.port + '/__formal__/window-proxy-popup.html';
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 8000;
   function navigateAndPoll() {
     if (w.document !== null && w.document.title === 'window-proxy-popup target') {
       // Assign through the proxy: the [PutForwards=href] setter forwards the

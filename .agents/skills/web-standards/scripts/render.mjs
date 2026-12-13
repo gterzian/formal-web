@@ -3,6 +3,8 @@ export const DOC_REMINDER = `
 ── Spec Doc Reminder ──
 When implementing from this spec:
 • Prefix each algorithm step with // Step N: <first words of spec step>
+• A definition written as one sentence (getter/setter steps, "To …", "must return")
+  is quoted verbatim in the body too, without a step number
 • Top doc comment on implementing functions/structs: spec anchor URL
 • // Note: only for discrepancies between code and spec text
 • Re-read the spec and compare against your code iteratively
