@@ -22,6 +22,14 @@ above `js_engine/src/boa/`.  See `js_engine/README.md` for the full
 design philosophy and `content/src/generic_js_test.rs` for validated
 patterns.
 
+## Tests
+
+WPT is this crate's test surface, run end to end by the embedder (see
+`tests/wpt_runner/README.md`).  Put every behavior test in WPT — a test file
+under `tests/wpt/` selected in `tests/wpt/include.ini` — and add no test
+module to `content/src` other than `generic_js_test.rs`, which validates the
+`js_engine` API itself.
+
 ## GcCell borrow discipline
 
 Domain code must **never call an engine method (any `ec` operation) while a

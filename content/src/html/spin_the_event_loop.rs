@@ -1,5 +1,7 @@
 //! <https://html.spec.whatwg.org/#spin-the-event-loop>
 
+use std::collections::HashMap;
+
 use ipc_messages::content::DocumentId;
 
 use crate::{ContentDocument, DeferredScriptState};
@@ -94,4 +96,73 @@ impl SpinEvent {
             | Self::DocumentDestroyed { document_id } => document_id,
         }
     }
+}
+
+/// The spins the window event loop has registered, in registration order, and
+/// the evaluation of step 6.1 of
+/// <https://html.spec.whatwg.org/#spin-the-event-loop> against the documents it
+/// runs.
+pub(crate) struct PendingSpins {
+    spins: Vec<Spin>,
+}
+
+impl PendingSpins {
+    pub(crate) fn new() -> Self {
+        Self { spins: Vec::new() }
+    }
+
+    /// Registers `spin`, returning whether its condition goal already holds,
+    /// in which case the caller queues step 6.2's task instead of leaving the
+    /// spin pending.
+    pub(crate) fn register(
+        &mut self,
+        spin: Spin,
+        documents: &HashMap<DocumentId, ContentDocument>,
+    ) -> bool {
+        // Step 6.1: Wait until the condition goal is met.
+        if goal_met(spin, documents) {
+            return true;
+        }
+        self.spins.push(spin);
+        false
+    }
+
+    /// Evaluates every pending spin `event` can wake, removing the ones whose
+    /// goal now holds (the caller queues step 6.2's task for each) and the ones
+    /// whose document is gone.
+    pub(crate) fn notify(
+        &mut self,
+        event: SpinEvent,
+        documents: &HashMap<DocumentId, ContentDocument>,
+    ) -> Vec<Spin> {
+        let mut resumed = Vec::new();
+        let mut index = 0;
+        while index < self.spins.len() {
+            let spin = self.spins[index];
+            if !spin.wakes_on(event) {
+                index += 1;
+                continue;
+            }
+            self.spins.remove(index);
+            if matches!(event, SpinEvent::DocumentDestroyed { .. }) {
+                // The document is gone, so the algorithm the spin would resume
+                // has nothing left to run for.
+                continue;
+            }
+            // Step 6.1: Wait until the condition goal is met.
+            if !goal_met(spin, documents) {
+                self.spins.insert(index, spin);
+                index += 1;
+                continue;
+            }
+            resumed.push(spin);
+        }
+        resumed
+    }
+}
+
+fn goal_met(spin: Spin, documents: &HashMap<DocumentId, ContentDocument>) -> bool {
+    documents
+        .get(&spin.document_id())
+        .is_some_and(|content_document| spin.goal_met(content_document))
 }

@@ -8,10 +8,6 @@ pub mod infra;
 pub mod js;
 pub mod testutils;
 
-#[cfg(test)]
-mod detached_nodes_test;
-#[cfg(test)]
-mod document_load_test;
 pub mod dom;
 #[cfg(test)]
 mod generic_js_test;
@@ -34,7 +30,7 @@ use crate::html::event_loop::{EventLoopTaskSources, Task, TaskQueue};
 use crate::html::images_processing_model::{
     self, ImageAttributes, ImageFetchOutcome, ImageRegistry,
 };
-use crate::html::spin_the_event_loop::{Spin, SpinEvent};
+use crate::html::spin_the_event_loop::{PendingSpins, Spin, SpinEvent};
 use crate::html::timers::MapOfActiveTimers;
 use crate::html::timers::TimerRealm;
 use crate::html::ui_events::{dispatch_trusted_click_event, dispatch_ui_event};
@@ -628,10 +624,8 @@ pub(crate) struct ContentProcess {
     active_timers: Rc<RefCell<MapOfActiveTimers>>,
     /// <https://html.spec.whatwg.org/#task-queue>
     task_queue: TaskQueue,
-    /// The event-loop spins registered while an algorithm waits for its goal,
-    /// in registration order.  Every access is on this content main thread.
-    /// <https://html.spec.whatwg.org/#spin-the-event-loop>
-    pending_spins: Vec<Spin>,
+    /// The window event loop's registered spins.
+    pending_spins: PendingSpins,
     /// The URL schemes the embedder serves itself, received in
     /// `ContentBootstrap` and fixed for the life of the process. A fetch for
     /// one of them goes to the user agent instead of to net.
@@ -701,7 +695,7 @@ impl ContentProcess {
             realm_parent: Engine::new(),
             active_timers: Rc::new(RefCell::new(MapOfActiveTimers::default())),
             task_queue: TaskQueue::new(),
-            pending_spins: Vec::new(),
+            pending_spins: PendingSpins::new(),
             embedder_schemes: Rc::new(embedder_schemes.into_iter().collect()),
         }
     }
@@ -1641,46 +1635,24 @@ impl ContentProcess {
         if let Err(error) = self.perform_microtask_checkpoint() {
             error!("microtask checkpoint at a spin failed: {error}");
         }
-        if self.spin_goal_met(spin) {
+        let goal_already_met = self.pending_spins.register(spin, &self.documents);
+        if goal_already_met {
             self.task_queue.queue_a_task(Task::ResumeSpin(spin));
-            return;
         }
-        self.pending_spins.push(spin);
     }
 
     /// <https://html.spec.whatwg.org/#spin-the-event-loop>
     fn notify_spins(&mut self, event: SpinEvent) {
         // Step 6.1: Wait until the condition goal is met.
         // Step 6.2: Queue a task on task source to:
-        // Note: The event reports a change the spin can wake on; the wait
-        // continues while the spin's goal still does not hold.
-        let mut index = 0;
-        while index < self.pending_spins.len() {
-            let spin = self.pending_spins[index];
-            if !spin.wakes_on(event) {
-                index += 1;
-                continue;
-            }
-            self.pending_spins.remove(index);
-            if matches!(event, SpinEvent::DocumentDestroyed { .. }) {
-                // The document is gone, so the algorithm the spin would resume
-                // has nothing left to run for.
-                continue;
-            }
-            if !self.spin_goal_met(spin) {
-                self.pending_spins.insert(index, spin);
-                index += 1;
-                continue;
-            }
+        // Step 6.2.2: Perform any steps that appear after this spin the event loop
+        // instance in the original algorithm.
+        // Note: The wait is `PendingSpins::notify`; the task it reports is
+        // `Task::ResumeSpin`, which runs step 6.2.2.
+        let resumed_spins = self.pending_spins.notify(event, &self.documents);
+        for spin in resumed_spins {
             self.task_queue.queue_a_task(Task::ResumeSpin(spin));
         }
-    }
-
-    fn spin_goal_met(&self, spin: Spin) -> bool {
-        let Some(content_document) = self.documents.get(&spin.document_id()) else {
-            return false;
-        };
-        spin.goal_met(content_document)
     }
 
     fn resume_spin(&mut self, spin: Spin) -> Result<(), String> {

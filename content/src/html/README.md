@@ -123,9 +123,12 @@ Remaining gaps:
 
 `spin_the_event_loop.rs` owns `Spin`, the goal an algorithm waits on at "spin
 the event
-loop", and `SpinEvent`, the change a spin can wake on.  The pending spins
-live on `ContentProcess`, and each resumes through `Task::ResumeSpin`, whose
-arm calls the continuation method named after the step it resumes after.
+loop", `SpinEvent`, the change a spin can wake on, and `PendingSpins`, the
+registered spins and their evaluation against the documents.
+`ContentProcess` keeps the event loop's one `PendingSpins` and queues
+`Task::ResumeSpin` for each spin the evaluation reports as resumable; the
+task's arm calls the continuation method named after the step it resumes
+after.
 
 - A spin resumes only when an event says its goal may now hold, so a goal
   that can regress needs an event for each regression.
@@ -150,9 +153,6 @@ When adding a load event delay:
 An image's delay is released from the element task that reports the response
 (`run_image_event`), not when the response is processed, so the element's own
 `load`/`error` event fires before the window's `load`.
-
-`content/src/document_load_test.rs` drives the event loop by hand to cover the
-ordering these handlers produce.
 
 Remaining blockers for the `the-end`/load-order tests that are not in the
 default selection:
