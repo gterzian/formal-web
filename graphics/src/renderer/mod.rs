@@ -21,7 +21,10 @@ use ipc_messages::graphics::{
 };
 use ipc_messages::media::VideoPaintId;
 use kurbo::Affine;
+use log::debug;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[cfg(target_os = "macos")]
 use objc2::rc::Retained;
@@ -130,12 +133,18 @@ pub struct ReadbackChannels<D> {
     /// Completed frames: delivered by the readback map callbacks (CPU path)
     /// and by the poll thread (zero-copy path).
     pub render_done_tx: crossbeam_channel::Sender<D>,
+    /// The device and Vello state shared by every webview of this graphics
+    /// process; a webview's renderer takes a handle here instead of building
+    /// its own.
+    pub shared_gpu: Rc<SharedGpu>,
 }
 
 impl<D> ReadbackChannels<D> {
     /// Create the channels plus the receivers, for the poll thread and the
     /// main loop.
-    pub fn new() -> (
+    pub fn new(
+        shared_gpu: Rc<SharedGpu>,
+    ) -> (
         Self,
         crossbeam_channel::Receiver<PollRequest<D>>,
         crossbeam_channel::Receiver<D>,
@@ -146,6 +155,7 @@ impl<D> ReadbackChannels<D> {
             Self {
                 poll_tx,
                 render_done_tx,
+                shared_gpu,
             },
             poll_rx,
             render_done_rx,
@@ -158,32 +168,51 @@ impl<D> Clone for ReadbackChannels<D> {
         Self {
             poll_tx: self.poll_tx.clone(),
             render_done_tx: self.render_done_tx.clone(),
+            shared_gpu: Rc::clone(&self.shared_gpu),
         }
     }
 }
 
 /// The shared per-webview GPU state every surface backend needs: the wgpu
 /// device, the Vello renderer, the image decoder, the video texture machinery,
-/// and the frame generation counter. Backend-specific state (surface buffers,
-/// staging buffers) lives on the concrete renderers.
-pub(crate) struct GpuContext {
+/// The GPU state one graphics process shares across every webview it
+/// composes: the wgpu device and Vello's renderer state (shader pipelines,
+/// glyph and image atlases).  A webview's renderer owns only its surface
+/// buffers and its image/video state, so opening another window does not
+/// build another device and atlas set.
+///
+/// The graphics event loop is single-threaded and composes one webview at a
+/// time, so the renderer and its scene are borrowed mutably for the duration
+/// of a render.
+pub struct SharedGpu {
     pub(crate) device_handle: wgpu_context::DeviceHandle,
-    vello_renderer: VelloRenderer,
-    vello_scene: VelloScene,
-    image_decoder: image::Decoder,
-    pub(crate) generation: u64,
-    #[cfg(target_os = "macos")]
-    video: video::VideoTextures,
+    pub(crate) vello: Rc<RefCell<VelloState>>,
 }
 
-impl GpuContext {
-    pub(crate) fn new() -> Result<Self, String> {
+impl SharedGpu {
+    pub fn new() -> Result<Self, String> {
         let features = wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE;
         let context = wgpu_context::WGPUContext::with_features_and_limits(Some(features), None);
         let device_handle = pollster::block_on(context.create_device_handle(None))
             .map_err(|e| format!("failed to create wgpu device: {e}"))?;
+        let vello = Rc::new(RefCell::new(VelloState::new(&device_handle)?));
+        debug!("[graphics-retained] shared gpu device and Vello renderer created");
+        Ok(Self {
+            device_handle,
+            vello,
+        })
+    }
+}
 
-        let vello_renderer = VelloRenderer::new(
+/// Vello's per-device state: the renderer and the scene recorded into it.
+pub(crate) struct VelloState {
+    renderer: VelloRenderer,
+    scene: VelloScene,
+}
+
+impl VelloState {
+    fn new(device_handle: &wgpu_context::DeviceHandle) -> Result<Self, String> {
+        let renderer = VelloRenderer::new(
             &device_handle.device,
             RendererOptions {
                 use_cpu: false,
@@ -193,16 +222,36 @@ impl GpuContext {
             },
         )
         .map_err(|e| format!("failed to create Vello renderer: {e}"))?;
-
         Ok(Self {
-            device_handle,
-            vello_renderer,
-            vello_scene: VelloScene::new(),
+            renderer,
+            scene: VelloScene::new(),
+        })
+    }
+}
+
+/// The per-webview GPU state: the shared device's handle, the shared Vello
+/// renderer, the image decoder, the video texture machinery, and the frame
+/// generation counter. Backend-specific state (surface buffers, staging
+/// buffers) lives on the concrete renderers.
+pub(crate) struct GpuContext {
+    pub(crate) device_handle: wgpu_context::DeviceHandle,
+    vello: Rc<RefCell<VelloState>>,
+    image_decoder: image::Decoder,
+    pub(crate) generation: u64,
+    #[cfg(target_os = "macos")]
+    video: video::VideoTextures,
+}
+
+impl GpuContext {
+    pub(crate) fn new(shared: &SharedGpu) -> Self {
+        Self {
+            device_handle: shared.device_handle.clone(),
+            vello: Rc::clone(&shared.vello),
             image_decoder: image::Decoder::new(),
             generation: 0,
             #[cfg(target_os = "macos")]
             video: video::VideoTextures::new(),
-        })
+        }
     }
 
     /// Decode one `<img>` resource into the image decoder's storage. Returns
@@ -213,10 +262,11 @@ impl GpuContext {
         id: &ImageIdentifier,
         encoded: &[u8],
     ) -> Result<image::StoredImageResult, String> {
+        let mut vello = self.vello.borrow_mut();
         self.image_decoder.store_image(
             &self.device_handle.device,
             &self.device_handle.queue,
-            &mut self.vello_renderer,
+            &mut vello.renderer,
             id,
             encoded,
         )
@@ -226,6 +276,23 @@ impl GpuContext {
     /// document was unloaded.
     pub(crate) fn release_images(&mut self, image_ids: &[ImageIdentifier]) {
         self.image_decoder.release_images(image_ids);
+    }
+
+    /// The retained image and (macOS) video state, as the surface backend's
+    /// `[graphics-retained]` diagnostic fragment.
+    pub(crate) fn retained_report(&self) -> String {
+        let (images, image_bytes) = self.image_decoder.retained();
+        #[cfg(target_os = "macos")]
+        {
+            let (frames, textures, video_bytes) = self.video.retained();
+            format!(
+                "image_surfaces={images} image_surface_bytes={image_bytes} video_frames={frames} video_textures={textures} video_bytes={video_bytes}"
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            format!("image_pixels={images} image_pixel_bytes={image_bytes}")
+        }
     }
 
     /// The raw Metal device backing this renderer (macOS), needed to create
@@ -255,18 +322,21 @@ impl GpuContext {
         #[cfg(target_os = "macos")]
         self.import_video_frames();
 
-        self.vello_scene.reset();
+        let mut vello = self.vello.borrow_mut();
+        let vello = &mut *vello;
+        vello.scene.reset();
         {
-            let mut painter = anyrender_vello::VelloScenePainter::new(&mut self.vello_scene);
+            let mut painter = anyrender_vello::VelloScenePainter::new(&mut vello.scene);
             painter.append_scene(scene.clone(), Affine::IDENTITY);
         }
 
         let view = target.create_view(&TextureViewDescriptor::default());
-        self.vello_renderer
+        vello
+            .renderer
             .render_to_texture(
                 &self.device_handle.device,
                 &self.device_handle.queue,
-                &self.vello_scene,
+                &vello.scene,
                 &view,
                 &RenderParams {
                     base_color: vello::peniko::Color::TRANSPARENT,
@@ -296,10 +366,11 @@ impl GpuContext {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("video-import"),
                 });
+        let mut vello = self.vello.borrow_mut();
         if self.video.record_imports(
             &mut encoder,
             &self.device_handle.device,
-            &mut self.vello_renderer,
+            &mut vello.renderer,
             Some(&raw_device),
         ) {
             self.device_handle.queue.submit([encoder.finish()]);
@@ -331,7 +402,16 @@ impl GpuContext {
     /// the renderer's lifetime.
     #[cfg(target_os = "macos")]
     pub(crate) fn retain_video_paints(&mut self, live: &HashSet<VideoPaintId>) {
-        self.video.retain(live, &mut self.vello_renderer);
+        let (frames_before, textures_before) = self.video.retained_counts();
+        let mut vello = self.vello.borrow_mut();
+        self.video.retain(live, &mut vello.renderer);
+        let (frames, textures, bytes) = self.video.retained();
+        debug!(
+            "[graphics-retained] video_frames={frames} video_textures={textures} video_bytes={bytes} (released_frames={} released_textures={}) live={}",
+            frames_before - frames,
+            textures_before - textures,
+            live.len()
+        );
     }
 }
 
@@ -354,6 +434,11 @@ impl SurfaceRingState {
             width,
             height,
         }
+    }
+
+    /// Receives a ring's logical size, for the retained-surface diagnostic.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     /// The buffer to render into this cycle: the one not used by the last
@@ -518,6 +603,10 @@ pub trait SurfaceRenderer {
     /// video or canvas). Layers that are merely offscreen stay in the live
     /// set and keep their buffers, so scrolling does not reallocate them.
     fn retain_layers(&mut self, live: &HashSet<CompositingLayerId>);
+
+    /// A one-line report of every resource this renderer still holds, for the
+    /// graphics process's `[graphics-retained]` diagnostic.
+    fn retained_report(&self) -> String;
 }
 
 #[cfg(target_os = "macos")]

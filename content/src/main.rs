@@ -3424,8 +3424,13 @@ impl ContentProcess {
                         0,
                     );
                     let mut next_shmem_key = 0usize;
+                    // The graphics compositor that registers these fonts is
+                    // the painting document's top-level webview, which is what
+                    // its font identifiers are scoped by.
+                    let painting_webview = WebviewId(document.top_level_traversable_id);
                     let prepared = self.font_sender.prepare_scene(
                         self.font_namespace,
+                        painting_webview,
                         scene,
                         &mut next_shmem_key,
                     );

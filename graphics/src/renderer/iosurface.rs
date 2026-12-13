@@ -9,7 +9,7 @@ use super::{
     SubmitOutcome, SurfaceBuffers, SurfaceRenderer, SurfaceRingState, frame_metadata,
     trace_composition,
 };
-use crate::iosurface::{IosurfaceTexture, create_shared_texture};
+use crate::iosurface::{IosurfaceTexture, create_shared_texture, padded_width};
 use ipc_messages::content::{ImageIdentifier, WebviewId};
 use ipc_messages::graphics::{CompositingLayerId, GraphicsEvent, LayerTopology, SurfacePayload};
 use ipc_messages::media::VideoPaintId;
@@ -50,6 +50,20 @@ pub struct IosurfaceRenderer {
 }
 
 impl IosurfaceRenderer {
+    /// The pixel bytes the retained layer surfaces hold.
+    fn layer_surface_bytes(&self) -> usize {
+        self.buffers
+            .values()
+            .map(|buffers| {
+                let (width, height) = buffers.ring().size();
+                usize::try_from(padded_width(width)).unwrap_or(0)
+                    * usize::try_from(height).unwrap_or(0)
+                    * 4
+                    * 2
+            })
+            .sum()
+    }
+
     /// Allocate the two shared IOSurface textures for the double buffer,
     /// using `first_texture_id` as the id of the first texture.
     fn allocate_textures(
@@ -82,7 +96,7 @@ impl SurfaceRenderer for IosurfaceRenderer {
 
     fn new(channels: ReadbackChannels<SharedRenderData>) -> Result<Self, String> {
         Ok(Self {
-            gpu: GpuContext::new()?,
+            gpu: GpuContext::new(&channels.shared_gpu),
             channels,
             buffers: HashMap::new(),
             texture_id_counter: 1,
@@ -322,12 +336,21 @@ impl SurfaceRenderer for IosurfaceRenderer {
             })
             .collect();
         self.gpu.retain_video_paints(&live_videos);
-        if self.buffers.len() != before {
-            debug!(
-                "[iosurface] released {} layer buffers (live={})",
-                before - self.buffers.len(),
-                self.buffers.len()
-            );
-        }
+        let retained_bytes = self.layer_surface_bytes();
+        debug!(
+            "[graphics-retained] layer_surfaces={} layer_surface_bytes={retained_bytes} released={} live_layers={}",
+            self.buffers.len(),
+            before - self.buffers.len(),
+            live.len()
+        );
+    }
+
+    fn retained_report(&self) -> String {
+        format!(
+            "layer_surfaces={} layer_surface_bytes={} {}",
+            self.buffers.len(),
+            self.layer_surface_bytes(),
+            self.gpu.retained_report()
+        )
     }
 }

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use uuid::Uuid;
 use verification::TraceSender;
@@ -582,13 +583,44 @@ pub struct FontIdentifier {
 }
 
 impl FontIdentifier {
-    pub fn from_font_data(namespace: u64, font_data: &FontData) -> Self {
+    /// A font's identity within its sender's namespace and the webview the
+    /// sender paints into: the webview, the font's bytes and its face index,
+    /// mixed into one id.  The receiver deduplicates registrations by this
+    /// identifier, so deriving it from the bytes keeps a webview's font table
+    /// bounded by the fonts it draws rather than by the number of documents
+    /// that painted into it; the webview is part of the hash because one
+    /// content process paints into several webviews (`window.open`,
+    /// same-origin child navigables), each with its own font table.
+    ///
+    /// `font_bytes_hash` is [`font_bytes_hash`]'s result; it is passed in so
+    /// the caller can cache the O(font size) scan (see
+    /// `FontTransportSender`).
+    pub fn from_font_data(
+        namespace: u64,
+        webview: WebviewId,
+        font_bytes_hash: u64,
+        index: u32,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        webview.hash(&mut hasher);
+        font_bytes_hash.hash(&mut hasher);
+        index.hash(&mut hasher);
         Self {
             namespace,
-            blob_id: font_data.data.id(),
-            index: font_data.index,
+            blob_id: hasher.finish(),
+            index,
         }
     }
+}
+
+/// The content hash of a font's bytes and face index.  Scanning every font in
+/// a paint is what [`FontIdentifier::from_font_data`] must not do per command:
+/// the scan is O(font size) and a scene names a font once per text run.
+pub fn font_bytes_hash(font_data: &FontData) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    font_data.data.data().hash(&mut hasher);
+    font_data.index.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -626,9 +658,19 @@ pub struct PreparedScene {
     pub font_shmem: HashMap<usize, ipc::IpcSharedRegion>,
 }
 
+/// The number of font-content hashes the transport sender keeps cached.  The
+/// cache only avoids re-scanning a font's bytes once per paint command, so
+/// clearing it costs one scan per font the next paint draws.
+const CACHED_FONT_HASH_LIMIT: usize = 1024;
+
 #[derive(Debug, Default)]
 pub struct FontTransportSender {
     sent_fonts: HashSet<FontIdentifier>,
+    /// The content hash of each font blob, keyed by the blob's own allocation
+    /// id and face index.  Hashing is O(font size) and a scene names a font
+    /// once per text run, so the result is reused across every command of the
+    /// paints that share the same `FontData`.
+    font_hashes: HashMap<(u64, u32), u64>,
 }
 
 impl FontTransportSender {
@@ -638,6 +680,7 @@ impl FontTransportSender {
     pub fn prepare_scene(
         &mut self,
         font_namespace: u64,
+        painting_webview: WebviewId,
         scene: Scene,
         next_shmem_key: &mut usize,
     ) -> PreparedScene {
@@ -645,12 +688,29 @@ impl FontTransportSender {
         let mut scene_font_ids = HashMap::new();
         let mut registered_fonts = Vec::new();
         let mut font_shmem: HashMap<usize, ipc::IpcSharedRegion> = HashMap::new();
+        if self.font_hashes.len() >= CACHED_FONT_HASH_LIMIT {
+            self.font_hashes.clear();
+        }
+        let FontTransportSender {
+            sent_fonts,
+            font_hashes,
+        } = self;
         let commands = scene
             .commands
             .into_iter()
             .map(|command| {
                 SerializableRenderCommand::from_render_command(command, &mut |font_data_ref| {
-                    let font_id = FontIdentifier::from_font_data(font_namespace, font_data_ref);
+                    let bytes_hash =
+                        *match font_hashes.entry((font_data_ref.data.id(), font_data_ref.index)) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(font_bytes_hash(font_data_ref)),
+                        };
+                    let font_id = FontIdentifier::from_font_data(
+                        font_namespace,
+                        painting_webview,
+                        bytes_hash,
+                        font_data_ref.index,
+                    );
                     let next_scene_font_id = font_ids.len() as u32;
                     let scene_font_id = match scene_font_ids.entry(font_id) {
                         Entry::Occupied(entry) => *entry.get(),
@@ -661,7 +721,7 @@ impl FontTransportSender {
                         }
                     };
 
-                    if self.sent_fonts.insert(font_id) {
+                    if sent_fonts.insert(font_id) {
                         let (font, raw_data) =
                             RegisteredFont::from_font_data(font_id, font_data_ref, *next_shmem_key);
                         *next_shmem_key += 1;
@@ -709,6 +769,13 @@ impl FontTransportReceiver {
                 entry.insert(font.into_font_data_from_bytes(data.clone()));
             }
         }
+    }
+
+    /// The retained font registrations: how many, and the font bytes they
+    /// hold, for the graphics process's retained-surface diagnostic.
+    pub fn retained(&self) -> (usize, usize) {
+        let bytes = self.fonts.values().map(|font| font.data.data().len()).sum();
+        (self.fonts.len(), bytes)
     }
 
     pub fn resolve_font(&self, font_ids: &[FontIdentifier], scene_font_id: u32) -> FontData {
@@ -1904,7 +1971,12 @@ mod tests {
         let scene = scene_with_glyph(&font, 7, 12.0, 18.0);
         let mut sender = FontTransportSender::default();
         let mut next_shmem_key = 0;
-        let prepared = sender.prepare_scene(11, scene.clone(), &mut next_shmem_key);
+        let prepared = sender.prepare_scene(
+            11,
+            WebviewId(NavigableId::from_u128(1)),
+            scene.clone(),
+            &mut next_shmem_key,
+        );
 
         assert_eq!(prepared.scene.font_ids.len(), 1);
         assert_eq!(prepared.registered_fonts.len(), 1);
@@ -1970,7 +2042,12 @@ mod tests {
 
         let mut sender = FontTransportSender::default();
         let mut next_shmem_key = 0;
-        let prepared = sender.prepare_scene(17, scene.clone(), &mut next_shmem_key);
+        let prepared = sender.prepare_scene(
+            17,
+            WebviewId(NavigableId::from_u128(1)),
+            scene.clone(),
+            &mut next_shmem_key,
+        );
         assert_eq!(prepared.scene.font_ids.len(), 1);
         assert_eq!(prepared.registered_fonts.len(), 1);
         assert_eq!(prepared.scene.summary().font_refs, 1);
@@ -2043,7 +2120,12 @@ mod tests {
 
         let mut sender = FontTransportSender::default();
         let mut next_shmem_key = 0;
-        let prepared = sender.prepare_scene(29, scene, &mut next_shmem_key);
+        let prepared = sender.prepare_scene(
+            29,
+            WebviewId(NavigableId::from_u128(1)),
+            scene,
+            &mut next_shmem_key,
+        );
         let expected_recorded = prepared.scene.clone();
         let (paint_frame, shmem_regions) = PaintFrame::new(
             WebviewId(NavigableId::from_u128(9)),
@@ -2161,7 +2243,12 @@ mod tests {
 
         let mut sender = FontTransportSender::default();
         let mut next_shmem_key = 0;
-        let prepared = sender.prepare_scene(37, scene, &mut next_shmem_key);
+        let prepared = sender.prepare_scene(
+            37,
+            WebviewId(NavigableId::from_u128(1)),
+            scene,
+            &mut next_shmem_key,
+        );
         let expected_recorded = prepared.scene.clone();
         let bytes = super::serialize_scene_to_vec(&expected_recorded)
             .expect("scene with gradient, image, glyph run and feImage should serialize");
@@ -2280,7 +2367,12 @@ mod tests {
         let scene = scene_with_glyph(&font, 7, 12.0, 18.0);
         let mut sender = FontTransportSender::default();
         let mut next_shmem_key = 0;
-        let prepared = sender.prepare_scene(23, scene, &mut next_shmem_key);
+        let prepared = sender.prepare_scene(
+            23,
+            WebviewId(NavigableId::from_u128(7)),
+            scene,
+            &mut next_shmem_key,
+        );
         let expected_recorded = prepared.scene.clone();
         let (paint_frame, shmem_regions) = PaintFrame::new(
             WebviewId(NavigableId::from_u128(7)),
@@ -2320,6 +2412,7 @@ mod tests {
         let mut next_shmem_key = 0;
         let prepared = sender.prepare_scene(
             31,
+            WebviewId(NavigableId::from_u128(1)),
             scene_with_glyph(&font, 9, 4.0, 6.0),
             &mut next_shmem_key,
         );
@@ -2356,6 +2449,7 @@ mod tests {
 
         let first_prepared = sender.prepare_scene(
             29,
+            WebviewId(NavigableId::from_u128(7)),
             scene_with_glyph(&font, 7, 12.0, 18.0),
             &mut next_shmem_key,
         );
@@ -2388,6 +2482,7 @@ mod tests {
 
         let second_prepared = sender.prepare_scene(
             29,
+            WebviewId(NavigableId::from_u128(7)),
             scene_with_glyph(&font, 8, 28.0, 18.0),
             &mut next_shmem_key,
         );

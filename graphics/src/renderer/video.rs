@@ -678,6 +678,28 @@ impl VideoTextures {
         });
     }
 
+    /// Whether any stored frame or imported texture remains, for the
+    /// retained-surface diagnostic.
+    pub(super) fn retained_counts(&self) -> (usize, usize) {
+        (self.frames.len(), self.textures.len())
+    }
+
+    /// The retained video state: stored frames, imported textures, and the
+    /// pixel-buffer bytes the frames hold, for the retained-surface
+    /// diagnostic.
+    pub(super) fn retained(&self) -> (usize, usize, usize) {
+        let bytes = self
+            .frames
+            .values()
+            .map(|frame| {
+                usize::try_from(frame.width).unwrap_or(0)
+                    * usize::try_from(frame.height).unwrap_or(0)
+                    * 4
+            })
+            .sum();
+        (self.frames.len(), self.textures.len(), bytes)
+    }
+
     /// Convert every stored raw frame whose generation is newer than the
     /// last imported one into `encoder`, recording the NV12→RGBA passes.
     /// The caller submits the encoder right before Vello's render submits,

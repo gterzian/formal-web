@@ -1,11 +1,15 @@
 //! Verify the 64-multiple width padding produces usable Metal textures.
 #![cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 use graphics::iosurface::padded_width;
-use graphics::renderer::{IosurfaceRenderer, ReadbackChannels, SharedRenderData, SurfaceRenderer};
+use graphics::renderer::{
+    IosurfaceRenderer, ReadbackChannels, SharedGpu, SharedRenderData, SurfaceRenderer,
+};
 
 #[test]
 fn iosurface_dimension_constraints() {
-    let (channels, _poll_rx, _render_done_rx) = ReadbackChannels::<SharedRenderData>::new();
+    let shared_gpu = std::rc::Rc::new(SharedGpu::new().expect("shared gpu"));
+    let (channels, _poll_rx, _render_done_rx) =
+        ReadbackChannels::<SharedRenderData>::new(shared_gpu);
     let renderer = IosurfaceRenderer::new(channels).expect("renderer");
     let mut texture_id = 0u64;
     let sizes = [

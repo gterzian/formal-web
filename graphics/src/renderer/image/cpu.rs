@@ -7,20 +7,28 @@ use std::io::Cursor;
 use image::{ImageFormat as CrateImageFormat, ImageReader};
 use ipc_messages::content::ImageIdentifier;
 use ipc_messages::graphics::{DecodedImage, ImageFormat};
+use log::debug;
 use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat as PenikoImageFormat};
 use vello::Renderer as VelloRenderer;
 
 use super::{ImageDecoder, StoredImage, StoredImageResult};
-
-pub(crate) struct CpuImageDecoder {
-    images: HashMap<ImageIdentifier, (ImageData, DecodedImage)>,
-}
 
 impl ImageDecoder for CpuImageDecoder {
     fn new() -> Self {
         Self {
             images: HashMap::new(),
         }
+    }
+
+    /// The retained decoded images: how many, and the pixel bytes they hold,
+    /// for the retained-surface diagnostic.
+    fn retained(&self) -> (usize, usize) {
+        let bytes = self
+            .images
+            .values()
+            .map(|(image, _)| (image.width * image.height * 4) as usize)
+            .sum();
+        (self.images.len(), bytes)
     }
 
     fn store_image(
@@ -65,6 +73,8 @@ impl ImageDecoder for CpuImageDecoder {
             height,
         };
         self.images.insert(id.clone(), (image.clone(), decoded));
+        let (images, bytes) = self.retained();
+        debug!("[graphics-retained] image_pixels={images} image_pixel_bytes={bytes}");
         Ok((
             StoredImage {
                 image_data: Some(image),
@@ -75,9 +85,15 @@ impl ImageDecoder for CpuImageDecoder {
     }
 
     fn release_images(&mut self, image_ids: &[ImageIdentifier]) {
+        let before = self.images.len();
         for image_id in image_ids {
             self.images.remove(image_id);
         }
+        let (images, bytes) = self.retained();
+        debug!(
+            "[graphics-retained] image_pixels={images} image_pixel_bytes={bytes} released={}",
+            before - images
+        );
     }
 }
 
