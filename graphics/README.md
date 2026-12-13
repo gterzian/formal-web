@@ -29,6 +29,13 @@ the renderer exactly like the media backend
 renderers (`renderer/cpu.rs`, `renderer/iosurface.rs`) are the only
 compiled-per-configuration parts.
 
+Every webview of a process shares one GPU device and one Vello renderer
+(`SharedGpu`: device, shader pipelines, glyph and image atlases); a webview's
+renderer owns only its surface buffers, image decoder and video textures.
+Neither `RegisterWebview` nor a child navigable may build a device or renderer
+of its own: opening a window or a tab would otherwise allocate another full
+GPU pipeline and atlas set, which is IOKit footprint invisible to RSS.
+
 ## Surface delivery invariants
 
 The cross-process render cycle is documented in `user_agent/README.md`
@@ -54,10 +61,13 @@ must keep the model's checks true
   set (`Compositor::live_layer_ids`) to `SurfaceRenderer::retain_layers`,
   and the renderer releases every other layer's ring and (macOS) video
   textures. A navigated-away frame gets a fresh `FrameId` and is dropped
-  from the compositor's committed set, so its two surfaces are released on
-  the next composition. A merely offscreen layer stays in the compositor's
-  committed set, so it stays live and keeps its buffers — scrolling does
-  not reallocate them.
+  from the compositor's committed set, so its two surfaces are released
+  when the navigation finalizes (or on the next composition). A merely
+  offscreen layer stays in the compositor's committed set, so it stays live
+  and keeps its buffers — scrolling does not reallocate them.
+- A media pipeline's destruction (`MediaDestroy`) drops its video frame
+  from the compositor, so its layer surface and decoded pixel buffer are
+  released with the pipeline instead of waiting for the document to go.
 - The graphics event loop only sees the `SurfaceRenderer` trait
   (`submit_layers`, `handle_render_done`, `retain_layers`); the double
   buffer is hidden inside
@@ -315,7 +325,13 @@ only on the frame that first draws it (every later frame names it by id). A
 drop that skipped registration would leave the following frames asking for a
 font this process never received, which `FontTransportReceiver::resolve_font`
 reports by asserting on the unknown font id rather than drawing with an empty
-font.
+font. The id is derived from the font's bytes, face index and the webview the
+sender paints into, so successive documents in one webview resolve to the
+same registration and the transport table is bounded by the fonts the webview
+draws, not by the number of documents that painted.  The sender caches the
+bytes hash per font blob: a scene names a font once per text run, and scanning
+a multi-megabyte font per run would make every paint (and so every scroll)
+linear in the number of text runs.
 
 Two gates keep that path from doing redundant work:
 
@@ -337,7 +353,47 @@ the UA releases the in-flight content update for the two kinds that serve one
 (see `user_agent/README.md`, "Video frames: a composition with no content
 update").
 
+## Retained-resource diagnostics
+
+Start the graphics process with `RUST_LOG=graphics=debug` (helpers inherit the
+embedder's environment) and read the `[graphics-retained]` lines. Every drop
+point logs what it still retains after it ran: `layer_surfaces` and their
+bytes, `image_surfaces`/`image_surface_bytes` (IOSurface backend) or
+`image_pixels`/`image_pixel_bytes` (CPU backend), `video_frames`,
+`video_textures` and their bytes, `fonts` and `font_bytes`, plus the
+compositor and webview counts at unregister and navigation. `summary` lines
+aggregate the same counters at navigation and media-destroy points, together
+with the process-wide maps (`image_owners`, `pipelines`, `canvases_routed`,
+`webviews`):
+
+```
+[graphics-retained] summary webview=… committed=0 pending=0 videos=0 canvases=0
+  images=0 image_owners=0 pipelines=0 canvases_routed=0 webviews=1
+  layer_surfaces=0 layer_surface_bytes=0 image_surfaces=0
+  image_surface_bytes=0 video_frames=0 video_textures=0 video_bytes=0
+```
+
+The font table is reported by the `decode_frame` lines (`fonts=3
+font_bytes=7014192` for a document with text). It has no release path: a
+registration is dropped only when its webview is unregistered, so it is
+bounded by the fonts a webview draws, not by the documents that painted.
+
+A counter that ratchets up across navigations and never returns is retained; a
+counter that falls back to the same floor after each navigation is not.
+
 ## Open risks and questions
+
+- **The graphics process's physical footprint reached gigabytes during a full
+  WPT run.** Activity Monitor reported 2.45 GB / 2.23 GB for the run's
+  `formal-web-graphics` while `ps` reported ~97 MB resident and 466 GB virtual
+  (the Metal/wgpu address reservation). The run leaves 13 top-level webviews
+  open (the formal `window.open` tests), and every `RegisterWebview` built its
+  own `GpuContext`: a wgpu device and a Vello renderer with its shader
+  pipelines, glyph and image atlases. The webviews now share one `SharedGpu`
+  per process, which a run creates once (`[graphics-retained] shared gpu
+  device and Vello renderer created`); `webviews=13` on the
+  `[graphics-retained] summary` lines still holds their surface buffers, but
+  the per-webview devices and atlas sets are gone.
 
 - **The windowed winit embedder panics on a playing video (unfixed).** With
   `--features winit_embedder` and a headed `cdp` session, a page containing a

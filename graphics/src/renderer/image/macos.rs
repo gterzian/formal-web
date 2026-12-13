@@ -19,6 +19,7 @@ use std::ptr::write_bytes;
 use ipc_channel::platform::OsMachPort;
 use ipc_messages::content::ImageIdentifier;
 use ipc_messages::graphics::{DecodedImage, ImageFormat, SurfacePayload};
+use log::debug;
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFRetained, CFString, CGPoint, CGRect, CGSize, kCFBooleanFalse,
 };
@@ -59,6 +60,17 @@ impl ImageDecoder for MacosImageDecoder {
         }
     }
 
+    /// The retained image surfaces: how many, and the pixel bytes they hold,
+    /// for the retained-surface diagnostic.
+    fn retained(&self) -> (usize, usize) {
+        let bytes = self
+            .surfaces
+            .values()
+            .map(|stored| stored.surface.width() * stored.surface.height() * 4)
+            .sum();
+        (self.surfaces.len(), bytes)
+    }
+
     fn store_image(
         &mut self,
         _: &wgpu::Device,
@@ -82,13 +94,21 @@ impl ImageDecoder for MacosImageDecoder {
         let presentation = present_stored_surface(&stored);
         let report = stored.decoded;
         self.surfaces.insert(id.clone(), stored);
+        let (surfaces, bytes) = self.retained();
+        debug!("[graphics-retained] image_surfaces={surfaces} image_surface_bytes={bytes}");
         Ok((presentation, report))
     }
 
     fn release_images(&mut self, image_ids: &[ImageIdentifier]) {
+        let before = self.surfaces.len();
         for image_id in image_ids {
             self.surfaces.remove(image_id);
         }
+        let (surfaces, bytes) = self.retained();
+        debug!(
+            "[graphics-retained] image_surfaces={surfaces} image_surface_bytes={bytes} released={}",
+            before - surfaces
+        );
     }
 }
 

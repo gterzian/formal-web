@@ -20,7 +20,7 @@ use ipc_messages::media::{
     VideoObjectFit, VideoObjectPosition, VideoObjectPositionComponent, VideoPaintId,
 };
 use kurbo::{Affine, Rect, Shape};
-use log::{error, info, trace};
+use log::{debug, error, info, trace};
 use peniko::{ImageAlphaType, ImageBrushRef, ImageData, ImageFormat};
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -341,11 +341,13 @@ pub struct Compositor {
 impl Compositor {
     pub fn note_navigation_finalized(&mut self) {
         info!(
-            "[render-pipe] Compositor navigation finalized reset root={:?} committed={} pending={} videos={}",
+            "[render-pipe] Compositor navigation finalized reset root={:?} committed={} pending={} videos={} canvases={} images={}",
             self.root_frame_id.map(|id| id.0),
             self.committed_frames.len(),
             self.pending_frames.len(),
             self.video_frames.len(),
+            self.canvas_frames.len(),
+            self.image_layers.len(),
         );
         // A navigation finalized: the stored frames belong to the outgoing
         // document. Every frame this compositor holds (the top-level frame
@@ -419,6 +421,24 @@ impl Compositor {
 
     pub fn remove_canvas_frame(&mut self, canvas_id: CanvasId) {
         self.canvas_frames.remove(&canvas_id);
+    }
+
+    /// The number of stored offscreen canvas frames, for the retained-surface
+    /// diagnostic.
+    pub fn canvas_frame_count(&self) -> usize {
+        self.canvas_frames.len()
+    }
+
+    /// The entry count of every map the compositor retains, for the
+    /// retained-surface diagnostic.
+    pub fn retained_counts(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.committed_frames.len(),
+            self.pending_frames.len(),
+            self.video_frames.len(),
+            self.canvas_frames.len(),
+            self.image_layers.len(),
+        )
     }
 
     /// Register an image the renderer's image backend already decoded. The
@@ -673,7 +693,10 @@ impl Compositor {
         frame: PaintFrame,
         shmem_regions: &HashMap<usize, IpcSharedRegion>,
     ) -> Result<RecordedScene, String> {
-        frame.into_recorded_scene(&mut self.font_receiver, shmem_regions)
+        let recorded_scene = frame.into_recorded_scene(&mut self.font_receiver, shmem_regions)?;
+        let (fonts, font_bytes) = self.font_receiver.retained();
+        debug!("[graphics-retained] fonts={fonts} font_bytes={font_bytes}");
+        Ok(recorded_scene)
     }
 
     /// The latest top-level frame arrived; its composition must wait for every

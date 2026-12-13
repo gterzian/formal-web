@@ -253,7 +253,7 @@ impl SurfaceRenderer for CpuRenderer {
 
     fn new(channels: ReadbackChannels<CpuRenderData>) -> Result<Self, String> {
         Ok(Self {
-            gpu: GpuContext::new()?,
+            gpu: GpuContext::new(&channels.shared_gpu),
             channels,
             render_tex: None,
             readback_buffers: [None, None],
@@ -676,5 +676,21 @@ impl SurfaceRenderer for CpuRenderer {
                 self.buffers.len()
             );
         }
+    }
+
+    fn retained_report(&self) -> String {
+        let layer_bytes: usize = self
+            .buffers
+            .values()
+            .map(|buffers| {
+                let (width, height) = buffers.ring().size();
+                usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4 * 2
+            })
+            .sum();
+        format!(
+            "layer_surfaces={} layer_surface_bytes={layer_bytes} {}",
+            self.buffers.len(),
+            self.gpu.retained_report()
+        )
     }
 }

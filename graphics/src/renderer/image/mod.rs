@@ -75,4 +75,8 @@ pub(crate) trait ImageDecoder {
     /// Drop the decoded state and any shared surface for the given image
     /// identifiers (their document was unloaded).
     fn release_images(&mut self, image_ids: &[ImageIdentifier]);
+
+    /// The retained decoded images: how many, and the pixel bytes they hold,
+    /// for the retained-surface diagnostic.
+    fn retained(&self) -> (usize, usize);
 }

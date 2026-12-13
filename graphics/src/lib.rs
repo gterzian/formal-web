@@ -13,7 +13,7 @@ compile_error!(
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::renderer::{ReadbackChannels, SurfaceRenderer};
+use crate::renderer::{ReadbackChannels, SharedGpu, SurfaceRenderer};
 use compositor::{Compositor, CompositorVideoFrame, ContentFrame, LayerUpdate};
 use crossbeam_channel::{Receiver, after, never, select, tick};
 use ipc_messages::content::{
@@ -179,7 +179,9 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     // callbacks on the CPU path), so the select! loop never has to poll at an
     // interval or busy-wait. Completed frames arrive on the single
     // `render_done` channel, whose message type is the renderer's RenderData.
-    let (channels, poll_rx, render_done_rx) = ReadbackChannels::<R::RenderData>::new();
+    let shared_gpu =
+        std::rc::Rc::new(SharedGpu::new().unwrap_or_else(|error| panic!("renderer init: {error}")));
+    let (channels, poll_rx, render_done_rx) = ReadbackChannels::<R::RenderData>::new(shared_gpu);
     let render_done_tx = channels.render_done_tx.clone();
     let poll_thread = std::thread::Builder::new()
         .name(String::from("formal-web:gpu-poll"))
@@ -558,6 +560,18 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
     match cmd {
         GraphicsCommand::SetTraceSender(sender) => tla_tracer.set_sender(sender),
         GraphicsCommand::RegisterWebview { webview_id } => {
+            // A child navigable's frames are composed by the root webview's
+            // compositor (`PaintFrame` remaps them), so a slot for the child
+            // would build a renderer — its own wgpu device, Vello renderer and
+            // shader pipelines — that never renders. Register only webviews
+            // that compose their own frames: the root of a frame tree.
+            if child_webview_to_parent.contains_key(&webview_id) {
+                debug!(
+                    "[graphics] not registering child webview {:?}: composed by its root",
+                    webview_id
+                );
+                return false;
+            }
             debug!("[graphics] registering webview {:?}", webview_id);
             webviews
                 .entry(webview_id)
@@ -584,6 +598,10 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 }
             }
             webviews.remove(&webview_id);
+            debug!(
+                "[graphics-retained] unregister_webview removed={webview_id:?} webviews_left={}",
+                webviews.len()
+            );
             // Drop canvas registrations owned by the removed webview so a
             // canvas id whose owner is gone does not keep routing paints.
             canvas_to_webview.retain(|_, owner| *owner != webview_id);
@@ -863,6 +881,11 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             for image_id in &image_ids {
                 image_owners.remove(image_id);
             }
+            debug!(
+                "[graphics-retained] unregister_images webview={webview_id:?} removed={} owners_left={}",
+                image_ids.len(),
+                image_owners.len()
+            );
         }
         GraphicsCommand::RemoveVideoFrame {
             webview_id,
@@ -873,6 +896,7 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 slot.compositor.remove_video_frame(paint_id);
             }
             reported_video_sizes.remove(&paint_id);
+            debug!("[graphics-retained] remove_video_frame removed={paint_id:?}");
         }
         GraphicsCommand::RegisterChildNavigableHost {
             child_webview_id,
@@ -913,6 +937,10 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             // render it again, and nothing else would trigger the sweep.
             slot.renderer
                 .retain_layers(&slot.compositor.live_layer_ids());
+            debug!(
+                "[graphics-retained] unregister_canvas removed={canvas_id:?} canvases_left={}",
+                slot.compositor.canvas_frame_count()
+            );
         }
         GraphicsCommand::CanvasPaint {
             canvas_id,
@@ -981,7 +1009,19 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             if let Some(slot) = webviews.get_mut(&parent_traversable_id) {
                 slot.compositor
                     .note_child_navigation_finalized(content_frame_id);
+                // The child's frames are gone from the parent's committed
+                // set, so its layer surfaces are dead: release them now
+                // instead of waiting for the parent's next composition.
+                slot.renderer
+                    .retain_layers(&slot.compositor.live_layer_ids());
             }
+            log_retained_summary(
+                webviews,
+                parent_traversable_id,
+                image_owners.len(),
+                pipelines.len(),
+                canvas_to_webview.len(),
+            );
         }
         GraphicsCommand::NavigationFinalized { webview_id } => {
             info!(
@@ -990,7 +1030,21 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             );
             if let Some(slot) = webviews.get_mut(&webview_id) {
                 slot.compositor.note_navigation_finalized();
+                // Every layer this webview held belonged to the outgoing
+                // document, whose surfaces the embedder has already taken
+                // over: release the renderer's references at the navigation
+                // instead of waiting for the incoming document's first
+                // composition.
+                slot.renderer
+                    .retain_layers(&slot.compositor.live_layer_ids());
             }
+            log_retained_summary(
+                webviews,
+                webview_id,
+                image_owners.len(),
+                pipelines.len(),
+                canvas_to_webview.len(),
+            );
         }
         GraphicsCommand::CreateMediaPipeline {
             pipeline_id,
@@ -1049,10 +1103,28 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 error!("[graphics:media] destroy: {e}");
             }
             // The paint id will never produce more frames; drop it from the
-            // expected set so a pending composition does not wait on it.
+            // expected set so a pending composition does not wait on it, and
+            // from the compositor so its layer surface and decoded pixel
+            // buffer are released with the pipeline.
             if let Some(pipeline) = pipeline_webview_map.remove(&pipeline_id) {
                 finished_videos.remove(&pipeline.paint_id);
                 reported_video_sizes.remove(&pipeline.paint_id);
+                if let Some(slot) = webviews.get_mut(&pipeline.storage) {
+                    slot.compositor.remove_video_frame(pipeline.paint_id);
+                    slot.renderer
+                        .retain_layers(&slot.compositor.live_layer_ids());
+                }
+                debug!(
+                    "[graphics-retained] media_destroy pipeline={pipeline_id:?} removed_video={:?}",
+                    pipeline.paint_id
+                );
+                log_retained_summary(
+                    webviews,
+                    pipeline.storage,
+                    image_owners.len(),
+                    pipelines.len(),
+                    canvas_to_webview.len(),
+                );
                 maybe_compose(
                     webviews,
                     pipeline.storage,
@@ -1085,6 +1157,30 @@ fn root_webview_owner(
         root = parent_webview_id;
     }
     root
+}
+
+/// Log every retained-resource counter the graphics process can attribute:
+/// the webview's compositor maps and surface backend, plus the maps shared by
+/// the process. Emitted at navigation and teardown points so a counter that
+/// ratchets up across navigations stands out from one that returns to its
+/// floor.
+#[allow(clippy::too_many_arguments)]
+fn log_retained_summary<R: SurfaceRenderer>(
+    webviews: &HashMap<WebviewId, WebviewState<R>>,
+    webview_id: WebviewId,
+    image_owners: usize,
+    pipelines: usize,
+    canvases_routed: usize,
+) {
+    let Some(slot) = webviews.get(&webview_id) else {
+        return;
+    };
+    let (committed, pending, videos, canvases, images) = slot.compositor.retained_counts();
+    debug!(
+        "[graphics-retained] summary webview={webview_id:?} committed={committed} pending={pending} videos={videos} canvases={canvases} images={images} image_owners={image_owners} pipelines={pipelines} canvases_routed={canvases_routed} webviews={} {}",
+        webviews.len(),
+        slot.renderer.retained_report()
+    );
 }
 
 /// The video paint ids whose pipeline is live and will produce more frames:
