@@ -1,0 +1,359 @@
+------------------------- MODULE IndexedDBTrace -------------------------
+EXTENDS Naturals, Sequences, TLC, IndexedDBTraceData
+
+VARIABLES
+    storageKeyOf,
+    openRequests,
+    connectionQueues,
+    databases,
+    connections,
+    transactions,
+    requests,
+    idbOpenRequests,
+    idbDatabases,
+    idbTransactions,
+    idbRequests,
+    promises,
+    parallelQueue,
+    taskQueues,
+    dispatchingTasks,
+    transactionCount,
+    tx_alias,
+    trace_index
+
+vars == <<storageKeyOf, openRequests, connectionQueues, databases,
+          connections, transactions, requests, idbOpenRequests, idbDatabases,
+          idbTransactions, idbRequests, promises, parallelQueue, taskQueues,
+          dispatchingTasks, transactionCount, tx_alias, trace_index>>
+
+Base == INSTANCE IndexedDB WITH
+    Environments <- TraceEnvironments,
+    StorageKeys <- TraceStorageKeys,
+    DatabaseNames <- TraceDatabaseNames,
+    StoreNames <- TraceStoreNames,
+    IndexNames <- TraceIndexNames,
+    MaxOpenRequests <- TraceMaxOpenRequests,
+    MaxTransactions <- TraceMaxTransactions,
+    MaxRequests <- TraceMaxRequests,
+    MaxPromises <- TraceMaxPromises,
+    MaxVersion <- TraceMaxVersion,
+    MaxQueueLength <- TraceMaxQueueLength,
+    storageKeyOf <- storageKeyOf,
+    openRequests <- openRequests,
+    connectionQueues <- connectionQueues,
+    databases <- databases,
+    connections <- connections,
+    transactions <- transactions,
+    requests <- requests,
+    idbOpenRequests <- idbOpenRequests,
+    idbDatabases <- idbDatabases,
+    idbTransactions <- idbTransactions,
+    idbRequests <- idbRequests,
+    promises <- promises,
+    parallelQueue <- parallelQueue,
+    taskQueues <- taskQueues,
+    dispatchingTasks <- dispatchingTasks,
+    transactionCount <- transactionCount
+
+TraceLength == Len(Trace)
+
+CurrentEntry ==
+    IF trace_index \in 1..TraceLength
+    THEN Trace[trace_index]
+    ELSE [event |-> "", event_args |-> <<>>]
+
+CurrentEvent == CurrentEntry.event
+CurrentArgs == CurrentEntry.event_args
+
+EventArg(position) == CurrentArgs[position]
+
+Advance == trace_index' = trace_index + 1
+
+TxOf(code) == CHOOSE model \in 1..TraceMaxTransactions :
+    <<code, model>> \in tx_alias
+
+Init ==
+    /\ Base!Init
+    /\ tx_alias = {}
+    /\ trace_index = 1
+
+IDBFactoryOpenTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBFactoryOpen"
+    /\ Len(CurrentArgs) = 4
+    /\ LET open == EventArg(1)
+           env == EventArg(2)
+           name == EventArg(3)
+           version == EventArg(4)
+       IN
+       /\ Base!IDBFactoryOpen(open, env, name, version)
+       /\ Advance
+       /\ UNCHANGED tx_alias
+       /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+IDBFactoryDeleteDatabaseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBFactoryDeleteDatabase"
+    /\ Len(CurrentArgs) = 3
+    /\ LET open == EventArg(1)
+           env == EventArg(2)
+           name == EventArg(3)
+       IN
+       /\ Base!IDBFactoryDeleteDatabase(open, env, name)
+       /\ Advance
+       /\ UNCHANGED tx_alias
+       /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+IDBDatabaseTransactionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBDatabaseTransaction"
+    /\ Len(CurrentArgs) = 4
+    /\ LET code == EventArg(1)
+           conn == EventArg(2)
+           mode == EventArg(3)
+           scope == EventArg(4)
+       IN
+       /\ Base!IDBDatabaseTransaction(conn, mode, scope)
+       /\ tx_alias' = tx_alias \cup {<<code, transactionCount'>>}
+       /\ Advance
+       /\ UNCHANGED storageKeyOf
+
+IDBDatabaseCreateObjectStoreTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBDatabaseCreateObjectStore"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!IDBDatabaseCreateObjectStore(TxOf(EventArg(1)), EventArg(2))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+IDBDatabaseDeleteObjectStoreTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBDatabaseDeleteObjectStore"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!IDBDatabaseDeleteObjectStore(TxOf(EventArg(1)), EventArg(2))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+IDBObjectStoreCreateIndexTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBObjectStoreCreateIndex"
+    /\ Len(CurrentArgs) = 3
+    /\ Base!IDBObjectStoreCreateIndex(TxOf(EventArg(1)), EventArg(2), EventArg(3))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+IDBTransactionCommitTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBTransactionCommit"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!IDBTransactionCommit(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+AsynchronouslyExecuteRequestTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "AsynchronouslyExecuteRequest"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!AsynchronouslyExecuteRequest(EventArg(1), TxOf(EventArg(2)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+ExecuteRequestTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ExecuteRequest"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!ExecuteRequest(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+ProcessParallelQueueTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ProcessParallelQueue"
+    /\ Base!ProcessParallelQueue
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+OpenADatabaseConnectionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "OpenADatabaseConnection"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!OpenADatabaseConnection(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+DeleteADatabaseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DeleteADatabase"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!DeleteADatabase(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+WaitForAllEventsToBeFiredTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "WaitForAllEventsToBeFired"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!WaitForAllEventsToBeFired(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+UpgradeADatabaseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "UpgradeADatabase"
+    /\ Len(CurrentArgs) = 2
+    /\ LET open == EventArg(1)
+           code == EventArg(2)
+       IN
+       /\ Base!UpgradeADatabase(open)
+       /\ tx_alias' = tx_alias \cup {<<code, transactionCount'>>}
+       /\ Advance
+       /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks >>
+
+WaitForUpgradeTransactionToFinishTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "WaitForUpgradeTransactionToFinish"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!WaitForUpgradeTransactionToFinish(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+StartATransactionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "StartATransaction"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!StartATransaction(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+WriteOutstandingChangesTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "WriteOutstandingChanges"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!WriteOutstandingChanges(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+AutomaticallyCommitATransactionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "AutomaticallyCommitATransaction"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!AutomaticallyCommitATransaction(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+CleanupATransactionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "CleanupATransaction"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!CleanupATransaction(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+RunNextTaskTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "RunNextTask"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!RunNextTask(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+ReturnFromHandlerTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ReturnFromHandler"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!ReturnFromHandler(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+Done ==
+    /\ trace_index > TraceLength
+    /\ UNCHANGED vars
+
+Next ==
+    \/ IDBFactoryOpenTrace
+    \/ IDBFactoryDeleteDatabaseTrace
+    \/ IDBDatabaseTransactionTrace
+    \/ IDBDatabaseCreateObjectStoreTrace
+    \/ IDBDatabaseDeleteObjectStoreTrace
+    \/ IDBObjectStoreCreateIndexTrace
+    \/ IDBTransactionCommitTrace
+    \/ AsynchronouslyExecuteRequestTrace
+    \/ ExecuteRequestTrace
+    \/ ProcessParallelQueueTrace
+    \/ OpenADatabaseConnectionTrace
+    \/ DeleteADatabaseTrace
+    \/ WaitForAllEventsToBeFiredTrace
+    \/ UpgradeADatabaseTrace
+    \/ WaitForUpgradeTransactionToFinishTrace
+    \/ StartATransactionTrace
+    \/ WriteOutstandingChangesTrace
+    \/ AutomaticallyCommitATransactionTrace
+    \/ CleanupATransactionTrace
+    \/ RunNextTaskTrace
+    \/ ReturnFromHandlerTrace
+    \/ Done
+
+Spec == Init /\ [][Next]_vars
+
+=============================================================================

@@ -12,6 +12,9 @@ use crate::html::{
     HTMLVideoElement, MessageEvent, MessagePort, OffscreenCanvas,
     OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, Worker, WorkerGlobalScope,
 };
+use crate::indexeddb::{
+    IdbDatabase, IdbOpenDBRequest, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
+};
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::ui_events::{MouseEvent, UIEvent};
@@ -45,6 +48,10 @@ pub(crate) fn event_from_js_object(
             .or_else(|| {
                 data.downcast_ref::<MouseEvent>()
                     .map(|mouse_event| mouse_event.event().clone())
+            })
+            .or_else(|| {
+                data.downcast_ref::<IdbVersionChangeEvent>()
+                    .map(|version_event| version_event.event().clone())
             })
     })
 }
@@ -113,6 +120,10 @@ fn with_platform_event_target_mut<R>(
         return Some(f(target_value));
     }
     target!(MessagePort, port, port.event_target);
+    target!(IdbRequest, request, request.base.event_target);
+    target!(IdbOpenDBRequest, request, request.base.event_target);
+    target!(IdbDatabase, database, database.event_target);
+    target!(IdbTransaction, transaction, transaction.event_target);
     target!(Worker, worker, worker.event_target);
     target!(
         DedicatedWorkerGlobalScope,
@@ -188,6 +199,10 @@ fn with_platform_reflector_slot_mut<R>(
         return Some(f(&mut target_value.reflector));
     }
     slot!(MessagePort, port, port.event_target);
+    slot!(IdbRequest, request, request.base.event_target);
+    slot!(IdbOpenDBRequest, request, request.base.event_target);
+    slot!(IdbDatabase, database, database.event_target);
+    slot!(IdbTransaction, transaction, transaction.event_target);
     slot!(Worker, worker, worker.event_target);
     slot!(
         DedicatedWorkerGlobalScope,
@@ -222,6 +237,9 @@ fn with_platform_reflector_slot_mut<R>(
     }
     if let Some(mouse_event) = data.downcast_mut::<MouseEvent>() {
         return Some(f(&mut mouse_event.event_mut().reflector));
+    }
+    if let Some(version_event) = data.downcast_mut::<IdbVersionChangeEvent>() {
+        return Some(f(&mut version_event.event_mut().reflector));
     }
     None
 }
@@ -399,6 +417,14 @@ pub(crate) fn event_target_from_js_object(
             Some(node.event_target.clone())
         } else if let Some(port) = data.downcast_ref::<MessagePort>() {
             Some(port.event_target.clone())
+        } else if let Some(request) = data.downcast_ref::<IdbRequest>() {
+            Some(request.base.event_target.clone())
+        } else if let Some(request) = data.downcast_ref::<IdbOpenDBRequest>() {
+            Some(request.base.event_target.clone())
+        } else if let Some(database) = data.downcast_ref::<IdbDatabase>() {
+            Some(database.event_target.clone())
+        } else if let Some(transaction) = data.downcast_ref::<IdbTransaction>() {
+            Some(transaction.event_target.clone())
         } else if let Some(worker) = data.downcast_ref::<Worker>() {
             Some(worker.event_target.clone())
         } else if let Some(dedicated_scope) = data.downcast_ref::<DedicatedWorkerGlobalScope>() {

@@ -31,6 +31,7 @@ impl WebIdlInterface<crate::js::Types> for Window {
     fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
         define_global_event_handlers(def);
         define_window_event_handlers(def);
+        crate::js::bindings::indexeddb::define_indexed_db_attribute(def);
         def.add_attribute(AttributeDef {
             id: "window",
             getter: get_window,

@@ -225,6 +225,11 @@ settle 30
 navigate "verification/animating-trace-page.html"
 settle 30
 
+# A page that opens a database, creates an object store in the upgrade
+# transaction, and lets the upgrade transaction commit.
+navigate "verification/indexeddb-trace-page.html"
+settle 10
+
 # A page whose document load lifecycle the Navigation model records: a head
 # style sheet and a deferred external script gate script execution, two images
 # delay the load event, and the script's abort of the second image's fetch

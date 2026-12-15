@@ -11,6 +11,15 @@ use js_engine::{ExecutionContext, JsTypes};
 type JsValue = <Types as JsTypes>::JsValue;
 
 /// <https://webidl.spec.whatwg.org/#dfn-DOMException>
+pub(crate) fn dom_exception_named_value(
+    name: &str,
+    message: &str,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> JsValue {
+    dom_exception_value(message.to_owned(), name.to_owned(), ec)
+}
+
+/// <https://webidl.spec.whatwg.org/#dfn-DOMException>
 fn dom_exception_value(
     message: String,
     name: String,

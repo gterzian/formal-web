@@ -169,6 +169,11 @@ pub struct EmbedderConfig {
     /// engine's own search, which starts next to the current executable, in
     /// charge.
     pub extensions_directory: Option<PathBuf>,
+    /// The directory the network process stores Indexed Database files under.
+    ///
+    /// `None` uses the net process's default temporary directory
+    /// (`$TMPDIR/formal-web-indexeddb-<pid>`).
+    pub storage_directory: Option<PathBuf>,
     /// The URL schemes the embedder serves itself.
     ///
     /// A navigation or subresource fetch for one of these reaches
@@ -1591,6 +1596,7 @@ impl UserAgentWorker {
         let net_connection = crate::fetch::NetConnection::new(
             trace_sender.clone(),
             config.extensions_directory.clone(),
+            config.storage_directory.clone(),
         )
         .unwrap_or_else(|error| panic!("failed to start net extension: {error}"));
 

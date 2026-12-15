@@ -9,7 +9,7 @@ use crate::webidl::bindings::{AttributeDef, InterfaceDefinition};
 use crate::webidl::{callback_function_value, nullable_value};
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
-fn get_event_handler(
+pub(crate) fn get_event_handler(
     this: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
     event_type: &str,
@@ -25,7 +25,7 @@ fn get_event_handler(
         .unwrap_or_else(|| ec.value_null()))
 }
 
-fn set_event_handler(
+pub(crate) fn set_event_handler(
     this: &JsValue,
     args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,

@@ -100,6 +100,7 @@ impl WebIdlInterface<Types> for WorkerGlobalScope {
         // <https://html.spec.whatwg.org/#windoworworkerglobalscope>
         // The WindowOrWorkerGlobalScope mixin members, included by the
         // WorkerGlobalScope interface (as by the Window interface).
+        crate::js::bindings::indexeddb::define_indexed_db_attribute(def);
         define_window_or_worker_global_scope_members(def);
         define_worker_global_scope_event_handlers(def);
     }

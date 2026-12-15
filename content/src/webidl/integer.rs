@@ -23,3 +23,16 @@ pub(crate) fn enforce_range_unsigned_long_long(
     // Step 2: "Return the IDL unsigned long long value that represents the same numeric value as x."
     Ok(rounded as u64)
 }
+
+/// <https://webidl.spec.whatwg.org/#js-to-unsigned-long>
+pub(crate) fn enforce_range_unsigned_long(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<u32, Types> {
+    let number = ec.to_number(value.clone())?;
+    let rounded = number.trunc();
+    if !(0.0..=4_294_967_295.0).contains(&rounded) {
+        return Err(ec.new_type_error("value is outside the unsigned long range"));
+    }
+    Ok(rounded as u32)
+}

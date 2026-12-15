@@ -1700,6 +1700,13 @@ pub enum Command {
         port: PortId,
         task: PortTaskKind,
     },
+    /// A task queued by the Indexed Database parallel steps in the network
+    /// process on this content process's event loop.
+    /// <https://w3c.github.io/IndexedDB/#queue-a-database-task>
+    IndexedDbTask {
+        document_id: DocumentId,
+        task: crate::indexeddb::IdbTask,
+    },
     Shutdown,
 }
 

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use crate::content::{CanvasId, MessageId, PortId};
 
 /// A primitive JavaScript value in a portable, serializable form.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PrimitiveValue {
     /// The `undefined` value.
     Undefined,
@@ -39,7 +39,7 @@ pub enum PrimitiveValue {
 /// A serialized representation of a JavaScript value (corresponds to a Record
 /// in the spec). All fields are plain Rust types so the enum can cross IPC
 /// boundaries.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SerializedRecord {
     /// { [[Type]]: "primitive", [[Value]]: value }
     Primitive(PrimitiveValue),

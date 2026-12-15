@@ -381,6 +381,7 @@ fn inner_invoke(
                     &[event_value],
                     this_value.as_ref(),
                 ) {
+                    *event.legacy_output_did_listeners_throw_flag.borrow_mut(ec) = true;
                     ec.report_exception(error);
                 }
             }

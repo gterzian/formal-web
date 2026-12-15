@@ -61,6 +61,9 @@ pub enum Request {
         request: NavigationFetchRequest,
         reply_to: ResponseRecipient,
     },
+    /// An Indexed Database request: every database operation runs in the
+    /// network process.
+    IndexedDb(crate::indexeddb::Request),
     Shutdown,
 }
 

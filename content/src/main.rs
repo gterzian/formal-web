@@ -12,6 +12,7 @@ pub mod dom;
 #[cfg(test)]
 mod generic_js_test;
 pub mod html;
+pub mod indexeddb;
 pub mod streams;
 pub mod ui_events;
 #[cfg(all(boa_backend, feature = "wasm"))]
@@ -74,9 +75,9 @@ use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
 use ipc_messages::content::Command::{
     ClickElement, CompleteDocumentFetch, ContentBootstrap, CreateBrowsingContextDocument,
     CreateLoadedDocument, DestroyDocument, DispatchEvent, EvaluateScript, FailDocumentFetch,
-    ImageDecoded, LoadEventDelayReleased, RunAnimationFrameCallbacks, RunImageElementTask,
-    RunImageEnvironmentUpdate, RunMediaElementTask, SetTraversableViewport, SetViewport, Shutdown,
-    UpdateTheRendering, VideoIntrinsicSize,
+    ImageDecoded, IndexedDbTask, LoadEventDelayReleased, RunAnimationFrameCallbacks,
+    RunImageElementTask, RunImageEnvironmentUpdate, RunMediaElementTask, SetTraversableViewport,
+    SetViewport, Shutdown, UpdateTheRendering, VideoIntrinsicSize,
 };
 use ipc_messages::content::{
     BeforeUnloadCheckId, CanvasEmbedSite, CanvasId, ClipboardWriteRequested,
@@ -751,10 +752,12 @@ impl ContentProcess {
         let worker_event_sender = self.worker_event_sender.clone();
         let network_extension_sender = self.network_extension_sender.clone();
         let new_document_registry = Rc::clone(&self.new_document_registry);
+        let content_command_sender = self.content_command_sender.clone();
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_content_command_sender(content_command_sender.clone());
                 global_scope.set_trace_sender(trace_sender.clone());
                 global_scope.set_worker_owner_inbox(worker_event_sender.clone());
                 global_scope.set_network_partition_event_loop_id(self.event_loop_id);
@@ -5146,10 +5149,11 @@ impl ContentProcess {
         // Every command that is conceptually a task ends with a checkpoint;
         // commands that only queue a task run their checkpoint when that task
         // finishes.
-        if matches!(&result, Ok(true))
-            && let Err(error) = self.perform_microtask_checkpoint()
-        {
-            error!("microtask checkpoint after a command failed: {error}");
+        if matches!(&result, Ok(true)) {
+            if let Err(error) = self.perform_microtask_checkpoint() {
+                error!("microtask checkpoint after a command failed: {error}");
+            }
+            self.finish_indexed_db_task_boundary();
         }
 
         result
@@ -5245,6 +5249,7 @@ impl ContentProcess {
             Task::ResumeSpin(spin) => self.resume_spin(spin),
             Task::FireDomContentLoaded { document_id } => self.fire_dom_content_loaded(document_id),
             Task::CompleteLoad { document_id } => self.complete_load(document_id),
+            Task::RunIndexedDb { document_id, task } => self.run_indexed_db_task(document_id, task),
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -5267,7 +5272,34 @@ impl ContentProcess {
         // Step 2.7: "Set the event loop's currently running task back to null."
         // Note: Not implemented, as for step 2.5.
         // Step 2.8: "Perform a microtask checkpoint."
-        self.perform_microtask_checkpoint()
+        self.perform_microtask_checkpoint()?;
+        self.finish_indexed_db_task_boundary();
+        Ok(())
+    }
+
+    fn run_indexed_db_task(
+        &mut self,
+        document_id: DocumentId,
+        task: ipc_messages::indexeddb::IdbTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        crate::indexeddb::handle_indexed_db_task(task, ec).map_err(|error| {
+            format!(
+                "IndexedDB task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
+    fn finish_indexed_db_task_boundary(&mut self) {
+        for content_document in self.documents.values_mut() {
+            let ec = content_document.settings.ec();
+            crate::indexeddb::finish_indexed_db_event_handler(ec);
+            crate::indexeddb::cleanup_indexed_db_transactions(ec);
+        }
     }
 
     /// Applies the pixel dimensions the graphics process reported for a video
@@ -5924,6 +5956,11 @@ impl ContentProcess {
                 event,
             } => {
                 self.run_media_element_event(document_id, paint_id, event)?;
+                Ok(true)
+            }
+            IndexedDbTask { document_id, task } => {
+                self.task_queue
+                    .queue_a_task(Task::RunIndexedDb { document_id, task });
                 Ok(true)
             }
             ContentBootstrap { .. } => {

@@ -63,3 +63,23 @@ queue) over a private Objective-C FFI layer. The raw FFI declarations
 via `cc`, exposing the small C API `fw_url_session_create/fetch/release`)
 are crate-private; the public surface — `UrlSession::new`, `UrlSession::fetch`,
 and the `FetchResponse` type — is safe. Apple targets only.
+
+## Indexed Database storage
+
+All Indexed Database operations run in the net process
+(`net/src/indexeddb/`): the parallel state of
+<https://w3c.github.io/IndexedDB/> and the SQLite database files.  The content
+process sends requests over the net extension channel and receives database
+tasks through its command channel; it never opens a database file.
+
+Storage uses `rusqlite` linked against the system SQLite (the default
+`libsqlite3-sys` pkg-config build, not the bundled feature).  The schema, key
+encoding and database operations follow the SQLite storage design: one SQLite
+file per `(storage key, database name)`, ordered key BLOBs, JSON key-path text,
+and WAL mode.
+
+The root directory comes from `EmbedderConfig::storage_directory`, passed to
+the net process as `--storage-dir`.  When it is not set the net process uses
+`$TMPDIR/formal-web-indexeddb-<pid>`.  Database and storage-key directory names
+are hashed with UUIDv5 so arbitrary UTF-16 names stay within filesystem name
+limits.

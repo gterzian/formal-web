@@ -23,8 +23,8 @@ use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
 use ipc::IpcSender;
 use ipc_messages::content::{
-    CanvasId, DocumentId, Event as ContentEvent, EventLoopId, ImageElementId, NavigableId,
-    WindowTimerKey, WorkerId,
+    CanvasId, Command as ContentCommand, DocumentId, Event as ContentEvent, EventLoopId,
+    ImageElementId, NavigableId, WindowTimerKey, WorkerId,
 };
 use ipc_messages::media::{MediaPipelineId, VideoPaintId};
 use ipc_messages::network::Request as NetworkRequest;
@@ -39,6 +39,7 @@ use crate::html::images_processing_model::{
     self, DecodeSettlement, ImageAttributes, ImageRegistry, ImageUpdateEnvironment,
     PendingImageDataUpdate,
 };
+use crate::indexeddb::IndexedDbState;
 use crate::js::{Engine, Types};
 use crate::webidl::Callback;
 use crate::webidl::dom_exception::encoding_error_value;
@@ -324,6 +325,14 @@ pub struct GlobalScope {
     #[ignore_trace]
     event_sender: Rc<RefCell<Option<IpcSender<ContentEvent>>>>,
 
+    /// The content process's own command sender, used to receive the tasks
+    /// the network process queues for Indexed Database operations.
+    #[ignore_trace]
+    content_command_sender: Rc<RefCell<Option<IpcSender<ContentCommand>>>>,
+
+    /// The Indexed Database script objects of this realm.
+    indexed_db_state: GcCell<Option<IndexedDbState>>,
+
     /// The channel to the worker inbox of the event loop that owns the
     /// workers this realm spawns — that loop runs this realm (the window
     /// agent's main loop, or a dedicated worker agent's own event loop):
@@ -486,6 +495,8 @@ impl GlobalScope {
             top_level_traversable_id: Rc::new(Cell::new(None)),
             document_id: Rc::new(RefCell::new(None)),
             event_sender: Rc::new(RefCell::new(None)),
+            content_command_sender: Rc::new(RefCell::new(None)),
+            indexed_db_state: gc_cell_new(None, ec),
             worker_owner_inbox: Rc::new(RefCell::new(None)),
             network_partition_event_loop_id: Rc::new(Cell::new(None)),
             network_extension_sender: Rc::new(RefCell::new(None)),
@@ -673,6 +684,41 @@ impl GlobalScope {
 
     pub(crate) fn event_sender(&self) -> Option<IpcSender<ContentEvent>> {
         self.event_sender.borrow().clone()
+    }
+
+    pub(crate) fn set_content_command_sender(&self, sender: IpcSender<ContentCommand>) {
+        self.content_command_sender.borrow_mut().replace(sender);
+    }
+
+    pub(crate) fn content_command_sender(&self) -> Option<IpcSender<ContentCommand>> {
+        self.content_command_sender.borrow().clone()
+    }
+
+    /// The Indexed Database state of this realm, created on first use.
+    pub(crate) fn indexed_db_state(&self, ec: &mut dyn ExecutionContext<Types>) -> IndexedDbState {
+        if let Some(state) = self.indexed_db_state.get(ec) {
+            return state;
+        }
+        let state = IndexedDbState::new(ec);
+        self.indexed_db_state.set(Some(state.clone()), ec);
+        state
+    }
+
+    /// The storage key of Indexed Database access in this realm: its origin's
+    /// partition key.  An opaque origin cannot access IndexedDB, except the
+    /// opaque origin of a file: document so local verification pages can use
+    /// it.  Each file: document gets its own origin identity.
+    pub(crate) fn indexed_db_storage_key(&self) -> Option<String> {
+        let origin = self.origin()?;
+        if origin.is_opaque()
+            && !self
+                .creation_url()
+                .map(|url| url.scheme() == "file")
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(origin.partition_key())
     }
 
     /// Set the channel to the worker inbox of the event loop that owns the
