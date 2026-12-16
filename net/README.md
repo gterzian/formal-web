@@ -76,9 +76,12 @@ The net main loop forwards Indexed Database messages to a dedicated manager
 thread (`IndexedDbHandle`), which owns the parallel state and never blocks: it
 runs the spec algorithms, sends tasks to content, and dispatches blocking
 SQLite work to a worker pool (`pool.rs`, `operations.rs`).  Parallel state is
-keyed by `IdbStateId` — the content factory's UUID plus a factory-local id — so
-two realms' open requests, requests, connections and transactions never
-collide.  Worker threads run
+keyed by `IdbStateId` — the content factory's UUID plus an id from the content
+process's shared counter — so two realms' open requests, requests, connections
+and transactions never collide.  Finished open requests, connections,
+transactions and requests are removed from the manager's maps, and a destroyed
+document's connections are force-closed so their transactions roll back and the
+connections can unblock later versionchange or delete requests.  Worker threads run
 one database job at a time and send job completions back to the manager, whose
 state machine advances when they arrive.  Transactions on different databases
 can execute in parallel; a single transaction's jobs are serialized in its
@@ -92,7 +95,12 @@ file per `(storage key, database name)`, ordered key BLOBs, JSON key-path text,
 and WAL mode.
 
 The root directory comes from `EmbedderConfig::storage_directory`, passed to
-the net process as `--storage-dir`.  When it is not set the net process uses
+the net process as `--storage-dir`.  `EmbedderConfig::default()` sets the
+user's application-data directory for formal-web (`~/Library/Application
+Support/formal-web/indexeddb` on macOS, `$LOCALAPPDATA/formal-web/indexeddb`
+on Windows, and `$XDG_DATA_HOME/formal-web/indexeddb` or
+`~/.local/share/formal-web/indexeddb` elsewhere); `FORMAL_WEB_STORAGE_DIR`
+overrides it.  When it is not set the net process uses
 `$TMPDIR/formal-web-indexeddb-<pid>`.  Database and storage-key directory names
 are hashed with UUIDv5 so arbitrary UTF-16 names stay within filesystem name
 limits.

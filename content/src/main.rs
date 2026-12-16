@@ -96,10 +96,11 @@ use ipc_messages::content::{
     ViewportSnapshot, WebviewId, WindowTimerKey, WorkerId, WorkerOwner,
 };
 use ipc_messages::graphics::{DecodedImage, GraphicsCommand, ImageFormat};
-use ipc_messages::indexeddb::IdbTask;
+use ipc_messages::indexeddb::{IdbTask, Request as NetworkIndexedDbRequest};
 use ipc_messages::media::{
     VideoEmbedData, VideoObjectFit, VideoObjectPosition, VideoObjectPositionComponent, VideoPaintId,
 };
+use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::{debug, error, info, warn};
 use std::{
@@ -615,6 +616,8 @@ pub(crate) struct ContentProcess {
     graphics_sender: Option<ipc::IpcSender<ipc_messages::graphics::GraphicsCommand>>,
     /// This content process's own command sender, used by net for direct response routing.
     content_command_sender: ipc::IpcSender<Command>,
+    /// The process's shared Indexed Database id counter across realm factories.
+    indexed_db_next_id: Rc<Cell<u64>>,
     /// Monotonic-clock reading captured at the same moment as
     /// `epoch_anchor_wall_ms`; together they convert monotonic readings to
     /// epoch-relative milliseconds on the clock shared with the user agent
@@ -696,6 +699,7 @@ impl ContentProcess {
             network_extension_sender,
             graphics_sender,
             content_command_sender,
+            indexed_db_next_id: Rc::new(Cell::new(1)),
             epoch_anchor,
             epoch_anchor_wall_ms,
             trace_sender,
@@ -759,11 +763,13 @@ impl ContentProcess {
         let network_extension_sender = self.network_extension_sender.clone();
         let new_document_registry = Rc::clone(&self.new_document_registry);
         let content_command_sender = self.content_command_sender.clone();
+        let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
                 global_scope.set_content_command_sender(content_command_sender.clone());
+                global_scope.set_indexed_db_next_id(indexed_db_next_id);
                 global_scope.set_trace_sender(trace_sender.clone());
                 global_scope.set_worker_owner_inbox(worker_event_sender.clone());
                 global_scope.set_network_partition_event_loop_id(self.event_loop_id);
@@ -2010,6 +2016,31 @@ impl ContentProcess {
                 parent_traversable_id,
             )?,
         };
+        {
+            let trace_sender = self.trace_sender.clone();
+            let worker_event_sender = self.worker_event_sender.clone();
+            let network_extension_sender = self.network_extension_sender.clone();
+            let new_document_registry = Rc::clone(&self.new_document_registry);
+            let content_command_sender = self.content_command_sender.clone();
+            let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
+            with_global_scope(settings.ec(), |global_scope, _ec| {
+                global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_content_command_sender(content_command_sender);
+                global_scope.set_trace_sender(trace_sender);
+                global_scope.set_worker_owner_inbox(worker_event_sender);
+                global_scope.set_network_partition_event_loop_id(self.event_loop_id);
+                global_scope.set_network_extension_sender(network_extension_sender);
+                global_scope.set_new_document_registry(new_document_registry);
+                global_scope.set_indexed_db_next_id(indexed_db_next_id);
+                Ok(())
+            })
+            .map_err(|error| {
+                format!(
+                    "failed to wire the document's realm to the content process: {}",
+                    error.display()
+                )
+            })?;
+        }
         self.wire_document_providers(&mut settings, &providers)?;
 
         // The video-paint registry and graphics sender are engine integration, not spec
@@ -2439,6 +2470,35 @@ impl ContentProcess {
             // alive after the document is gone.
             if let Err(error) = Self::clear_document_event_listeners(&mut content_document) {
                 error!("failed to clear event listeners during document teardown: {error}");
+            }
+            if let Err(error) = with_global_scope(
+                content_document.settings.ec(),
+                |global_scope, ec| {
+                    let Some(factory) = global_scope.existing_indexed_db(ec) else {
+                        return Ok(());
+                    };
+                    let connection_ids = factory.connection_ids_for_force_close(ec);
+                    let Some(sender) = global_scope.network_extension_sender() else {
+                        return Ok(());
+                    };
+                    for connection in connection_ids {
+                        if let Err(error) = sender.send(NetworkRequest::IndexedDb(
+                            NetworkIndexedDbRequest::ForceCloseDatabaseConnection {
+                                factory: factory.factory_id,
+                                connection,
+                            },
+                        )) {
+                            error!(
+                                "failed to send IndexedDB force-close for destroyed document: {error}"
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            ) {
+                error!(
+                    "failed to force-close IndexedDB connections for destroyed document: {error:?}"
+                );
             }
             if self
                 .active_documents_by_traversable

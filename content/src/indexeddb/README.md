@@ -7,8 +7,11 @@ attribute caches one `IDBFactory` platform object per global scope
 (`[SameObject]`).  The factory's `objects` enum holds the script objects
 captured across an algorithm's event-loop steps, its parallel steps in the net
 process, and the queued task that resumes on the event loop; the factory UUID
-and the factory's id counter scope the matching parallel state in net.
-Storage keys come from `content/src/storage/`.
+and an id from the content process's shared counter (so ids stay distinct
+across realms in the trace) scope the matching parallel state in net.  Finished
+requests, cursors and transactions are removed from the factory when their
+transaction finishes, and an open request is removed after its final
+success/error task.  Storage keys come from `content/src/storage/`.
 
 ## Adding an operation
 
@@ -16,7 +19,7 @@ Storage keys come from `content/src/storage/`.
   in `net/src/indexeddb/manager.rs`.  Content never opens the SQLite files; it
   serializes values with `structured_serialize_for_storage`, validates the
   script-call steps synchronously, creates its local script object in the
-  factory's `objects`, allocates its id from the factory's counter, and sends
+  factory's `objects`, allocates its id from the shared counter, and sends
   an IPC request carrying the reply target's factory UUID and that local id.  Net keys its parallel state by `(factory UUID, local id)` and queues the
   continuation task back with the local id.
 - Validate everything the standard throws synchronously before sending:

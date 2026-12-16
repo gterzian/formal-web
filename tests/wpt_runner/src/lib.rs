@@ -364,6 +364,7 @@ struct WptServeProcess {
 struct BrowserProcess {
     child: Child,
     port: u16,
+    storage_dir: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -860,6 +861,14 @@ impl BrowserProcess {
         if verify {
             command.arg("--verify");
         }
+        let storage_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let storage_dir = std::env::temp_dir().join(format!(
+            "formal-web-wpt-storage-{}-{storage_id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&storage_dir)
+            .map_err(|error| format!("failed to create {}: {error}", storage_dir.display()))?;
+        command.env("FORMAL_WEB_STORAGE_DIR", &storage_dir);
         let mut child = command
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -867,7 +876,11 @@ impl BrowserProcess {
             .map_err(|error| format!("failed to start formal-web WebDriver child: {error}"))?;
 
         wait_for_webdriver_ready(port, &mut child, WEBDRIVER_STARTUP_TIMEOUT)?;
-        Ok(Self { child, port })
+        Ok(Self {
+            child,
+            port,
+            storage_dir,
+        })
     }
 
     fn wait_for_exit(&mut self, timeout: Duration) -> Result<String, String> {
@@ -890,6 +903,12 @@ impl Drop for BrowserProcess {
             if let Err(error) = self.child.wait() {
                 error!("[wpt-runner] failed to wait for browser child on drop: {error}");
             }
+        }
+        if let Err(error) = fs::remove_dir_all(&self.storage_dir) {
+            error!(
+                "[wpt-runner] failed to remove browser storage dir {}: {error}",
+                self.storage_dir.display()
+            );
         }
     }
 }

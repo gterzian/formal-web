@@ -10,7 +10,9 @@ use crate::indexeddb::cursor::{IdbCursor, IdbCursorWithValue};
 use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::events::HandlerCompletion;
 use crate::indexeddb::key::{compare_two_keys, convert_value_to_key};
-use crate::indexeddb::realm::{log_trace, realm_idb_info, send_indexeddb_request};
+use crate::indexeddb::realm::{
+    log_trace, realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id,
+};
 use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest, IdbRequestBase};
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::js::Types;
@@ -98,18 +100,21 @@ pub(crate) struct IdbFactory {
 }
 
 impl IdbFactory {
-    pub(crate) fn new(ec: &mut dyn ExecutionContext<Types>) -> Self {
+    pub(crate) fn new(ec: &mut dyn ExecutionContext<Types>, next_id: Rc<Cell<u64>>) -> Self {
         Self {
             reflector: None,
             objects: gc_cell_new(Vec::new(), ec),
             factory_id: Uuid::new_v4(),
-            next_id: Rc::new(Cell::new(1)),
+            next_id,
             pending_handler_completion: Rc::new(RefCell::new(None)),
         }
     }
 
-    pub(crate) fn create(ec: &mut dyn ExecutionContext<Types>) -> Completion<Self, Types> {
-        let factory = Self::new(ec);
+    pub(crate) fn create(
+        ec: &mut dyn ExecutionContext<Types>,
+        next_id: Rc<Cell<u64>>,
+    ) -> Completion<Self, Types> {
+        let factory = Self::new(ec, next_id);
         let object = create_interface_instance::<Types, IdbFactory>(factory, ec)?;
         ec.with_object_any(&object)
             .and_then(|data| data.downcast_ref::<IdbFactory>().cloned())
@@ -262,6 +267,63 @@ impl IdbFactory {
             .collect()
     }
 
+    pub(crate) fn find_cursor(
+        &self,
+        request: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<IdbCursor> {
+        self.objects
+            .get(ec)
+            .into_iter()
+            .find_map(|entry| match entry {
+                IdbScriptObject::Cursor(cursor) if cursor.request == request => Some(cursor),
+                IdbScriptObject::CursorWithValue(cursor) if cursor.cursor.request == request => {
+                    Some(cursor.cursor)
+                }
+                _ => None,
+            })
+    }
+
+    pub(crate) fn remove_open_request(&self, id: u64, ec: &mut dyn ExecutionContext<Types>) {
+        self.objects.borrow_mut(ec).retain(|entry| {
+            !matches!(
+                entry,
+                IdbScriptObject::OpenRequest(request) if request.request.base.id == id
+            )
+        });
+    }
+
+    pub(crate) fn prune_transaction(&self, id: u64, ec: &mut dyn ExecutionContext<Types>) {
+        self.objects.borrow_mut(ec).retain(|entry| match entry {
+            IdbScriptObject::Transaction(transaction) => transaction.id != id,
+            IdbScriptObject::Request(request) => request.base.transaction.get() != id,
+            IdbScriptObject::Cursor(cursor) => cursor.transaction != id,
+            IdbScriptObject::CursorWithValue(cursor) => cursor.cursor.transaction != id,
+            _ => true,
+        });
+    }
+
+    pub(crate) fn connection_ids_for_force_close(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for entry in self.objects.get(ec) {
+            match entry {
+                IdbScriptObject::Database(database) if !ids.contains(&database.connection) => {
+                    ids.push(database.connection);
+                }
+                IdbScriptObject::OpenRequest(request)
+                    if !ids.contains(&request.request.base.id) =>
+                {
+                    ids.push(request.request.base.id);
+                }
+                _ => {}
+            }
+        }
+        ids
+    }
+
     /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>
     pub(crate) fn open(
         &self,
@@ -290,12 +352,14 @@ impl IdbFactory {
         self.upsert_script_object(IdbScriptObject::OpenRequest(request.clone()), ec);
         // Step 5: Run these steps in parallel:
         // Note: Steps 5.1-5.3 run in the network process; the step 5.3 tasks run in content in handle_open_error and handle_open_success.
+        let environment = trace_environment_id(ec);
+        let open_trace_id = trace_state_id(ec, id);
         log_trace(
             ec,
             "IDBFactoryOpen",
             vec![
-                id.to_string(),
-                "e1".to_owned(),
+                open_trace_id,
+                environment,
                 name.to_rust_string(),
                 version.unwrap_or(0).to_string(),
             ],
@@ -338,10 +402,12 @@ impl IdbFactory {
         self.upsert_script_object(IdbScriptObject::OpenRequest(request.clone()), ec);
         // Step 4: Run these steps in parallel:
         // Note: Steps 4.1-4.3 run in the network process; the step 4.3 tasks run in content in handle_open_error and handle_delete_success.
+        let environment = trace_environment_id(ec);
+        let open_trace_id = trace_state_id(ec, id);
         log_trace(
             ec,
             "IDBFactoryDeleteDatabase",
-            vec![id.to_string(), "e1".to_owned(), name.to_rust_string()],
+            vec![open_trace_id, environment, name.to_rust_string()],
         );
         send_indexeddb_request(
             ec,
@@ -379,10 +445,12 @@ impl IdbFactory {
             IdbScriptObject::Promise(PendingPromise { id, resolvers }),
             ec,
         );
+        let environment = trace_environment_id(ec);
+        let promise_trace_id = trace_state_id(ec, id);
         log_trace(
             ec,
             "IDBFactoryDatabases",
-            vec![id.to_string(), "e1".to_owned()],
+            vec![promise_trace_id, environment],
         );
         send_indexeddb_request(
             ec,

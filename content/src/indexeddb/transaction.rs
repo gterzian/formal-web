@@ -15,7 +15,7 @@ use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
+    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
@@ -228,7 +228,7 @@ impl IdbTransaction {
             dom_exception_named_value("NotFoundError", "the object store was not found", ec)
         })?;
         let store = IdbObjectStore::new(
-            self.id,
+            self.clone(),
             schema.name,
             schema.key_path,
             schema.auto_increment,
@@ -270,7 +270,7 @@ impl IdbTransaction {
             return Ok(Some(found));
         }
         let index = IdbIndex::new(
-            self.id,
+            self.clone(),
             store_name.clone(),
             schema.name,
             schema.key_path,
@@ -294,7 +294,8 @@ impl IdbTransaction {
             ));
         }
         // Step 2: Run commit a transaction with this.
-        log_trace(ec, "IDBTransactionCommit", vec![self.id.to_string()]);
+        let transaction_trace_id = trace_state_id(ec, self.id);
+        log_trace(ec, "IDBTransactionCommit", vec![transaction_trace_id]);
         self.commit_a_transaction(ec)
     }
 
@@ -331,17 +332,15 @@ impl IdbTransaction {
             ));
         }
         // Step 2: Run abort a transaction with this and null.
-        log_trace(ec, "IDBTransactionAbort", vec![self.id.to_string()]);
-        self.abort_a_transaction(
-            IdbError::new("AbortError", "the transaction was aborted"),
-            ec,
-        )
+        let transaction_trace_id = trace_state_id(ec, self.id);
+        log_trace(ec, "IDBTransactionAbort", vec![transaction_trace_id]);
+        self.abort_a_transaction(None, ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#abort-a-transaction>
     pub(crate) fn abort_a_transaction(
         &self,
-        error: IdbError,
+        error: Option<IdbError>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1: If transaction’s state is finished, abort these steps.
@@ -363,16 +362,18 @@ impl IdbTransaction {
         // Step 4: Set transaction’s state to finished.
         self.state.set(TransactionState::Finished);
         // Step 5: Set transaction’s error to error.
-        set_transaction_error(self, error);
+        *self.error.borrow_mut() = error.clone();
         // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
         // Step 7: Queue a database task to run these steps:
-        // Note: The network process queues the step 6 and 7 database tasks when it aborts the transaction; content handles the resulting task in handle_transaction_aborted.
+        // Note: The network process queues the step 6 and 7 database tasks when it aborts the transaction; content handles the resulting tasks in handle_abort_request and handle_transaction_aborted.
+        self.request_list.borrow_mut().clear();
         let info = realm_idb_info(ec)?;
         send_indexeddb_request(
             ec,
             NetworkIndexedDbRequest::AbortTransaction {
                 reply: info.reply,
                 transaction: self.id,
+                error,
             },
         )
     }
@@ -381,13 +382,6 @@ impl IdbTransaction {
 impl EventTargetAccess for IdbTransaction {
     fn get_event_target(&self, _ec: &mut dyn ExecutionContext<Types>) -> EventTarget {
         self.event_target.clone()
-    }
-}
-
-/// Sets a transaction's error if none is set yet (<https://w3c.github.io/IndexedDB/#transaction-error>).
-pub(crate) fn set_transaction_error(transaction: &IdbTransaction, error: IdbError) {
-    if transaction.error.borrow().is_none() {
-        *transaction.error.borrow_mut() = Some(error);
     }
 }
 
@@ -409,7 +403,8 @@ pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContex
         if !transaction.cleanup_pending.get() {
             continue;
         }
-        log_trace(ec, "CleanupATransaction", vec![transaction.id.to_string()]);
+        let transaction_trace_id = trace_state_id(ec, transaction.id);
+        log_trace(ec, "CleanupATransaction", vec![transaction_trace_id]);
         // Step 2.1: Set transaction’s state to inactive.
         if transaction.state.get() == TransactionState::Active {
             transaction.state.set(TransactionState::Inactive);
@@ -440,10 +435,11 @@ pub(crate) fn automatically_commit_transactions(ec: &mut dyn ExecutionContext<Ty
             )
             && let Ok(info) = realm_idb_info(ec)
         {
+            let transaction_trace_id = trace_state_id(ec, transaction.id);
             log_trace(
                 ec,
                 "AutomaticallyCommitATransaction",
-                vec![transaction.id.to_string()],
+                vec![transaction_trace_id],
             );
             transaction.state.set(TransactionState::Committing);
             if let Err(error) = send_indexeddb_request(

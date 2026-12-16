@@ -333,6 +333,11 @@ pub struct GlobalScope {
     /// Captured `[SameObject]` IDBFactory for the `indexedDB` getter (<https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>).
     indexed_db: GcCell<Option<IdbFactory>>,
 
+    /// The content process's shared Indexed Database id counter so ids are
+    /// unique across the realms' factories in the trace.
+    #[ignore_trace]
+    indexed_db_next_id: Rc<RefCell<Rc<Cell<u64>>>>,
+
     /// The channel to the worker inbox of the event loop that owns the
     /// workers this realm spawns — that loop runs this realm (the window
     /// agent's main loop, or a dedicated worker agent's own event loop):
@@ -497,6 +502,7 @@ impl GlobalScope {
             event_sender: Rc::new(RefCell::new(None)),
             content_command_sender: Rc::new(RefCell::new(None)),
             indexed_db: gc_cell_new(None, ec),
+            indexed_db_next_id: Rc::new(RefCell::new(Rc::new(Cell::new(1)))),
             worker_owner_inbox: Rc::new(RefCell::new(None)),
             network_partition_event_loop_id: Rc::new(Cell::new(None)),
             network_extension_sender: Rc::new(RefCell::new(None)),
@@ -704,9 +710,25 @@ impl GlobalScope {
         if let Some(factory) = self.indexed_db.get(ec) {
             return Ok(factory);
         }
-        let factory = IdbFactory::create(ec)?;
+        let factory = IdbFactory::create(ec, self.indexed_db_next_id())?;
         self.indexed_db.set(Some(factory.clone()), ec);
         Ok(factory)
+    }
+
+    pub(crate) fn set_indexed_db_next_id(&self, next_id: Rc<Cell<u64>>) {
+        *self.indexed_db_next_id.borrow_mut() = next_id;
+    }
+
+    pub(crate) fn indexed_db_next_id(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.indexed_db_next_id.borrow())
+    }
+
+    /// Return the realm's cached IDBFactory without creating one.
+    pub(crate) fn existing_indexed_db(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<IdbFactory> {
+        self.indexed_db.get(ec)
     }
 
     /// Set the channel to the worker inbox of the event loop that owns the

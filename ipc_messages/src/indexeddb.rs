@@ -448,6 +448,11 @@ pub enum Request {
     AbortTransaction {
         reply: IdbReplyTarget,
         transaction: u64,
+        error: Option<IdbError>,
+    },
+    ForceCloseDatabaseConnection {
+        factory: Uuid,
+        connection: u64,
     },
     VersionChangeDispatched {
         reply: IdbReplyTarget,
@@ -499,12 +504,12 @@ pub enum IdbTask {
         open_request_factory: Uuid,
         connection: u64,
         old_version: u64,
-        new_version: u64,
+        new_version: Option<u64>,
     },
     Blocked {
         open_request: u64,
         old_version: u64,
-        new_version: u64,
+        new_version: Option<u64>,
     },
     DeleteSuccess {
         open_request: u64,

@@ -14,7 +14,7 @@ use crate::indexeddb::key_path::parse_key_path_option;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
+    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -196,12 +196,14 @@ impl IdbDatabase {
                 ec,
             );
             let transaction = IdbTransaction::create(transaction, factory, ec)?;
+            let transaction_trace_id = trace_state_id(ec, tx_id);
+            let connection_trace_id = trace_state_id(ec, self.connection);
             log_trace(
                 ec,
                 "IDBDatabaseTransaction",
                 vec![
-                    tx_id.to_string(),
-                    self.connection.to_string(),
+                    transaction_trace_id,
+                    connection_trace_id,
                     mode.as_str().to_owned(),
                     scope_to_comma(&scope),
                 ],
@@ -238,7 +240,8 @@ impl IdbDatabase {
         let was_close_pending = self.close_pending.get();
         self.close_pending.set(true);
         if !forced && !was_close_pending {
-            log_trace(ec, "IDBDatabaseClose", vec![self.connection.to_string()]);
+            let connection_trace_id = trace_state_id(ec, self.connection);
+            log_trace(ec, "IDBDatabaseClose", vec![connection_trace_id]);
         }
         // Step 2: If the forced flag is true, then for each transaction created using connection run abort a transaction with transaction and a newly created "AbortError" DOMException.
         // Note: The forced flag is only passed by the user agent; script close() passes false.
@@ -338,14 +341,20 @@ impl IdbDatabase {
             }
             transaction.scope.borrow_mut().push(name.clone());
             // Step 10: Return a new object store handle associated with store and transaction.
-            let store =
-                IdbObjectStore::new(tx_id, name.clone(), key_path.clone(), auto_increment, ec);
+            let store = IdbObjectStore::new(
+                transaction.clone(),
+                name.clone(),
+                key_path.clone(),
+                auto_increment,
+                ec,
+            );
             let store = IdbObjectStore::create(store, ec)?;
             transaction.object_stores.borrow_mut(ec).push(store.clone());
+            let transaction_trace_id = trace_state_id(ec, tx_id);
             log_trace(
                 ec,
                 "IDBDatabaseCreateObjectStore",
-                vec![tx_id.to_string(), name.to_rust_string()],
+                vec![transaction_trace_id, name.to_rust_string()],
             );
             send_indexeddb_request(
                 ec,
@@ -415,10 +424,11 @@ impl IdbDatabase {
                 .indexes
                 .borrow_mut(ec)
                 .retain(|index| index.store != name);
+            let transaction_trace_id = trace_state_id(ec, tx_id);
             log_trace(
                 ec,
                 "IDBDatabaseDeleteObjectStore",
-                vec![tx_id.to_string(), name.to_rust_string()],
+                vec![transaction_trace_id, name.to_rust_string()],
             );
             send_indexeddb_request(
                 ec,

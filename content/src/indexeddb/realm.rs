@@ -52,6 +52,26 @@ pub(crate) fn realm_idb_info(
     })
 }
 
+pub(crate) fn trace_environment_id(ec: &mut dyn ExecutionContext<Types>) -> String {
+    with_global_scope(ec, |global_scope, _ec| {
+        Ok(global_scope
+            .document_id()
+            .map(|document_id| document_id.to_string())
+            .unwrap_or_else(|| String::from("e1")))
+    })
+    .unwrap_or_else(|_| String::from("e1"))
+}
+
+pub(crate) fn trace_state_id(ec: &mut dyn ExecutionContext<Types>, local: u64) -> String {
+    with_global_scope(ec, |global_scope, ec| {
+        Ok(global_scope
+            .existing_indexed_db(ec)
+            .map(|factory| format!("{}:{local}", factory.factory_id))
+            .unwrap_or_else(|| local.to_string()))
+    })
+    .unwrap_or_else(|_| local.to_string())
+}
+
 #[track_caller]
 pub(crate) fn log_trace(ec: &mut dyn ExecutionContext<Types>, event: &str, args: Vec<String>) {
     let sender = with_global_scope(ec, |global_scope, _ec| Ok(global_scope.trace_sender()))

@@ -404,6 +404,26 @@ CloseADatabaseConnectionTrace ==
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
 
+TypeOK == Base!TypeOK
+DatabasesWellFormed == Base!DatabasesWellFormed
+QueuesWellFormed == Base!QueuesWellFormed
+UpgradeIsExclusive == Base!UpgradeIsExclusive
+UpgradeTransactionIsLive == Base!UpgradeTransactionIsLive
+LiveTransactionHasCurrentVersion == Base!LiveTransactionHasCurrentVersion
+ClosedConnectionHasNoLiveTransaction == Base!ClosedConnectionHasNoLiveTransaction
+OverlappingStartedTransactionsAreReadOnly == Base!OverlappingStartedTransactionsAreReadOnly
+ActiveTransactionsHaveAReason == Base!ActiveTransactionsHaveAReason
+TransactionCreationIsSent == Base!TransactionCreationIsSent
+TransactionsHaveTheSameIdentity == Base!TransactionsHaveTheSameIdentity
+CommitIsSent == Base!CommitIsSent
+FinishIsSent == Base!FinishIsSent
+ParallelAbortReachesScript == Base!ParallelAbortReachesScript
+CloseIsSent == Base!CloseIsSent
+HandlerCanAlwaysReturn == Base!HandlerCanAlwaysReturn
+SidesAgreeWhenSettled == Base!SidesAgreeWhenSettled
+RequestObjectsAgree == Base!RequestObjectsAgree
+NoStuckWork == Base!NoStuckWork
+
 Done ==
     /\ trace_index > TraceLength
     /\ UNCHANGED vars

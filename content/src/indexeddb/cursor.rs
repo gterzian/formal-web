@@ -44,6 +44,12 @@ pub(crate) struct IdbCursor {
     #[ignore_trace]
     pub(crate) transaction: u64,
 
+    /// The IDBTransaction script object this cursor belongs to.
+    pub(crate) transaction_object: GcCell<IdbTransaction>,
+
+    /// The IDBRequest script object that opened this cursor (<https://w3c.github.io/IndexedDB/#cursor-request>).
+    pub(crate) request_base: GcCell<IdbRequestBase>,
+
     /// <https://w3c.github.io/IndexedDB/#cursor-source-handle>
     #[ignore_trace]
     pub(crate) source: IdbSource,
@@ -82,7 +88,8 @@ impl IdbCursor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         request: u64,
-        transaction: u64,
+        transaction: IdbTransaction,
+        request_base: IdbRequestBase,
         source: IdbSource,
         direction: IdbCursorDirection,
         key: Option<IdbKey>,
@@ -91,10 +98,13 @@ impl IdbCursor {
         key_only: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
+        let transaction_id = transaction.id;
         Self {
             reflector: None,
             request,
-            transaction,
+            transaction: transaction_id,
+            transaction_object: gc_cell_new(transaction, ec),
+            request_base: gc_cell_new(request_base, ec),
             source,
             direction,
             key: Rc::new(RefCell::new(key)),
@@ -135,9 +145,7 @@ impl IdbCursor {
     ) -> Completion<Option<CursorSourceObject>, Types> {
         // The source getter steps are to return this’s source handle.
         with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(self.transaction, ec) else {
-                return Ok(None);
-            };
+            let transaction = self.transaction_object.get(ec);
             match &self.source {
                 IdbSource::ObjectStore { store } => {
                     let store = transaction.object_store_handle(store, factory, ec)?;
@@ -194,9 +202,7 @@ impl IdbCursor {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Option<IdbRequestBase>, Types> {
         // The request getter steps are to return this’s request.
-        with_idb_factory(ec, |factory, ec| {
-            Ok(factory.find_request_base(self.request, ec))
-        })
+        Ok(Some(self.request_base.get(ec)))
     }
 
     /// Runs the transaction-active, read-only, source-deleted, got-value and key-only checks shared by the cursor methods.
@@ -206,11 +212,7 @@ impl IdbCursor {
         write: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<IdbTransaction, Types> {
-        let transaction = factory
-            .find_transaction(self.transaction, ec)
-            .ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing transaction", ec)
-            })?;
+        let transaction = self.transaction_object.get(ec);
         if transaction.state.get() != TransactionState::Active {
             return Err(dom_exception_named_value(
                 "TransactionInactiveError",
@@ -290,9 +292,7 @@ impl IdbCursor {
             // Step 6: Set this’s got value flag to false.
             self.got_value.set(false);
             // Step 7: Let request be this’s request.
-            let base = factory.find_request_base(self.request, ec).ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing cursor request", ec)
-            })?;
+            let base = self.request_base.get(ec);
             // Step 8: Set request’s processed flag to false.
             // Note: the processed flag lives in the network process's pending request list; resending ExecuteRequest requeues the request as unprocessed.
             // Step 9: Set request’s done flag to false.
@@ -364,9 +364,7 @@ impl IdbCursor {
             // Step 6: Set this’s got value flag to false.
             self.got_value.set(false);
             // Step 7: Let request be this’s request.
-            let base = factory.find_request_base(self.request, ec).ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing cursor request", ec)
-            })?;
+            let base = self.request_base.get(ec);
             // Step 8: Set request’s processed flag to false.
             // Note: the processed flag lives in the network process's pending request list; resending ExecuteRequest requeues the request as unprocessed.
             // Step 9: Set request’s done flag to false.
@@ -401,13 +399,7 @@ impl IdbCursor {
         // Step 2: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
         // Step 3: If this’s source or effective object store has been deleted, throw an "InvalidStateError" DOMException.
         with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(self.transaction, ec) else {
-                return Err(dom_exception_named_value(
-                    "InvalidStateError",
-                    "missing transaction",
-                    ec,
-                ));
-            };
+            let transaction = self.transaction_object.get(ec);
             if transaction.state.get() != TransactionState::Active {
                 return Err(dom_exception_named_value(
                     "TransactionInactiveError",
@@ -524,9 +516,7 @@ impl IdbCursor {
             // Step 17: Set this’s got value flag to false.
             self.got_value.set(false);
             // Step 18: Let request be this’s request.
-            let base = factory.find_request_base(self.request, ec).ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing cursor request", ec)
-            })?;
+            let base = self.request_base.get(ec);
             // Step 19: Set request’s processed flag to false.
             // Note: the processed flag lives in the network process's pending request list; resending ExecuteRequest requeues the request as unprocessed.
             // Step 20: Set request’s done flag to false.

@@ -158,7 +158,7 @@ pub struct NavigationCompleted {
 /// Everything here is fixed for the life of the user agent, so it is passed
 /// at instantiation rather than published later: a webview created moments
 /// after startup would otherwise race the setup message.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EmbedderConfig {
     /// Where the embedder keeps the extension executables
     /// (`formal-web-content`, `formal-web-net`, `formal-web-graphics`).
@@ -171,8 +171,10 @@ pub struct EmbedderConfig {
     pub extensions_directory: Option<PathBuf>,
     /// The directory the network process stores Indexed Database files under.
     ///
-    /// `None` uses the net process's default temporary directory
-    /// (`$TMPDIR/formal-web-indexeddb-<pid>`).
+    /// Defaults to the user's application-data directory for formal-web;
+    /// `FORMAL_WEB_STORAGE_DIR` overrides it. `None` leaves the net
+    /// process's temporary directory (`$TMPDIR/formal-web-indexeddb-<pid>`) in
+    /// charge.
     pub storage_directory: Option<PathBuf>,
     /// The URL schemes the embedder serves itself.
     ///
@@ -186,6 +188,41 @@ pub struct EmbedderConfig {
     /// no source navigable. A traversable the embedder starts itself
     /// carries the scripts named in that call instead.
     pub default_user_scripts: Vec<UserScript>,
+}
+
+impl Default for EmbedderConfig {
+    fn default() -> Self {
+        Self {
+            extensions_directory: None,
+            storage_directory: Some(default_storage_directory()),
+            embedder_schemes: Vec::new(),
+            default_user_scripts: Vec::new(),
+        }
+    }
+}
+
+fn default_storage_directory() -> PathBuf {
+    if let Some(directory) = std::env::var_os("FORMAL_WEB_STORAGE_DIR") {
+        return PathBuf::from(directory);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Application Support/formal-web/indexeddb");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("formal-web/indexeddb");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(data_home).join("formal-web/indexeddb");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".local/share/formal-web/indexeddb");
+        }
+    }
+    std::env::temp_dir().join("formal-web-indexeddb")
 }
 
 /// A fetch whose URL scheme the embedder serves itself, handed to the

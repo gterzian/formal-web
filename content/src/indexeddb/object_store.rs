@@ -15,7 +15,7 @@ use crate::indexeddb::key_path::{key_path_to_js_value, parse_key_path_option};
 use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
+    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::request::{
     IdbRequest, RequestSource, RetrieveMultipleItemsSource, asynchronously_execute_request,
@@ -39,6 +39,9 @@ pub(crate) struct IdbObjectStore {
     #[ignore_trace]
     pub(crate) transaction: u64,
 
+    /// The IDBTransaction script object this handle belongs to.
+    pub(crate) transaction_object: GcCell<IdbTransaction>,
+
     /// <https://w3c.github.io/IndexedDB/#object-store-handle-name>
     #[ignore_trace]
     pub(crate) name: IdbName,
@@ -57,15 +60,17 @@ pub(crate) struct IdbObjectStore {
 
 impl IdbObjectStore {
     pub(crate) fn new(
-        transaction: u64,
+        transaction: IdbTransaction,
         name: IdbName,
         key_path: IdbKeyPath,
         auto_increment: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
+        let transaction_id = transaction.id;
         Self {
             reflector: None,
-            transaction,
+            transaction: transaction_id,
+            transaction_object: gc_cell_new(transaction, ec),
             name,
             key_path,
             auto_increment,
@@ -121,9 +126,7 @@ impl IdbObjectStore {
     ) -> Completion<JsValue, Types> {
         // Step 1: Let names be a list of the names of the indexes in this’s index set.
         let names = with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(self.transaction, ec) else {
-                return Ok(Vec::new());
-            };
+            let transaction = self.transaction_object.get(ec);
             let Some(database) = factory.find_database(transaction.connection, ec) else {
                 return Ok(Vec::new());
             };
@@ -153,12 +156,8 @@ impl IdbObjectStore {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // The transaction getter steps are to return this’s transaction.
-        with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(self.transaction, ec) else {
-                return Ok(ec.value_null());
-            };
-            transaction_value(&transaction, ec)
-        })
+        let transaction = self.transaction_object.get(ec);
+        transaction_value(&transaction, ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-autoincrement>
@@ -174,11 +173,7 @@ impl IdbObjectStore {
         write: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<IdbTransaction, Types> {
-        let transaction = factory
-            .find_transaction(self.transaction, ec)
-            .ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing transaction", ec)
-            })?;
+        let transaction = self.transaction_object.get(ec);
         let deleted = match factory.find_database(transaction.connection, ec) {
             Some(database) => !database
                 .description
@@ -635,11 +630,7 @@ impl IdbObjectStore {
     ) -> Completion<JsValue, Types> {
         let info = realm_idb_info(ec)?;
         with_idb_factory(ec, |factory, ec| {
-            let transaction = factory
-                .find_transaction(self.transaction, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("TransactionInactiveError", "no transaction", ec)
-                })?;
+            let transaction = self.transaction_object.get(ec);
             // Step 1: Let transaction be this’s transaction.
             // Step 2: Let store be this’s object store.
             // Step 3: If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
@@ -751,7 +742,7 @@ impl IdbObjectStore {
             }
             // Step 13: Return a new index handle associated with index and this.
             let index = IdbIndex::new(
-                self.transaction,
+                transaction.clone(),
                 self.name.clone(),
                 name.clone(),
                 key_path.clone(),
@@ -761,11 +752,12 @@ impl IdbObjectStore {
             );
             let index = IdbIndex::create(index, ec)?;
             transaction.indexes.borrow_mut(ec).push(index.clone());
+            let transaction_trace_id = trace_state_id(ec, self.transaction);
             log_trace(
                 ec,
                 "IDBObjectStoreCreateIndex",
                 vec![
-                    self.transaction.to_string(),
+                    transaction_trace_id,
                     self.name.to_rust_string(),
                     name.to_rust_string(),
                 ],
@@ -794,11 +786,7 @@ impl IdbObjectStore {
     ) -> Completion<(), Types> {
         let info = realm_idb_info(ec)?;
         with_idb_factory(ec, |factory, ec| {
-            let transaction = factory
-                .find_transaction(self.transaction, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("TransactionInactiveError", "no transaction", ec)
-                })?;
+            let transaction = self.transaction_object.get(ec);
             // Step 1: Let transaction be this’s transaction.
             // Step 2: Let store be this’s object store.
             // Step 3: If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
@@ -887,11 +875,12 @@ impl IdbObjectStore {
                 .indexes
                 .borrow_mut(ec)
                 .retain(|index| !(index.store == self.name && index.name == name));
+            let transaction_trace_id = trace_state_id(ec, self.transaction);
             log_trace(
                 ec,
                 "IDBObjectStoreDeleteIndex",
                 vec![
-                    self.transaction.to_string(),
+                    transaction_trace_id,
                     self.name.to_rust_string(),
                     name.to_rust_string(),
                 ],
@@ -917,11 +906,7 @@ impl IdbObjectStore {
         with_idb_factory(ec, |factory, ec| {
             // Step 1: Let transaction be this’s transaction.
             // Step 2: Let store be this’s object store.
-            let transaction = factory
-                .find_transaction(self.transaction, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("InvalidStateError", "missing transaction", ec)
-                })?;
+            let transaction = self.transaction_object.get(ec);
             // Step 3: If store has been deleted, throw an "InvalidStateError" DOMException.
             let deleted = match factory.find_database(transaction.connection, ec) {
                 Some(database) => !database

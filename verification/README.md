@@ -168,25 +168,29 @@ anchor as a comment above its definition.
 `IndexedDB.tla` is the design document's model of the Indexed Database parallel
 and event-loop algorithms.  `IndexedDBTrace.tla` replays the recorded events
 against it; `verification/indexeddb-trace-page.html` opens database `d1`,
-creates object store `s1` and adds one record during `upgradeneeded`, then lets
-the upgrade transaction commit and the open request succeed.  Content traces
-the script calls and `RunNextTask`/`ReturnFromHandler`; net traces the parallel
-steps and message processing.  The content factory allocates one id sequence for open requests, requests,
-promises and transactions, and an upgrade transaction reuses its open
-request's id (which is also its connection id). The trace consumer therefore
-renumbers each kind's code ids into the model's id universes in trace order,
-and carries `tx_alias`, the set of `<<code id, model id>>` pairs populated when
-the model's `UpgradeADatabase` or `IDBDatabaseTransaction` action creates a
-transaction.
+creates object store `s1` and adds one record during `upgradeneeded`, lets the
+upgrade transaction commit, aborts a transaction, closes a connection during an
+upgrade (which must fail the open request with `AbortError`), and runs two
+`about:srcdoc` environments that open a shared database.  Content traces the
+script calls and `RunNextTask`/`ReturnFromHandler`, recording each environment
+by its document id; net traces the parallel steps and message processing.  The
+content process's shared counter gives each factory's open requests, requests,
+promises and transactions distinct ids, and an upgrade transaction reuses its
+open request's id (which is also its connection id).  Every id in the recorded
+args is prefixed with the owning factory's UUID so ids from different content
+processes do not collide; the trace consumer then renumbers each kind's code
+ids into the model's id universes in trace order, and carries `tx_alias`, the
+set of `<<code id, model id>>` pairs populated when the model's
+`UpgradeADatabase` or `IDBDatabaseTransaction` action creates a transaction.
 Content sends `TransactionCommitted` after dispatching a transaction's complete
 event, so net records the commit and then runs `WaitForUpgradeTransactionToFinish`.
 The trace consumer also accepts the `IDBFactoryDatabases`, `IDBDatabaseClose`,
 `IDBObjectStoreDeleteIndex`, `IDBTransactionAbort`,
 `AsynchronouslyExecuteRequestAgain`, `FinishDeletingADatabase`,
-`ForceCloseADatabaseConnection` and `CloseADatabaseConnection` actions; the
-verification page exercises the open/upgrade/commit path while the actions are
-traced wherever the implementation runs them.  Opaque file: origins get their
-own storage key so the file: verification page can use IndexedDB.
+`ForceCloseADatabaseConnection` and `CloseADatabaseConnection` actions, and
+`IndexedDBTrace.cfg` checks the base model's invariants at every replay step.
+Opaque file: origins get their own storage key so the file: verification page
+and its srcdoc children can use IndexedDB.
 
 ### MessagePort scope
 

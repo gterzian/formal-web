@@ -6,6 +6,6 @@ storage endpoints.
 
 ## Known discrepancy
 
-The opaque origin of a `file:` document is assigned a storage key so local
-verification pages can use IndexedDB. Other opaque origins return failure from
-`obtain a storage key`.
+The opaque origin of a `file:` document and of its `about:srcdoc` children is
+assigned a storage key so local verification pages can use IndexedDB. Other
+opaque origins return failure from `obtain a storage key`.

@@ -16,7 +16,7 @@ use crate::indexeddb::key_range::{
 };
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
+    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -71,6 +71,9 @@ pub(crate) struct IdbRequestBase {
     #[ignore_trace]
     pub(crate) transaction: Rc<Cell<u64>>,
 
+    /// The IDBTransaction script object this request belongs to.
+    pub(crate) transaction_object: GcCell<Option<IdbTransaction>>,
+
     /// <https://w3c.github.io/IndexedDB/#request-source>
     #[ignore_trace]
     pub(crate) source: Rc<RefCell<RequestSource>>,
@@ -101,11 +104,28 @@ impl IdbRequestBase {
             result: gc_cell_new(undefined, ec),
             id,
             transaction: Rc::new(Cell::new(transaction)),
+            transaction_object: gc_cell_new(None, ec),
             source: Rc::new(RefCell::new(source)),
             done: Rc::new(Cell::new(false)),
             error: Rc::new(RefCell::new(None)),
             upgraded: Rc::new(Cell::new(false)),
         }
+    }
+
+    /// The associated transaction script object, if the request has one.
+    pub(crate) fn transaction_object(
+        &self,
+        factory: &IdbFactory,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<IdbTransaction> {
+        if let Some(transaction) = self.transaction_object.get(ec) {
+            return Some(transaction);
+        }
+        let transaction_id = self.transaction.get();
+        if transaction_id == 0 {
+            return None;
+        }
+        factory.find_transaction(transaction_id, ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbrequest-result>
@@ -148,13 +168,12 @@ impl IdbRequestBase {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Option<RequestSourceObject>, Types> {
         // The source getter steps are to return this’s source, or null if no source is set.
-        let transaction_id = self.transaction.get();
-        if transaction_id == 0 {
+        if self.transaction.get() == 0 {
             return Ok(None);
         }
         let source = self.source.borrow().clone();
         with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(transaction_id, ec) else {
+            let Some(transaction) = self.transaction_object(factory, ec) else {
                 return Ok(None);
             };
             match source {
@@ -180,13 +199,10 @@ impl IdbRequestBase {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Option<IdbTransaction>, Types> {
         // The transaction getter steps are to return this’s transaction.
-        let transaction_id = self.transaction.get();
-        if transaction_id == 0 {
+        if self.transaction.get() == 0 {
             return Ok(None);
         }
-        with_idb_factory(ec, |factory, ec| {
-            Ok(factory.find_transaction(transaction_id, ec))
-        })
+        with_idb_factory(ec, |factory, ec| Ok(self.transaction_object(factory, ec)))
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbrequest-readystate>
@@ -260,11 +276,13 @@ impl IdbOpenDBRequest {
 pub(crate) fn create_request(
     factory: &IdbFactory,
     id: u64,
-    transaction: u64,
+    transaction: Option<&IdbTransaction>,
     source: RequestSource,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<IdbRequest, Types> {
-    let base = IdbRequestBase::new(id, transaction, source, ec);
+    let transaction_id = transaction.map(|transaction| transaction.id).unwrap_or(0);
+    let base = IdbRequestBase::new(id, transaction_id, source, ec);
+    base.transaction_object.set(transaction.cloned(), ec);
     let request = IdbRequest::create(base, ec)?;
     factory.upsert_script_object(IdbScriptObject::Request(request.clone()), ec);
     Ok(request)
@@ -482,24 +500,26 @@ pub(crate) fn asynchronously_execute_request(
             IdbRequest { base }
         } else {
             let request_id = factory.allocate_id();
-            create_request(factory, request_id, transaction.id, request_source, ec)?
+            create_request(factory, request_id, Some(transaction), request_source, ec)?
         };
         let request_id = request.base.id;
         // Step 4: Add request to the end of transaction’s request list.
         transaction.request_list.borrow_mut().push(request_id);
         // Step 5: Run these steps in parallel:
         // Note: Steps 5.1-5.6 run in the network process's IndexedDbManager; the queued task of step 5.6 runs in content in handle_request_success/handle_request_error.
+        let request_trace_id = trace_state_id(ec, request_id);
         if existing {
             log_trace(
                 ec,
                 "AsynchronouslyExecuteRequestAgain",
-                vec![request_id.to_string()],
+                vec![request_trace_id],
             );
         } else {
+            let transaction_trace_id = trace_state_id(ec, transaction.id);
             log_trace(
                 ec,
                 "AsynchronouslyExecuteRequest",
-                vec![request_id.to_string(), transaction.id.to_string()],
+                vec![request_trace_id, transaction_trace_id],
             );
         }
         send_indexeddb_request(

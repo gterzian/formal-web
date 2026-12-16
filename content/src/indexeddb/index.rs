@@ -28,6 +28,9 @@ pub(crate) struct IdbIndex {
     #[ignore_trace]
     pub(crate) transaction: u64,
 
+    /// The IDBTransaction script object this handle belongs to.
+    pub(crate) transaction_object: GcCell<IdbTransaction>,
+
     /// The associated object store handle's object store name (<https://w3c.github.io/IndexedDB/#index-handle-object-store-handle>).
     #[ignore_trace]
     pub(crate) store: IdbName,
@@ -55,7 +58,7 @@ pub(crate) struct IdbIndex {
 impl IdbIndex {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        transaction: u64,
+        transaction: IdbTransaction,
         store: IdbName,
         name: IdbName,
         key_path: IdbKeyPath,
@@ -63,9 +66,11 @@ impl IdbIndex {
         multi_entry: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
+        let transaction_id = transaction.id;
         Self {
             reflector: None,
-            transaction,
+            transaction: transaction_id,
+            transaction_object: gc_cell_new(transaction, ec),
             store,
             name,
             key_path,
@@ -109,9 +114,7 @@ impl IdbIndex {
     ) -> Completion<JsValue, Types> {
         // The objectStore getter steps are to return this’s object store handle.
         with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(self.transaction, ec) else {
-                return Ok(ec.value_null());
-            };
+            let transaction = self.transaction_object.get(ec);
             let store = transaction.object_store_handle(&self.store, factory, ec)?;
             store.object_value(ec)
         })
@@ -149,11 +152,7 @@ impl IdbIndex {
         factory: &IdbFactory,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<IdbTransaction, Types> {
-        let transaction = factory
-            .find_transaction(self.transaction, ec)
-            .ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing transaction", ec)
-            })?;
+        let transaction = self.transaction_object.get(ec);
         let deleted = match factory.find_database(transaction.connection, ec) {
             Some(database) => !database
                 .description
