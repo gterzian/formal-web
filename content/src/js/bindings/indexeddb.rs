@@ -2,28 +2,28 @@
 //!
 //! <https://w3c.github.io/IndexedDB/>
 
+use ipc_messages::indexeddb::IdbName;
 use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
-use crate::indexeddb::{
-    IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange, IdbObjectStore,
-    IdbOpenDBRequest, IdbRequest, IdbRequestBase, IdbTransaction, IdbVersionChangeEvent,
-    IndexQueryKind, convert_dictionary, cursor_request_object, cursor_source_object,
-    database_object_store_names, dictionary_get, idb_cursor_advance, idb_cursor_continue,
-    idb_cursor_delete, idb_cursor_update, idb_database_close, idb_database_create_object_store,
-    idb_database_delete_object_store, idb_database_transaction, idb_factory_cmp,
-    idb_factory_databases, idb_factory_delete_database, idb_factory_open, idb_index_query,
-    idb_key_range_bounds, idb_key_range_only, idb_object_store_clear, idb_object_store_count,
-    idb_object_store_create_index, idb_object_store_delete, idb_object_store_delete_index,
-    idb_object_store_get, idb_object_store_get_all, idb_object_store_get_key,
-    idb_object_store_open_cursor, idb_object_store_store_value, idb_transaction_abort,
-    idb_transaction_commit, idb_transaction_object_store, index_key_path_value, indexed_db_value,
-    key_range_includes, key_range_lower_value, key_range_upper_value, object_store_index_names,
-    object_store_key_path_value, object_store_transaction_object, request_base_from_object,
-    source_object_for_request, transaction_db_object, transaction_object_store_names,
+use crate::html::{
+    DedicatedWorkerGlobalScope, Window, WindowOrWorkerGlobalScope, WorkerGlobalScope,
 };
+use crate::indexeddb::cursor::{CursorSourceObject, IdbCursor, IdbCursorWithValue};
+use crate::indexeddb::database::IdbDatabase;
+use crate::indexeddb::factory::IdbFactory;
+use crate::indexeddb::index::IdbIndex;
+use crate::indexeddb::key_range::IdbKeyRange;
+use crate::indexeddb::object_store::IdbObjectStore;
+use crate::indexeddb::request::{
+    IdbOpenDBRequest, IdbRequest, IdbRequestBase, RequestSourceObject, database_value,
+    request_value, transaction_value,
+};
+use crate::indexeddb::transaction::IdbTransaction;
+use crate::indexeddb::version_change_event::IdbVersionChangeEvent;
 use crate::js::Types;
 use crate::js::bindings::html::global_event_handlers::{get_event_handler, set_event_handler};
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
+use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
 use crate::webidl::dom_exception::dom_exception_named_value;
 use crate::webidl::enforce_range_unsigned_long;
 use crate::webidl::enforce_range_unsigned_long_long;
@@ -45,17 +45,15 @@ fn downcast_from<T: Clone + 'static>(
 fn js_value_to_idb_name(
     value: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<ipc_messages::indexeddb::IdbName, Types> {
+) -> Completion<IdbName, Types> {
     let string = ec.to_js_string(value)?;
-    Ok(ipc_messages::indexeddb::IdbName(
-        ec.js_string_to_utf16(&string),
-    ))
+    Ok(IdbName(ec.js_string_to_utf16(&string)))
 }
 
 fn parse_string_or_sequence(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<Vec<ipc_messages::indexeddb::IdbName>, Types> {
+) -> Completion<Vec<IdbName>, Types> {
     let mut values = Vec::new();
     if Types::value_as_string(value).is_some() {
         values.push(js_value_to_idb_name(value.clone(), ec)?);
@@ -83,7 +81,15 @@ fn request_base(
 ) -> Completion<IdbRequestBase, Types> {
     let object = Types::value_as_object(this)
         .ok_or_else(|| ec.new_type_error("receiver is not an object"))?;
-    request_base_from_object(&object, ec)
+    ec.with_object_any(&object)
+        .and_then(|data| {
+            data.downcast_ref::<IdbRequest>()
+                .map(|request| request.base.clone())
+                .or_else(|| {
+                    data.downcast_ref::<IdbOpenDBRequest>()
+                        .map(|request| request.base.clone())
+                })
+        })
         .ok_or_else(|| ec.new_type_error("receiver is not an IDBRequest"))
 }
 
@@ -96,8 +102,26 @@ fn with_request_base<R>(
     f(&base, ec)
 }
 
+fn convert_dictionary(
+    value: Option<&JsValue>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<DictionaryAccess<Types>, Types> {
+    match value {
+        Some(value) => convert_js_to_dictionary(value, ec),
+        None => Ok(DictionaryAccess::Empty),
+    }
+}
+
+fn dictionary_get(
+    dict: &DictionaryAccess<Types>,
+    key: &str,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Option<JsValue>, Types> {
+    dict.get_member(key, ec)
+}
+
 fn get_boolean_member(
-    dict: &crate::webidl::dictionary::DictionaryAccess<Types>,
+    dict: &DictionaryAccess<Types>,
     name: &str,
     default: bool,
     ec: &mut dyn ExecutionContext<Types>,
@@ -109,7 +133,7 @@ fn get_boolean_member(
 }
 
 fn get_optional_string(
-    dict: &crate::webidl::dictionary::DictionaryAccess<Types>,
+    dict: &DictionaryAccess<Types>,
     name: &str,
     default: Option<&str>,
     ec: &mut dyn ExecutionContext<Types>,
@@ -239,11 +263,64 @@ pub(crate) fn define_indexed_db_attribute(def: &mut InterfaceDefinition<Types>) 
 }
 
 fn get_indexed_db(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    indexed_db_value(ec)
+    enum Scope {
+        Window(Window),
+        Worker(WorkerGlobalScope),
+    }
+    let object = Types::value_as_object(this)
+        .ok_or_else(|| ec.new_type_error("receiver is not a Window or WorkerGlobalScope"))?;
+    let scope = ec
+        .with_object_any(&object)
+        .and_then(|data| {
+            data.downcast_ref::<Window>()
+                .cloned()
+                .map(Scope::Window)
+                .or_else(|| {
+                    data.downcast_ref::<DedicatedWorkerGlobalScope>()
+                        .map(|scope| Scope::Worker(scope.worker_global_scope.clone()))
+                })
+                .or_else(|| {
+                    data.downcast_ref::<WorkerGlobalScope>()
+                        .cloned()
+                        .map(Scope::Worker)
+                })
+        })
+        .ok_or_else(|| ec.new_type_error("receiver is not a Window or WorkerGlobalScope"))?;
+    let factory = match scope {
+        Scope::Window(window) => window.indexed_db(ec)?,
+        Scope::Worker(worker) => worker.indexed_db(ec)?,
+    };
+    let object = factory
+        .reflector
+        .clone()
+        .ok_or_else(|| ec.new_type_error("IDBFactory has no reflector"))?;
+    Ok(Types::value_from_object(object))
+}
+
+fn resolve_source_object(
+    source: Option<RequestSourceObject>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    match source {
+        None => Ok(ec.value_null()),
+        Some(RequestSourceObject::ObjectStore(store)) => store.object_value(ec),
+        Some(RequestSourceObject::Index(index)) => index.object_value(ec),
+    }
+}
+
+fn resolve_cursor_source(
+    source: Option<CursorSourceObject>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    match source {
+        None => Ok(ec.value_null()),
+        Some(CursorSourceObject::ObjectStore(store)) => store.object_value(ec),
+        Some(CursorSourceObject::Index(index)) => index.object_value(ec),
+    }
 }
 
 impl WebIdlInterface<Types> for IdbFactory {
@@ -258,10 +335,11 @@ impl WebIdlInterface<Types> for IdbFactory {
 }
 
 fn open(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
+    let factory = downcast_from::<IdbFactory>(this, ec, "receiver is not an IDBFactory")?;
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(
         args.first().cloned().unwrap_or_else(|| undefined.clone()),
@@ -273,37 +351,42 @@ fn open(
         }
         _ => None,
     };
-    idb_factory_open(name, version, ec)
+    let request = factory.open(name, version, ec)?;
+    request_value(&request.base, ec)
 }
 
 fn delete_database(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
+    let factory = downcast_from::<IdbFactory>(this, ec, "receiver is not an IDBFactory")?;
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
-    idb_factory_delete_database(name, ec)
+    let request = factory.delete_database(name, ec)?;
+    request_value(&request.base, ec)
 }
 
 fn cmp(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
+    let factory = downcast_from::<IdbFactory>(this, ec, "receiver is not an IDBFactory")?;
     if args.len() < 2 {
         return Err(ec.new_type_error("IDBFactory.cmp requires two arguments"));
     }
-    let result = idb_factory_cmp(&args[0], &args[1], ec)?;
+    let result = factory.cmp(&args[0], &args[1], ec)?;
     Ok(ec.value_from_number(f64::from(result)))
 }
 
 fn databases(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    idb_factory_databases(ec)
+    let factory = downcast_from::<IdbFactory>(this, ec, "receiver is not an IDBFactory")?;
+    factory.databases(ec)
 }
 
 impl WebIdlInterface<Types> for IdbRequest {
@@ -340,16 +423,7 @@ fn get_result(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| {
-        if !base.done.get() {
-            return Err(dom_exception_named_value(
-                "InvalidStateError",
-                "the request has not finished",
-                ec,
-            ));
-        }
-        Ok(base.result.get(ec))
-    })
+    with_request_base(this, ec, |base, ec| base.result(ec))
 }
 
 fn get_error(
@@ -357,18 +431,9 @@ fn get_error(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| {
-        if !base.done.get() {
-            return Err(dom_exception_named_value(
-                "InvalidStateError",
-                "the request has not finished",
-                ec,
-            ));
-        }
-        match base.error.borrow().clone() {
-            Some(error) => Ok(dom_exception_named_value(&error.name, &error.message, ec)),
-            None => Ok(ec.value_null()),
-        }
+    with_request_base(this, ec, |base, ec| match base.error(ec)? {
+        Some(error) => Ok(dom_exception_named_value(&error.name, &error.message, ec)),
+        None => Ok(ec.value_null()),
     })
 }
 
@@ -377,7 +442,10 @@ fn get_source(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| source_object_for_request(base, ec))
+    with_request_base(this, ec, |base, ec| {
+        let source = base.source(ec)?;
+        resolve_source_object(source, ec)
+    })
 }
 
 fn get_transaction(
@@ -385,12 +453,9 @@ fn get_transaction(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| {
-        let transaction_id = base.transaction.get();
-        if transaction_id == 0 {
-            return Ok(ec.value_null());
-        }
-        crate::indexeddb::transaction_object_by_id(transaction_id, ec)
+    with_request_base(this, ec, |base, ec| match base.transaction(ec)? {
+        Some(transaction) => transaction_value(&transaction, ec),
+        None => Ok(ec.value_null()),
     })
 }
 
@@ -400,8 +465,7 @@ fn get_ready_state(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     with_request_base(this, ec, |base, ec| {
-        let state = if base.done.get() { "done" } else { "pending" };
-        Ok(ec.value_from_string(ec.js_string_from_str(state)))
+        Ok(ec.value_from_string(ec.js_string_from_str(base.ready_state())))
     })
 }
 
@@ -428,7 +492,7 @@ fn get_old_version(
         ec,
         "receiver is not an IDBVersionChangeEvent",
     )?;
-    Ok(ec.value_from_number(event.old_version as f64))
+    Ok(ec.value_from_number(event.old_version() as f64))
 }
 
 fn get_new_version(
@@ -441,7 +505,7 @@ fn get_new_version(
         ec,
         "receiver is not an IDBVersionChangeEvent",
     )?;
-    Ok(match event.new_version {
+    Ok(match event.new_version() {
         Some(version) => ec.value_from_number(version as f64),
         None => ec.value_null(),
     })
@@ -478,7 +542,7 @@ fn get_database_name(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let database = downcast_from::<IdbDatabase>(this, ec, "receiver is not an IDBDatabase")?;
-    Ok(ec.value_from_string(ec.js_string_from_utf16(&database.name.0)))
+    Ok(ec.value_from_string(ec.js_string_from_utf16(&database.name().0)))
 }
 
 fn get_database_version(
@@ -487,8 +551,7 @@ fn get_database_version(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let database = downcast_from::<IdbDatabase>(this, ec, "receiver is not an IDBDatabase")?;
-    let version = database.description.borrow().version;
-    Ok(ec.value_from_number(version as f64))
+    Ok(ec.value_from_number(database.version() as f64))
 }
 
 fn get_database_object_store_names(
@@ -497,7 +560,7 @@ fn get_database_object_store_names(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let database = downcast_from::<IdbDatabase>(this, ec, "receiver is not an IDBDatabase")?;
-    database_object_store_names(&database, ec)
+    database.object_store_names(ec)
 }
 
 fn database_transaction(
@@ -515,13 +578,13 @@ fn database_transaction(
     };
     let dict = convert_dictionary(args.get(2), ec)?;
     let durability = get_optional_string(&dict, "durability", None, ec)?;
-    idb_database_transaction(
-        &database,
+    let transaction = database.transaction(
         scope_names,
         mode.as_deref().unwrap_or("readonly"),
         durability.as_deref(),
         ec,
-    )
+    )?;
+    transaction_value(&transaction, ec)
 }
 
 fn database_close(
@@ -530,7 +593,7 @@ fn database_close(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let database = downcast_from::<IdbDatabase>(this, ec, "receiver is not an IDBDatabase")?;
-    idb_database_close(&database, ec)?;
+    database.close(ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -548,7 +611,8 @@ fn database_create_object_store(
     let dict = convert_dictionary(args.get(1), ec)?;
     let key_path = dictionary_get(&dict, "keyPath", ec)?;
     let auto_increment = get_boolean_member(&dict, "autoIncrement", false, ec)?;
-    idb_database_create_object_store(&database, name, key_path.as_ref(), auto_increment, ec)
+    let store = database.create_object_store(name, key_path.as_ref(), auto_increment, ec)?;
+    store.object_value(ec)
 }
 
 fn database_delete_object_store(
@@ -559,7 +623,7 @@ fn database_delete_object_store(
     let database = downcast_from::<IdbDatabase>(this, ec, "receiver is not an IDBDatabase")?;
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
-    idb_database_delete_object_store(&database, name, ec)?;
+    database.delete_object_store(name, ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -595,7 +659,7 @@ fn get_object_store_name(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    Ok(ec.value_from_string(ec.js_string_from_utf16(&store.name.0)))
+    Ok(ec.value_from_string(ec.js_string_from_utf16(&store.name().0)))
 }
 
 fn get_object_store_key_path(
@@ -604,7 +668,7 @@ fn get_object_store_key_path(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    object_store_key_path_value(&store, ec)
+    store.key_path(ec)
 }
 
 fn get_object_store_index_names(
@@ -613,7 +677,7 @@ fn get_object_store_index_names(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    object_store_index_names(&store, ec)
+    store.index_names(ec)
 }
 
 fn get_object_store_transaction(
@@ -622,7 +686,7 @@ fn get_object_store_transaction(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    object_store_transaction_object(&store, ec)
+    store.transaction(ec)
 }
 
 fn get_object_store_auto_increment(
@@ -631,7 +695,7 @@ fn get_object_store_auto_increment(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    Ok(ec.value_from_bool(store.auto_increment))
+    Ok(ec.value_from_bool(store.auto_increment()))
 }
 
 fn object_store_put(
@@ -642,7 +706,7 @@ fn object_store_put(
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let undefined = ec.value_undefined();
     let value = args.first().cloned().unwrap_or(undefined);
-    idb_object_store_store_value(&store, &value, args.get(1), false, ec)
+    store.put(&value, args.get(1), ec)
 }
 
 fn object_store_add(
@@ -653,7 +717,7 @@ fn object_store_add(
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let undefined = ec.value_undefined();
     let value = args.first().cloned().unwrap_or(undefined);
-    idb_object_store_store_value(&store, &value, args.get(1), true, ec)
+    store.add(&value, args.get(1), ec)
 }
 
 fn object_store_delete(
@@ -665,7 +729,7 @@ fn object_store_delete(
     let Some(query) = args.first() else {
         return Err(ec.new_type_error("delete() requires a query argument"));
     };
-    idb_object_store_delete(&store, query, ec)
+    store.delete(query, ec)
 }
 
 fn object_store_clear(
@@ -674,7 +738,7 @@ fn object_store_clear(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    idb_object_store_clear(&store, ec)
+    store.clear(ec)
 }
 
 fn object_store_get(
@@ -686,7 +750,7 @@ fn object_store_get(
     let Some(query) = args.first() else {
         return Err(ec.new_type_error("get() requires a query argument"));
     };
-    idb_object_store_get(&store, query, ec)
+    store.get(query, ec)
 }
 
 fn object_store_get_key(
@@ -698,7 +762,7 @@ fn object_store_get_key(
     let Some(query) = args.first() else {
         return Err(ec.new_type_error("getKey() requires a query argument"));
     };
-    idb_object_store_get_key(&store, query, ec)
+    store.get_key(query, ec)
 }
 
 fn object_store_get_all(
@@ -708,7 +772,7 @@ fn object_store_get_all(
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    idb_object_store_get_all(&store, args.first(), count, false, ec)
+    store.get_all(args.first(), count, false, ec)
 }
 
 fn object_store_get_all_keys(
@@ -718,7 +782,7 @@ fn object_store_get_all_keys(
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    idb_object_store_get_all(&store, args.first(), count, true, ec)
+    store.get_all(args.first(), count, true, ec)
 }
 
 fn object_store_count(
@@ -727,7 +791,7 @@ fn object_store_count(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    idb_object_store_count(&store, args.first(), ec)
+    store.count(args.first(), ec)
 }
 
 fn object_store_open_cursor(
@@ -740,7 +804,7 @@ fn object_store_open_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    idb_object_store_open_cursor(&store, args.first(), direction.as_deref(), false, ec)
+    store.open_cursor(args.first(), direction.as_deref(), false, ec)
 }
 
 fn object_store_open_key_cursor(
@@ -753,7 +817,7 @@ fn object_store_open_key_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    idb_object_store_open_cursor(&store, args.first(), direction.as_deref(), true, ec)
+    store.open_cursor(args.first(), direction.as_deref(), true, ec)
 }
 
 fn object_store_create_index(
@@ -771,7 +835,7 @@ fn object_store_create_index(
     let dict = convert_dictionary(args.get(2), ec)?;
     let unique = get_boolean_member(&dict, "unique", false, ec)?;
     let multi_entry = get_boolean_member(&dict, "multiEntry", false, ec)?;
-    idb_object_store_create_index(&store, name, &key_path, unique, multi_entry, ec)
+    store.create_index(name, &key_path, unique, multi_entry, ec)
 }
 
 fn object_store_delete_index(
@@ -782,7 +846,7 @@ fn object_store_delete_index(
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
-    idb_object_store_delete_index(&store, name, ec)?;
+    store.delete_index(name, ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -793,8 +857,8 @@ fn object_store_index(
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let undefined = ec.value_undefined();
-    let name_idb = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
-    crate::indexeddb::object_store_index(&store, name_idb, ec)
+    let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
+    store.index(name, ec)
 }
 
 impl WebIdlInterface<Types> for IdbIndex {
@@ -822,7 +886,7 @@ fn get_index_name(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    Ok(ec.value_from_string(ec.js_string_from_utf16(&index.name.0)))
+    Ok(ec.value_from_string(ec.js_string_from_utf16(&index.name().0)))
 }
 
 fn get_index_object_store(
@@ -831,7 +895,7 @@ fn get_index_object_store(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    crate::indexeddb::index_object_store_object(&index, ec)
+    index.object_store(ec)
 }
 
 fn get_index_key_path(
@@ -840,7 +904,7 @@ fn get_index_key_path(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    index_key_path_value(&index, ec)
+    index.key_path(ec)
 }
 
 fn get_index_multi_entry(
@@ -849,7 +913,7 @@ fn get_index_multi_entry(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    Ok(ec.value_from_bool(index.multi_entry))
+    Ok(ec.value_from_bool(index.multi_entry()))
 }
 
 fn get_index_unique(
@@ -858,7 +922,7 @@ fn get_index_unique(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    Ok(ec.value_from_bool(index.unique))
+    Ok(ec.value_from_bool(index.unique()))
 }
 
 fn index_get(
@@ -870,7 +934,7 @@ fn index_get(
     let Some(query) = args.first() else {
         return Err(ec.new_type_error("get() requires a query argument"));
     };
-    idb_index_query(&index, IndexQueryKind::Get, Some(query), None, ec)
+    index.get(query, ec)
 }
 
 fn index_get_key(
@@ -882,7 +946,7 @@ fn index_get_key(
     let Some(query) = args.first() else {
         return Err(ec.new_type_error("getKey() requires a query argument"));
     };
-    idb_index_query(&index, IndexQueryKind::GetKey, Some(query), None, ec)
+    index.get_key(query, ec)
 }
 
 fn index_get_all(
@@ -892,7 +956,7 @@ fn index_get_all(
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    idb_index_query(&index, IndexQueryKind::GetAll, args.first(), count, ec)
+    index.get_all(args.first(), count, false, ec)
 }
 
 fn index_get_all_keys(
@@ -902,7 +966,7 @@ fn index_get_all_keys(
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    idb_index_query(&index, IndexQueryKind::GetAllKeys, args.first(), count, ec)
+    index.get_all(args.first(), count, true, ec)
 }
 
 fn index_count(
@@ -911,7 +975,7 @@ fn index_count(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    idb_index_query(&index, IndexQueryKind::Count, args.first(), None, ec)
+    index.count(args.first(), ec)
 }
 
 fn index_open_cursor(
@@ -924,13 +988,7 @@ fn index_open_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    crate::indexeddb::index_open_cursor_with_direction(
-        &index,
-        args.first(),
-        direction.as_deref(),
-        false,
-        ec,
-    )
+    index.open_cursor(args.first(), direction.as_deref(), false, ec)
 }
 
 fn index_open_key_cursor(
@@ -943,13 +1001,7 @@ fn index_open_key_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    crate::indexeddb::index_open_cursor_with_direction(
-        &index,
-        args.first(),
-        direction.as_deref(),
-        true,
-        ec,
-    )
+    index.open_cursor(args.first(), direction.as_deref(), true, ec)
 }
 
 impl WebIdlInterface<Types> for IdbTransaction {
@@ -984,7 +1036,7 @@ fn get_transaction_object_store_names(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    transaction_object_store_names(&transaction, ec)
+    transaction.object_store_names(ec)
 }
 
 fn get_transaction_mode(
@@ -994,7 +1046,7 @@ fn get_transaction_mode(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    Ok(ec.value_from_string(ec.js_string_from_str(transaction.mode.as_str())))
+    Ok(ec.value_from_string(ec.js_string_from_str(transaction.mode().as_str())))
 }
 
 fn get_transaction_durability(
@@ -1004,7 +1056,7 @@ fn get_transaction_durability(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    Ok(ec.value_from_string(ec.js_string_from_str(transaction.durability.as_str())))
+    Ok(ec.value_from_string(ec.js_string_from_str(transaction.durability().as_str())))
 }
 
 fn get_transaction_db(
@@ -1014,7 +1066,10 @@ fn get_transaction_db(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    transaction_db_object(&transaction, ec)
+    match transaction.db(ec)? {
+        Some(database) => database_value(&database, ec),
+        None => Ok(ec.value_null()),
+    }
 }
 
 fn get_transaction_error(
@@ -1024,7 +1079,7 @@ fn get_transaction_error(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    match transaction.error.borrow().clone() {
+    match transaction.error() {
         Some(error) => Ok(dom_exception_named_value(&error.name, &error.message, ec)),
         None => Ok(ec.value_null()),
     }
@@ -1039,7 +1094,8 @@ fn transaction_object_store(
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
-    idb_transaction_object_store(&transaction, name, ec)
+    let store = transaction.object_store(name, ec)?;
+    store.object_value(ec)
 }
 
 fn transaction_abort(
@@ -1049,7 +1105,7 @@ fn transaction_abort(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    idb_transaction_abort(&transaction, ec)?;
+    transaction.abort(ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1060,7 +1116,7 @@ fn transaction_commit(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    idb_transaction_commit(&transaction, ec)?;
+    transaction.commit(ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1115,7 +1171,8 @@ fn get_cursor_source(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    cursor_source_object(&cursor, ec)
+    let source = cursor.source(ec)?;
+    resolve_cursor_source(source, ec)
 }
 
 fn get_cursor_direction(
@@ -1124,7 +1181,7 @@ fn get_cursor_direction(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    Ok(ec.value_from_string(ec.js_string_from_str(cursor.direction.as_str())))
+    Ok(ec.value_from_string(ec.js_string_from_str(cursor.direction().as_str())))
 }
 
 fn get_cursor_key(
@@ -1133,15 +1190,7 @@ fn get_cursor_key(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    if let Some(value) = cursor.key_value.get(ec) {
-        return Ok(value);
-    }
-    let value = match cursor.key.borrow().clone() {
-        Some(key) => crate::indexeddb::convert_key_to_value(&key, ec)?,
-        None => ec.value_undefined(),
-    };
-    cursor.key_value.set(Some(value.clone()), ec);
-    Ok(value)
+    cursor.key(ec)
 }
 
 fn get_cursor_primary_key(
@@ -1150,15 +1199,7 @@ fn get_cursor_primary_key(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    if let Some(value) = cursor.primary_key_value.get(ec) {
-        return Ok(value);
-    }
-    let value = match cursor.primary_key.borrow().clone() {
-        Some(key) => crate::indexeddb::convert_key_to_value(&key, ec)?,
-        None => ec.value_undefined(),
-    };
-    cursor.primary_key_value.set(Some(value.clone()), ec);
-    Ok(value)
+    cursor.primary_key(ec)
 }
 
 fn get_cursor_request(
@@ -1167,7 +1208,10 @@ fn get_cursor_request(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    cursor_request_object(cursor.request, ec)
+    match cursor.request(ec)? {
+        Some(base) => request_value(&base, ec),
+        None => Ok(ec.value_null()),
+    }
 }
 
 fn get_cursor_value(
@@ -1175,8 +1219,9 @@ fn get_cursor_value(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    let cursor = cursor_from_receiver(this, ec)?;
-    Ok(cursor.value.get(ec))
+    let cursor =
+        downcast_from::<IdbCursorWithValue>(this, ec, "receiver is not an IDBCursorWithValue")?;
+    cursor.value(ec)
 }
 
 fn cursor_advance(
@@ -1188,7 +1233,7 @@ fn cursor_advance(
     let undefined = ec.value_undefined();
     let count_value = args.first().cloned().unwrap_or(undefined);
     let count = u64::from(enforce_range_unsigned_long(&count_value, ec)?);
-    idb_cursor_advance(&cursor, count, ec)?;
+    cursor.advance(count, ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1198,7 +1243,7 @@ fn cursor_continue(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    idb_cursor_continue(&cursor, args.first(), None, ec)?;
+    cursor.continue_(args.first(), None, false, ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1211,7 +1256,7 @@ fn cursor_continue_primary_key(
     let undefined = ec.value_undefined();
     let key = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let primary = args.get(1).cloned().unwrap_or(undefined);
-    idb_cursor_continue(&cursor, Some(&key), Some(&primary), ec)?;
+    cursor.continue_(Some(&key), Some(&primary), true, ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1223,7 +1268,7 @@ fn cursor_update(
     let cursor = cursor_from_receiver(this, ec)?;
     let undefined = ec.value_undefined();
     let value = args.first().cloned().unwrap_or(undefined);
-    idb_cursor_update(&cursor, &value, ec)
+    cursor.update(&value, ec)
 }
 
 fn cursor_delete(
@@ -1232,7 +1277,7 @@ fn cursor_delete(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    idb_cursor_delete(&cursor, ec)
+    cursor.delete(ec)
 }
 
 impl WebIdlInterface<Types> for IdbKeyRange {
@@ -1252,7 +1297,7 @@ impl WebIdlInterface<Types> for IdbKeyRange {
         let upper = args.get(1).cloned().unwrap_or(undefined);
         let lower_open = args.get(2).is_some_and(|value| ec.to_boolean(value));
         let upper_open = args.get(3).is_some_and(|value| ec.to_boolean(value));
-        idb_key_range_bounds(Some(&lower), Some(&upper), lower_open, upper_open, ec)
+        IdbKeyRange::constructor(Some(&lower), Some(&upper), lower_open, upper_open, ec)
     }
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
@@ -1274,7 +1319,7 @@ fn get_key_range_lower(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let range = downcast_from::<IdbKeyRange>(this, ec, "receiver is not an IDBKeyRange")?;
-    key_range_lower_value(&range, ec)
+    range.lower(ec)
 }
 
 fn get_key_range_upper(
@@ -1283,7 +1328,7 @@ fn get_key_range_upper(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let range = downcast_from::<IdbKeyRange>(this, ec, "receiver is not an IDBKeyRange")?;
-    key_range_upper_value(&range, ec)
+    range.upper(ec)
 }
 
 fn get_key_range_lower_open(
@@ -1292,7 +1337,7 @@ fn get_key_range_lower_open(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let range = downcast_from::<IdbKeyRange>(this, ec, "receiver is not an IDBKeyRange")?;
-    Ok(ec.value_from_bool(range.range.lower_open))
+    Ok(ec.value_from_bool(range.lower_open()))
 }
 
 fn get_key_range_upper_open(
@@ -1301,7 +1346,7 @@ fn get_key_range_upper_open(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let range = downcast_from::<IdbKeyRange>(this, ec, "receiver is not an IDBKeyRange")?;
-    Ok(ec.value_from_bool(range.range.upper_open))
+    Ok(ec.value_from_bool(range.upper_open()))
 }
 
 fn key_range_only(
@@ -1311,10 +1356,8 @@ fn key_range_only(
 ) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let value = args.first().cloned().unwrap_or(undefined);
-    let range = idb_key_range_only(&value, ec)?;
-    let object =
-        crate::webidl::bindings::create_interface_instance::<Types, IdbKeyRange>(range, ec)?;
-    Ok(Types::value_from_object(object))
+    let range = IdbKeyRange::only(&value, ec)?;
+    range.object_value(ec)
 }
 
 fn key_range_lower_bound(
@@ -1325,10 +1368,8 @@ fn key_range_lower_bound(
     let undefined = ec.value_undefined();
     let lower = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let open = args.get(1).is_some_and(|value| ec.to_boolean(value));
-    let range = idb_key_range_bounds(Some(&lower), None, open, true, ec)?;
-    let object =
-        crate::webidl::bindings::create_interface_instance::<Types, IdbKeyRange>(range, ec)?;
-    Ok(Types::value_from_object(object))
+    let range = IdbKeyRange::lower_bound(&lower, open, ec)?;
+    range.object_value(ec)
 }
 
 fn key_range_upper_bound(
@@ -1339,10 +1380,8 @@ fn key_range_upper_bound(
     let undefined = ec.value_undefined();
     let upper = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let open = args.get(1).is_some_and(|value| ec.to_boolean(value));
-    let range = idb_key_range_bounds(None, Some(&upper), true, open, ec)?;
-    let object =
-        crate::webidl::bindings::create_interface_instance::<Types, IdbKeyRange>(range, ec)?;
-    Ok(Types::value_from_object(object))
+    let range = IdbKeyRange::upper_bound(&upper, open, ec)?;
+    range.object_value(ec)
 }
 
 fn key_range_bound(
@@ -1355,10 +1394,8 @@ fn key_range_bound(
     let upper = args.get(1).cloned().unwrap_or(undefined);
     let lower_open = args.get(2).is_some_and(|value| ec.to_boolean(value));
     let upper_open = args.get(3).is_some_and(|value| ec.to_boolean(value));
-    let range = idb_key_range_bounds(Some(&lower), Some(&upper), lower_open, upper_open, ec)?;
-    let object =
-        crate::webidl::bindings::create_interface_instance::<Types, IdbKeyRange>(range, ec)?;
-    Ok(Types::value_from_object(object))
+    let range = IdbKeyRange::bound(&lower, &upper, lower_open, upper_open, ec)?;
+    range.object_value(ec)
 }
 
 fn key_range_includes_method(
@@ -1370,6 +1407,6 @@ fn key_range_includes_method(
     let Some(key) = args.first() else {
         return Err(ec.new_type_error("includes() requires a key argument"));
     };
-    let included = key_range_includes(&range, key, ec)?;
+    let included = range.includes(key, ec)?;
     Ok(ec.value_from_bool(included))
 }

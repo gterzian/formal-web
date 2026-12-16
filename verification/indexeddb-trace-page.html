@@ -5,12 +5,30 @@
 const request = indexedDB.open("d1", 1);
 request.onupgradeneeded = () => {
   const store = request.result.createObjectStore("s1");
-  store.add("value", 1);
-};
-request.onsuccess = () => {
-  window.idbTraceDone = true;
+  store.add({ key: 1 }, 1);
 };
 request.onerror = () => {
   window.idbTraceError = request.error && request.error.name;
+};
+request.onsuccess = () => {
+  const db = request.result;
+  const tx = db.transaction("s1", "readwrite");
+  tx.objectStore("s1").put({ key: 2 }, 2);
+  tx.commit();
+  tx.oncomplete = () => {
+    db.close();
+    indexedDB.databases().then(() => {
+      const deletion = indexedDB.deleteDatabase("d1");
+      deletion.onsuccess = () => {
+        window.idbTraceDone = true;
+      };
+      deletion.onerror = () => {
+        window.idbTraceError = deletion.error && deletion.error.name;
+      };
+    });
+  };
+  tx.onerror = () => {
+    window.idbTraceError = tx.error && tx.error.name;
+  };
 };
 </script>

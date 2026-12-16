@@ -1072,16 +1072,22 @@ fn render_indexeddb_trace_event(event: &TraceEvent) -> String {
     let int_positions: &[usize] = match event.event.as_str() {
         "IDBFactoryOpen" => &[0, 3],
         "IDBFactoryDeleteDatabase" => &[0],
+        "IDBFactoryDatabases" => &[0],
         "IDBDatabaseTransaction" => &[0, 1],
+        "IDBDatabaseClose" => &[0],
         "IDBDatabaseCreateObjectStore" | "IDBDatabaseDeleteObjectStore" => &[0],
-        "IDBObjectStoreCreateIndex" => &[0],
+        "IDBObjectStoreCreateIndex" | "IDBObjectStoreDeleteIndex" => &[0],
         "IDBTransactionCommit" | "IDBTransactionAbort" => &[0],
         "AsynchronouslyExecuteRequest" => &[0, 1],
+        "AsynchronouslyExecuteRequestAgain" => &[0],
         "ExecuteRequest" => &[0],
         "OpenADatabaseConnection"
         | "DeleteADatabase"
         | "WaitForAllEventsToBeFired"
         | "WaitForUpgradeTransactionToFinish"
+        | "FinishDeletingADatabase"
+        | "ForceCloseADatabaseConnection"
+        | "CloseADatabaseConnection"
         | "StartATransaction"
         | "WriteOutstandingChanges"
         | "AutomaticallyCommitATransaction"

@@ -1,0 +1,914 @@
+use ipc_messages::indexeddb::{
+    IdbDatabaseDescription, IdbError, IdbRequestResult, IdbSource, IdbTask,
+    IdbTransactionDurability, IdbTransactionMode, Request as NetworkIndexedDbRequest,
+};
+use js_engine::{Completion, ExecutionContext, JsTypes};
+
+use crate::indexeddb::cursor::{IdbCursor, IdbCursorWithValue};
+use crate::indexeddb::database::IdbDatabase;
+use crate::indexeddb::events::{
+    HandlerCompletion, dispatch_event_at_target, dispatch_event_at_target_with_parents,
+    event_parents_for_request, event_parents_for_transaction, fire_a_version_change_event,
+};
+use crate::indexeddb::key::{convert_key_to_value, serialized_record_to_js_value};
+use crate::indexeddb::realm::{
+    log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
+};
+use crate::indexeddb::request::database_value;
+use crate::indexeddb::transaction::{
+    IdbTransaction, TransactionState, automatically_commit_transactions,
+    cleanup_indexed_database_transactions, set_transaction_error,
+};
+use crate::js::Types;
+use crate::webidl::dom_exception::dom_exception_named_value;
+
+type JsValue = <Types as JsTypes>::JsValue;
+
+/// Run the cleanup and automatic commit checks at a task boundary.
+pub(crate) fn cleanup_indexed_db_transactions(ec: &mut dyn ExecutionContext<Types>) {
+    cleanup_indexed_database_transactions(ec);
+    automatically_commit_transactions(ec);
+}
+
+/// <https://w3c.github.io/IndexedDB/#queue-a-database-task>
+pub(crate) fn handle_indexed_db_task(
+    task: IdbTask,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    log_trace(ec, "RunNextTask", vec!["e1".to_owned()]);
+    match task {
+        IdbTask::OpenError {
+            open_request,
+            error,
+        } => handle_open_error(open_request, error, ec),
+        IdbTask::OpenSuccess {
+            open_request,
+            connection,
+            description,
+        } => handle_open_success(open_request, connection, description, ec),
+        IdbTask::UpgradeNeeded {
+            open_request,
+            connection,
+            transaction,
+            old_version,
+            description,
+        } => handle_upgrade_needed(
+            open_request,
+            connection,
+            transaction,
+            old_version,
+            description,
+            ec,
+        ),
+        IdbTask::VersionChange {
+            open_request,
+            connection,
+            old_version,
+            new_version,
+        } => handle_version_change(open_request, connection, old_version, new_version, ec),
+        IdbTask::Blocked {
+            open_request,
+            old_version,
+            new_version,
+        } => handle_blocked(open_request, old_version, new_version, ec),
+        IdbTask::DeleteSuccess {
+            open_request,
+            old_version,
+        } => handle_delete_success(open_request, old_version, ec),
+        IdbTask::RequestSuccess { request, result } => handle_request_success(request, result, ec),
+        IdbTask::RequestError { request, error } => handle_request_error(request, error, ec),
+        IdbTask::AbortRequest { request } => handle_abort_request(request, ec),
+        IdbTask::TransactionAborted {
+            transaction,
+            description,
+            error,
+        } => handle_transaction_aborted(transaction, description, error, ec),
+        IdbTask::TransactionComplete { transaction } => {
+            handle_transaction_complete(transaction, ec)
+        }
+        IdbTask::Close { connection } => handle_close_event(connection, ec),
+        IdbTask::SettleDatabases { promise, result } => {
+            handle_settle_databases(promise, result, ec)
+        }
+    }
+}
+
+fn mark_pending_handler(completion: HandlerCompletion, ec: &mut dyn ExecutionContext<Types>) {
+    if let Err(error) = with_idb_factory(ec, |factory, _ec| {
+        *factory.pending_handler_completion.borrow_mut() = Some(completion);
+        Ok(())
+    }) {
+        ec.report_exception(error);
+    }
+}
+
+fn handle_open_error(
+    open_request: u64,
+    error: IdbError,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let base = with_idb_factory(ec, |factory, ec| {
+        factory
+            .find_open_request_base(open_request, ec)
+            .ok_or_else(|| ec.new_type_error("missing open request"))
+    })?;
+    // Step 5.3.1.1: Set request’s result to undefined.
+    let undefined = ec.value_undefined();
+    base.result.set(undefined, ec);
+    // Step 5.3.1.2: Set request’s error to result.
+    *base.error.borrow_mut() = Some(error);
+    // Step 5.3.1.3: Set request’s done flag to true.
+    base.done.set(true);
+    // Step 5.3.1.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
+    dispatch_event_at_target(ec, &base.event_target, "error", true, true, &[])?;
+    mark_pending_handler(HandlerCompletion::Other, ec);
+    Ok(())
+}
+
+fn handle_open_success(
+    open_request: u64,
+    connection: u64,
+    description: IdbDatabaseDescription,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let base = with_idb_factory(ec, |factory, ec| {
+        factory
+            .find_open_request_base(open_request, ec)
+            .ok_or_else(|| ec.new_type_error("missing open request"))
+    })?;
+    let database = with_idb_factory(ec, |factory, ec| {
+        if let Some(existing) = factory.find_database(connection, ec) {
+            *existing.description.borrow_mut() = description.clone();
+            existing.close_pending.set(false);
+            Ok(existing)
+        } else {
+            let name = base
+                .database_name
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| ipc_messages::indexeddb::IdbName::from_rust_str(""));
+            IdbDatabase::create(connection, name, description.clone(), factory, ec)
+        }
+    })?;
+    let database_value = database_value(&database, ec)?;
+    // Step 5.3.2.1: Set request’s result to result.
+    base.result.set(database_value, ec);
+    // Step 5.3.2.2: Set request’s done flag to true.
+    base.done.set(true);
+    base.transaction.set(0);
+    // Step 5.3.2.3: Fire an event named success at request.
+    dispatch_event_at_target(ec, &base.event_target, "success", false, false, &[])?;
+    mark_pending_handler(HandlerCompletion::Other, ec);
+    Ok(())
+}
+
+fn handle_upgrade_needed(
+    open_request: u64,
+    connection: u64,
+    transaction_id: u64,
+    old_version: u64,
+    description: IdbDatabaseDescription,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let base = with_idb_factory(ec, |factory, ec| {
+        factory
+            .find_open_request_base(open_request, ec)
+            .ok_or_else(|| ec.new_type_error("missing open request"))
+    })?;
+    let database = with_idb_factory(ec, |factory, ec| {
+        let name = base
+            .database_name
+            .borrow()
+            .clone()
+            .or_else(|| {
+                factory
+                    .find_database(connection, ec)
+                    .map(|database| database.name.clone())
+            })
+            .unwrap_or_else(|| ipc_messages::indexeddb::IdbName::from_rust_str(""));
+        let old_description = IdbDatabaseDescription {
+            version: old_version,
+            stores: description.stores.clone(),
+        };
+        let database = if let Some(existing) = factory.find_database(connection, ec) {
+            *existing.description.borrow_mut() = description.clone();
+            existing
+        } else {
+            IdbDatabase::create(connection, name, description.clone(), factory, ec)?
+        };
+        database.upgrade_transaction.set(Some(transaction_id));
+        // Step 10.4: Set transaction’s state to active.
+        let transaction = IdbTransaction::new(
+            transaction_id,
+            connection,
+            IdbTransactionMode::Versionchange,
+            description
+                .stores
+                .iter()
+                .map(|store| store.name.clone())
+                .collect(),
+            IdbTransactionDurability::Default,
+            TransactionState::Active,
+            false,
+            Some(old_description),
+            ec,
+        );
+        IdbTransaction::create(transaction, factory, ec)?;
+        Ok(database)
+    })?;
+    base.upgraded.set(true);
+    let database_value = database_value(&database, ec)?;
+    // Step 10.1: Set request’s result to connection.
+    base.result.set(database_value, ec);
+    // Step 10.2: Set request’s transaction to transaction.
+    base.transaction.set(transaction_id);
+    // Step 10.3: Set request’s done flag to true.
+    base.done.set(true);
+    // Step 10.5: Let didThrow be the result of firing a version change event named upgradeneeded at request with old version and version.
+    let outcome = fire_a_version_change_event(
+        "upgradeneeded",
+        &base.event_target,
+        &[],
+        old_version,
+        Some(description.version),
+        ec,
+    )?;
+    mark_pending_handler(
+        HandlerCompletion::UpgradeNeeded {
+            transaction: transaction_id,
+            threw: outcome.threw,
+        },
+        ec,
+    );
+    Ok(())
+}
+
+fn handle_version_change(
+    open_request: u64,
+    connection: u64,
+    old_version: u64,
+    new_version: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let database = with_idb_factory(ec, |factory, ec| Ok(factory.find_database(connection, ec)))?;
+    if let Some(database) = database {
+        let closed = database.close_pending.get();
+        if !closed {
+            fire_a_version_change_event(
+                "versionchange",
+                &database.event_target,
+                &[],
+                old_version,
+                Some(new_version),
+                ec,
+            )?;
+        }
+    }
+    mark_pending_handler(
+        HandlerCompletion::VersionChange {
+            open_request,
+            connection,
+        },
+        ec,
+    );
+    Ok(())
+}
+
+fn handle_blocked(
+    open_request: u64,
+    old_version: u64,
+    new_version: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let base = with_idb_factory(ec, |factory, ec| {
+        Ok(factory.find_open_request_base(open_request, ec))
+    })?;
+    if let Some(base) = base {
+        fire_a_version_change_event(
+            "blocked",
+            &base.event_target,
+            &[],
+            old_version,
+            Some(new_version),
+            ec,
+        )?;
+        mark_pending_handler(HandlerCompletion::Other, ec);
+    }
+    Ok(())
+}
+
+fn handle_delete_success(
+    open_request: u64,
+    old_version: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let base = with_idb_factory(ec, |factory, ec| {
+        Ok(factory.find_open_request_base(open_request, ec))
+    })?;
+    if let Some(base) = base {
+        base.done.set(true);
+        let undefined = ec.value_undefined();
+        base.result.set(undefined, ec);
+        fire_a_version_change_event("success", &base.event_target, &[], old_version, None, ec)?;
+        mark_pending_handler(HandlerCompletion::Other, ec);
+    }
+    Ok(())
+}
+
+fn handle_request_success(
+    request: u64,
+    result: IdbRequestResult,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let (base, transaction_id, parents) = with_idb_factory(ec, |factory, ec| {
+        let base = factory
+            .find_request_base(request, ec)
+            .ok_or_else(|| ec.new_type_error("missing request"))?;
+        let transaction_id = base.transaction.get();
+        let parents = event_parents_for_request(factory, &base, ec);
+        Ok((base, transaction_id, parents))
+    })?;
+    if base.done.get() {
+        return Ok(());
+    }
+    let transaction = if transaction_id == 0 {
+        None
+    } else {
+        with_idb_factory(ec, |factory, ec| {
+            Ok(factory.find_transaction(transaction_id, ec))
+        })?
+    };
+    if let Some(transaction) = transaction.as_ref() {
+        if transaction.state.get() == TransactionState::Finished {
+            return Ok(());
+        }
+        // Step 5.6.1: Remove request from transaction’s request list.
+        let list = transaction.request_list.borrow().clone();
+        if list.contains(&request) {
+            transaction
+                .request_list
+                .borrow_mut()
+                .retain(|id| *id != request);
+        }
+        // Step 6: If transaction’s state is inactive, then set transaction’s state to active.
+        if transaction.state.get() == TransactionState::Inactive {
+            transaction.state.set(TransactionState::Active);
+        }
+    }
+    let value = request_result_to_js(request, result, ec)?;
+    // Step 5.6.2: Set request’s done flag to true.
+    base.done.set(true);
+    // Step 5.6.4.1: Set request’s result to result.
+    base.result.set(value, ec);
+    // Step 5.6.4.2: Set request’s error to undefined.
+    *base.error.borrow_mut() = None;
+    // Step 7: Dispatch event at request with legacyOutputDidListenersThrowFlag.
+    let outcome = dispatch_event_at_target_with_parents(
+        ec,
+        &base.event_target,
+        &parents,
+        "success",
+        false,
+        false,
+    )?;
+    if let Some(transaction) = transaction {
+        mark_pending_handler(
+            HandlerCompletion::RequestSuccess {
+                transaction: transaction.id,
+                threw: outcome.threw,
+            },
+            ec,
+        );
+    }
+    Ok(())
+}
+
+fn request_result_to_js(
+    request: u64,
+    result: IdbRequestResult,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    match result {
+        IdbRequestResult::Undefined => Ok(ec.value_undefined()),
+        IdbRequestResult::Value(record) => match record {
+            Some(record) => serialized_record_to_js_value(&record, ec),
+            None => Ok(ec.value_undefined()),
+        },
+        IdbRequestResult::Key(key) => match key {
+            Some(key) => convert_key_to_value(&key, ec),
+            None => Ok(ec.value_undefined()),
+        },
+        IdbRequestResult::KeyList(keys) => {
+            let array = ec.create_empty_array();
+            let length_key = ec.property_key_from_str("length");
+            let length_value = ec.value_from_number(keys.len() as f64);
+            ec.set(array.clone(), length_key, length_value, true)?;
+            for (index, key) in keys.iter().enumerate() {
+                let value = convert_key_to_value(key, ec)?;
+                let property_key = ec.property_key_from_index(index as u32);
+                ec.set(array.clone(), property_key, value, true)?;
+            }
+            Ok(Types::value_from_object(array))
+        }
+        IdbRequestResult::ValueList(values) => {
+            let array = ec.create_empty_array();
+            let length_key = ec.property_key_from_str("length");
+            let length_value = ec.value_from_number(values.len() as f64);
+            ec.set(array.clone(), length_key, length_value, true)?;
+            for (index, item) in values.iter().enumerate() {
+                let value = match &item.value {
+                    Some(record) => serialized_record_to_js_value(record, ec)?,
+                    None => ec.value_undefined(),
+                };
+                let property_key = ec.property_key_from_index(index as u32);
+                ec.set(array.clone(), property_key, value, true)?;
+            }
+            Ok(Types::value_from_object(array))
+        }
+        IdbRequestResult::Count(count) => Ok(ec.value_from_number(count as f64)),
+        IdbRequestResult::Cursor(data) => {
+            let (transaction_id, source) = with_idb_factory(ec, |factory, ec| {
+                let base = factory
+                    .find_request_base(request, ec)
+                    .ok_or_else(|| ec.new_type_error("missing cursor request"))?;
+                let source = base.source.borrow().clone();
+                let transaction_id = base.transaction.get();
+                Ok((transaction_id, source))
+            })?;
+            let Some(data) = data else {
+                return Ok(ec.value_null());
+            };
+            let source_idb = source.to_idb_source().unwrap_or(IdbSource::ObjectStore {
+                store: ipc_messages::indexeddb::IdbName::from_rust_str(""),
+            });
+            let key = Some(data.key.clone());
+            let primary_key = Some(data.primary_key.clone());
+            let value = match &data.value {
+                Some(record) => serialized_record_to_js_value(record, ec)?,
+                None => ec.value_undefined(),
+            };
+            let has_value = data.value.is_some();
+            let cursor = IdbCursor::new(
+                request,
+                transaction_id,
+                source_idb,
+                data.direction,
+                key,
+                primary_key,
+                value.clone(),
+                ec,
+            );
+            if has_value {
+                let object = IdbCursorWithValue::create(cursor, ec)?;
+                let value = object.object_value(ec)?;
+                with_idb_factory(ec, |factory, ec| {
+                    factory.cursors_with_value.borrow_mut(ec).push(object);
+                    Ok(())
+                })?;
+                Ok(value)
+            } else {
+                let cursor = IdbCursor::create(cursor, ec)?;
+                let value = cursor.object_value(ec)?;
+                with_idb_factory(ec, |factory, ec| {
+                    factory.cursors.borrow_mut(ec).push(cursor);
+                    Ok(())
+                })?;
+                Ok(value)
+            }
+        }
+    }
+}
+
+fn finish_request_success_handler(
+    transaction: &IdbTransaction,
+    threw: bool,
+    log_automatic_commit: bool,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    if transaction.state.get() == TransactionState::Active {
+        // Step 8.1: Set transaction’s state to inactive.
+        transaction.state.set(TransactionState::Inactive);
+        // Step 8.2: If legacyOutputDidListenersThrowFlag is true, then run abort a transaction with transaction and a newly created "AbortError" DOMException.
+        if threw {
+            return transaction.abort_a_transaction(
+                IdbError::new("AbortError", "an event handler threw an exception"),
+                ec,
+            );
+        }
+        // Step 8.3: If transaction’s request list is empty, then run commit a transaction with transaction.
+        if transaction.request_list.borrow().is_empty() {
+            if log_automatic_commit {
+                log_trace(
+                    ec,
+                    "AutomaticallyCommitATransaction",
+                    vec![transaction.id.to_string()],
+                );
+            }
+            let info = realm_idb_info(ec)?;
+            transaction.state.set(TransactionState::Committing);
+            send_indexeddb_request(
+                ec,
+                NetworkIndexedDbRequest::CommitTransaction {
+                    reply: info.reply,
+                    transaction: transaction.id,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Run the post-event steps of an Indexed Database event after the task's
+/// microtask checkpoint has completed.
+pub(crate) fn finish_indexed_db_event_handler(ec: &mut dyn ExecutionContext<Types>) {
+    let completion = match with_idb_factory(ec, |factory, _ec| {
+        let completion = factory.pending_handler_completion.borrow_mut().take();
+        Ok(completion)
+    }) {
+        Ok(completion) => completion,
+        Err(_) => return,
+    };
+    let Some(completion) = completion else {
+        return;
+    };
+    log_trace(ec, "ReturnFromHandler", vec!["e1".to_owned()]);
+    let result = match completion {
+        HandlerCompletion::RequestSuccess { transaction, threw } => {
+            with_idb_factory(ec, |factory, ec| {
+                let Some(transaction) = factory.find_transaction(transaction, ec) else {
+                    return Ok(());
+                };
+                finish_request_success_handler(&transaction, threw, false, ec)
+            })
+        }
+        HandlerCompletion::RequestError {
+            transaction,
+            error,
+            canceled,
+            threw,
+        } => with_idb_factory(ec, |factory, ec| {
+            let Some(transaction) = factory.find_transaction(transaction, ec) else {
+                return Ok(());
+            };
+            if transaction.state.get() == TransactionState::Active {
+                // Step 8.1: Set transaction’s state to inactive.
+                transaction.state.set(TransactionState::Inactive);
+                // Step 8.2: If legacyOutputDidListenersThrowFlag is true, then run abort a transaction with transaction and a newly created "AbortError" DOMException and terminate these steps.
+                if threw {
+                    return transaction.abort_a_transaction(
+                        IdbError::new("AbortError", "an event handler threw an exception"),
+                        ec,
+                    );
+                }
+                // Step 8.3: If event’s canceled flag is false, then run abort a transaction using transaction and request’s error, and terminate these steps.
+                if !canceled {
+                    set_transaction_error(&transaction, error);
+                    return transaction.abort_a_transaction(
+                        IdbError::new("AbortError", "the transaction was aborted"),
+                        ec,
+                    );
+                }
+                // Step 8.4: If transaction’s request list is empty, then run commit a transaction with transaction.
+                if transaction.request_list.borrow().is_empty() {
+                    let info = realm_idb_info(ec)?;
+                    transaction.state.set(TransactionState::Committing);
+                    return send_indexeddb_request(
+                        ec,
+                        NetworkIndexedDbRequest::CommitTransaction {
+                            reply: info.reply,
+                            transaction: transaction.id,
+                        },
+                    );
+                }
+            }
+            Ok(())
+        }),
+        HandlerCompletion::UpgradeNeeded { transaction, threw } => {
+            with_idb_factory(ec, |factory, ec| {
+                let Some(transaction) = factory.find_transaction(transaction, ec) else {
+                    return Ok(());
+                };
+                finish_request_success_handler(&transaction, threw, true, ec)
+            })
+        }
+        HandlerCompletion::VersionChange {
+            open_request,
+            connection,
+        } => (|| {
+            let info = realm_idb_info(ec)?;
+            send_indexeddb_request(
+                ec,
+                NetworkIndexedDbRequest::VersionChangeDispatched {
+                    reply: info.reply,
+                    open_request,
+                    connection,
+                },
+            )
+        })(),
+        HandlerCompletion::TransactionComplete { transaction } => send_indexeddb_request(
+            ec,
+            NetworkIndexedDbRequest::TransactionCommitted { transaction },
+        ),
+        HandlerCompletion::Other => Ok(()),
+    };
+    if let Err(error) = result {
+        ec.report_exception(error);
+    }
+}
+
+fn handle_request_error(
+    request: u64,
+    error: IdbError,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let (base, transaction_id, parents) = with_idb_factory(ec, |factory, ec| {
+        let base = factory
+            .find_request_base(request, ec)
+            .ok_or_else(|| ec.new_type_error("missing request"))?;
+        let transaction_id = base.transaction.get();
+        let parents = event_parents_for_request(factory, &base, ec);
+        Ok((base, transaction_id, parents))
+    })?;
+    let transaction = if transaction_id == 0 {
+        None
+    } else {
+        with_idb_factory(ec, |factory, ec| {
+            Ok(factory.find_transaction(transaction_id, ec))
+        })?
+    };
+    if let Some(transaction) = transaction.as_ref() {
+        if transaction.state.get() == TransactionState::Finished {
+            return Ok(());
+        }
+        // Step 5.6.1: Remove request from transaction’s request list.
+        transaction
+            .request_list
+            .borrow_mut()
+            .retain(|id| *id != request);
+        // Step 6: If transaction’s state is inactive, then set transaction’s state to active.
+        if transaction.state.get() == TransactionState::Inactive {
+            transaction.state.set(TransactionState::Active);
+        }
+    }
+    // Step 5.6.2: Set request’s done flag to true.
+    base.done.set(true);
+    // Step 5.6.3.1: Set request’s result to undefined.
+    let undefined = ec.value_undefined();
+    base.result.set(undefined, ec);
+    // Step 5.6.3.2: Set request’s error to result.
+    *base.error.borrow_mut() = Some(error.clone());
+    // Step 5.6.3.3: Fire an error event at request.
+    let outcome = dispatch_event_at_target_with_parents(
+        ec,
+        &base.event_target,
+        &parents,
+        "error",
+        true,
+        true,
+    )?;
+    if let Some(transaction) = transaction {
+        mark_pending_handler(
+            HandlerCompletion::RequestError {
+                transaction: transaction.id,
+                error,
+                canceled: outcome.canceled,
+                threw: outcome.threw,
+            },
+            ec,
+        );
+    }
+    Ok(())
+}
+
+fn handle_abort_request(
+    request: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let (base, parents) = with_idb_factory(ec, |factory, ec| {
+        let base = factory
+            .find_request_base(request, ec)
+            .ok_or_else(|| ec.new_type_error("missing request"))?;
+        let parents = event_parents_for_request(factory, &base, ec);
+        Ok((base, parents))
+    })?;
+    // Step 6.1: Set request’s done flag to true.
+    base.done.set(true);
+    // Step 6.2: Set request’s result to undefined.
+    let undefined = ec.value_undefined();
+    base.result.set(undefined, ec);
+    // Step 6.3: Set request’s error to a newly created "AbortError" DOMException.
+    *base.error.borrow_mut() = Some(IdbError::new("AbortError", "the transaction was aborted"));
+    // Step 6.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
+    dispatch_event_at_target_with_parents(ec, &base.event_target, &parents, "error", true, true)?;
+    mark_pending_handler(HandlerCompletion::Other, ec);
+    Ok(())
+}
+
+fn handle_transaction_aborted(
+    transaction_id: u64,
+    description: Option<IdbDatabaseDescription>,
+    error: Option<IdbError>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let transaction = with_idb_factory(ec, |factory, ec| {
+        Ok(factory.find_transaction(transaction_id, ec))
+    });
+    let transaction = match transaction {
+        Ok(transaction) => transaction,
+        Err(_) => return Ok(()),
+    };
+    let Some(transaction) = transaction else {
+        return Ok(());
+    };
+    if let Some(description) = description {
+        with_idb_factory(ec, |factory, ec| {
+            if let Some(database) = factory.find_database(transaction.connection, ec) {
+                database.description.borrow_mut().clone_from(&description);
+                database.upgrade_transaction.set(None);
+            }
+            Ok(())
+        })?;
+    }
+    // Step 4: Set transaction’s state to finished.
+    transaction.state.set(TransactionState::Finished);
+    // Step 5: Set transaction’s error to error.
+    match error {
+        Some(error) => {
+            *transaction.error.borrow_mut() = Some(error);
+        }
+        None => set_transaction_error(
+            &transaction,
+            IdbError::new("AbortError", "the transaction was aborted"),
+        ),
+    }
+    // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
+    let pending: Vec<u64> = transaction.request_list.borrow().clone();
+    transaction.request_list.borrow_mut().clear();
+    for request in pending {
+        let result = with_idb_factory(ec, |factory, ec| {
+            let base = factory.find_request_base(request, ec);
+            let parents = base
+                .as_ref()
+                .map(|base| event_parents_for_request(factory, base, ec))
+                .unwrap_or_default();
+            Ok((base, parents))
+        })?;
+        let (base, parents) = result;
+        if let Some(base) = base {
+            if base.done.get() {
+                continue;
+            }
+            // Step 6.1: Set request’s done flag to true.
+            base.done.set(true);
+            // Step 6.2: Set request’s result to undefined.
+            let undefined = ec.value_undefined();
+            base.result.set(undefined, ec);
+            // Step 6.3: Set request’s error to a newly created "AbortError" DOMException.
+            *base.error.borrow_mut() =
+                Some(IdbError::new("AbortError", "the transaction was aborted"));
+            // Step 6.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
+            dispatch_event_at_target_with_parents(
+                ec,
+                &base.event_target,
+                &parents,
+                "error",
+                true,
+                true,
+            )?;
+        }
+    }
+    let parents = with_idb_factory(ec, |factory, ec| {
+        Ok(event_parents_for_transaction(factory, &transaction, ec))
+    })?;
+    // Step 7.2: Fire an event named abort at transaction with its bubbles attribute initialized to true.
+    dispatch_event_at_target_with_parents(
+        ec,
+        &transaction.event_target,
+        &parents,
+        "abort",
+        true,
+        false,
+    )?;
+    mark_pending_handler(HandlerCompletion::Other, ec);
+    Ok(())
+}
+
+fn handle_transaction_complete(
+    transaction_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let transaction = with_idb_factory(ec, |factory, ec| {
+        Ok(factory.find_transaction(transaction_id, ec))
+    });
+    let transaction = match transaction {
+        Ok(transaction) => transaction,
+        Err(_) => return Ok(()),
+    };
+    let Some(transaction) = transaction else {
+        return Ok(());
+    };
+    // Step 2.5.1: If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s upgrade transaction to null.
+    if transaction.mode == IdbTransactionMode::Versionchange {
+        with_idb_factory(ec, |factory, ec| {
+            if let Some(database) = factory.find_database(transaction.connection, ec) {
+                database.upgrade_transaction.set(None);
+            }
+            Ok(())
+        })?;
+    }
+    // Step 2.5.2: Set transaction’s state to finished.
+    transaction.state.set(TransactionState::Finished);
+    transaction.request_list.borrow_mut().clear();
+    // Step 2.5.4: If transaction is an upgrade transaction, then let request be the request associated with transaction and set request’s transaction to null.
+    with_idb_factory(ec, |factory, ec| {
+        let open_requests = factory.open_requests.get(ec);
+        for request in open_requests {
+            if request.base.transaction.get() == transaction_id {
+                request.base.transaction.set(0);
+            }
+        }
+        Ok(())
+    })?;
+    let parents = with_idb_factory(ec, |factory, ec| {
+        Ok(event_parents_for_transaction(factory, &transaction, ec))
+    })?;
+    // Step 2.5.3: Fire an event named complete at transaction.
+    dispatch_event_at_target_with_parents(
+        ec,
+        &transaction.event_target,
+        &parents,
+        "complete",
+        false,
+        false,
+    )?;
+    mark_pending_handler(
+        HandlerCompletion::TransactionComplete {
+            transaction: transaction_id,
+        },
+        ec,
+    );
+    Ok(())
+}
+
+fn handle_close_event(
+    connection: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let database = with_idb_factory(ec, |factory, ec| Ok(factory.find_database(connection, ec)))?;
+    if let Some(database) = database {
+        // Step 4: If the forced flag is true, then fire an event named close at connection.
+        dispatch_event_at_target(ec, &database.event_target, "close", false, false, &[])?;
+        mark_pending_handler(HandlerCompletion::Other, ec);
+    }
+    Ok(())
+}
+
+fn handle_settle_databases(
+    promise: u64,
+    result: Result<Vec<(ipc_messages::indexeddb::IdbName, u64)>, IdbError>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let resolvers = with_idb_factory(ec, |factory, ec| {
+        let mut promises = factory.promises.get(ec);
+        if let Some(position) = promises.iter().position(|entry| entry.id == promise) {
+            let entry = promises.remove(position);
+            factory
+                .promises
+                .borrow_mut(ec)
+                .retain(|entry| entry.id != promise);
+            Ok(Some(entry.resolvers))
+        } else {
+            Ok(None)
+        }
+    })?;
+    let Some(resolvers) = resolvers else {
+        return Ok(());
+    };
+    match result {
+        Ok(databases) => {
+            // Step 4.4: Queue a database task to resolve p with result.
+            let array = ec.create_empty_array();
+            let length_key = ec.property_key_from_str("length");
+            let length_value = ec.value_from_number(databases.len() as f64);
+            ec.set(array.clone(), length_key, length_value, true)?;
+            for (index, (name, version)) in databases.iter().enumerate() {
+                let info = ec.create_plain_object(None);
+                let name_key = ec.property_key_from_str("name");
+                let name_value = ec.value_from_string(ec.js_string_from_utf16(&name.0));
+                ec.set(info.clone(), name_key, name_value, true)?;
+                let version_key = ec.property_key_from_str("version");
+                let version_value = ec.value_from_number(*version as f64);
+                ec.set(info.clone(), version_key, version_value, true)?;
+                let key = ec.property_key_from_index(index as u32);
+                ec.set(array.clone(), key, Types::value_from_object(info), true)?;
+            }
+            resolvers.resolve(Types::value_from_object(array), ec)?;
+        }
+        Err(error) => {
+            let value = dom_exception_named_value(&error.name, &error.message, ec);
+            resolvers.reject(value, ec)?;
+        }
+    }
+    mark_pending_handler(HandlerCompletion::Other, ec);
+    Ok(())
+}

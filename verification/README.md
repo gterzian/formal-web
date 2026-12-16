@@ -22,7 +22,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 |---|---|---|
 | `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and content `ParsingDone`/`DomContentLoaded`/`NothingDelaysLoad`/`DocumentLoad` for the document load lifecycle | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and the asynchronous points of each document's load lifecycle |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
-| `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBDatabaseTransaction`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBTransactionCommit`/`AsynchronouslyExecuteRequest`, net `ProcessParallelQueue`/`OpenADatabaseConnection`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`, content `RunNextTask`/`ReturnFromHandler`/`WaitForUpgradeTransactionToFinish`/`AutomaticallyCommitATransaction`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
+| `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `ProcessParallelQueue`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`, content `RunNextTask`/`ReturnFromHandler`/`AutomaticallyCommitATransaction`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
 ### Navigation scope
@@ -176,8 +176,15 @@ upgrade transactions (the open request id) and script-created transactions
 (allocated in the content process), so the trace consumer carries `tx_alias`,
 a set of `<<code id, model id>>` pairs populated when the model's
 `UpgradeADatabase` or `IDBDatabaseTransaction` action creates a transaction.
-Opaque file: origins get their own storage key so the file: verification page
-can use IndexedDB.
+Content sends `TransactionCommitted` after dispatching a transaction's complete
+event, so net records the commit and then runs `WaitForUpgradeTransactionToFinish`.
+The trace consumer also accepts the `IDBFactoryDatabases`, `IDBDatabaseClose`,
+`IDBObjectStoreDeleteIndex`, `IDBTransactionAbort`,
+`AsynchronouslyExecuteRequestAgain`, `FinishDeletingADatabase`,
+`ForceCloseADatabaseConnection` and `CloseADatabaseConnection` actions; the
+verification page exercises the open/upgrade/commit path while the actions are
+traced wherever the implementation runs them.  Opaque file: origins get their
+own storage key so the file: verification page can use IndexedDB.
 
 ### MessagePort scope
 

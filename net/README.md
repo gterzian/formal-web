@@ -72,6 +72,16 @@ All Indexed Database operations run in the net process
 process sends requests over the net extension channel and receives database
 tasks through its command channel; it never opens a database file.
 
+The net main loop forwards Indexed Database messages to a dedicated manager
+thread (`IndexedDbHandle`), which owns the parallel state and never blocks: it
+runs the spec algorithms, sends tasks to content, and dispatches blocking
+SQLite work to a worker pool (`pool.rs`, `operations.rs`).  Worker threads run
+one database job at a time and send job completions back to the manager, whose
+state machine advances when they arrive.  Transactions on different databases
+can execute in parallel; a single transaction's jobs are serialized in its
+creation order, and commits for one database are dispatched in transaction
+creation order so their completion tasks keep that order.
+
 Storage uses `rusqlite` linked against the system SQLite (the default
 `libsqlite3-sys` pkg-config build, not the bundled feature).  The schema, key
 encoding and database operations follow the SQLite storage design: one SQLite

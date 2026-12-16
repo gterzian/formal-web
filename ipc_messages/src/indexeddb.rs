@@ -340,6 +340,9 @@ pub enum Request {
         reply: IdbReplyTarget,
         transaction: u64,
     },
+    TransactionCommitted {
+        transaction: u64,
+    },
     AbortTransaction {
         reply: IdbReplyTarget,
         transaction: u64,

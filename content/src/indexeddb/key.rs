@@ -11,12 +11,12 @@ use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::html::structured_data::safe_passing_of_structured_data::{
     SerializeWithTransferResult, structured_deserialize_with_transfer,
+    structured_serialize_for_storage,
 };
 use crate::js::Types;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
-type JsObject = <Types as JsTypes>::JsObject;
 
 /// <https://w3c.github.io/IndexedDB/#convert-a-value-to-a-key>
 pub(crate) fn convert_value_to_key(
@@ -132,6 +132,80 @@ fn convert_value_to_key_inner(
     Err(invalid_key(ec))
 }
 
+/// <https://w3c.github.io/IndexedDB/#compare-two-keys>
+pub(crate) fn compare_two_keys(first: &IdbKey, second: &IdbKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // Step 1: Let ta be the type of a.
+    // Step 2: Let tb be the type of b.
+    fn rank(key: &IdbKey) -> u8 {
+        match key {
+            IdbKey::Number(_) => 0,
+            IdbKey::Date(_) => 1,
+            IdbKey::String(_) => 2,
+            IdbKey::Binary(_) => 3,
+            IdbKey::Array(_) => 4,
+        }
+    }
+    let (first_rank, second_rank) = (rank(first), rank(second));
+    // Step 3: If ta does not equal tb, then run these steps:
+    // Step 3.1: If ta is array, then return 1.
+    // Step 3.2: If tb is array, then return -1.
+    // Step 3.3: If ta is binary, then return 1.
+    // Step 3.4: If tb is binary, then return -1.
+    // Step 3.5: If ta is string, then return 1.
+    // Step 3.6: If tb is string, then return -1.
+    // Step 3.7: If ta is date, then return 1.
+    // Step 3.8: Assert: tb is date.
+    // Step 3.9: Return -1.
+    if first_rank != second_rank {
+        return first_rank.cmp(&second_rank);
+    }
+    // Step 4: Let va be the value of a.
+    // Step 5: Let vb be the value of b.
+    // Step 6: Switch on ta:
+    match (first, second) {
+        // Step 6.1: If va is greater than vb, then return 1.
+        // Step 6.2: If va is less than vb, then return -1.
+        // Step 6.3: Return 0.
+        (IdbKey::Number(first), IdbKey::Number(second)) => {
+            first.partial_cmp(second).unwrap_or(Ordering::Equal)
+        }
+        (IdbKey::Date(first), IdbKey::Date(second)) => {
+            first.partial_cmp(second).unwrap_or(Ordering::Equal)
+        }
+        // Step 6.4: If va is code unit less than vb, then return -1.
+        // Step 6.5: If vb is code unit less than va, then return 1.
+        // Step 6.6: Return 0.
+        (IdbKey::String(first), IdbKey::String(second)) => first.cmp(second),
+        // Step 6.7: If va is byte less than vb, then return -1.
+        // Step 6.8: If vb is byte less than va, then return 1.
+        // Step 6.9: Return 0.
+        (IdbKey::Binary(first), IdbKey::Binary(second)) => first.cmp(second),
+        (IdbKey::Array(first), IdbKey::Array(second)) => {
+            // Step 6.10: Let length be the lesser of va’s size and vb’s size.
+            let length = first.len().min(second.len());
+            // Step 6.11: Let i be 0.
+            let mut index = 0;
+            // Step 6.12: While i is less than length, then:
+            while index < length {
+                // Step 6.12.1: Let c be the result of recursively comparing two keys with va[i] and vb[i].
+                let outcome = compare_two_keys(&first[index], &second[index]);
+                // Step 6.12.2: If c is not 0, return c.
+                if outcome != Ordering::Equal {
+                    return outcome;
+                }
+                // Step 6.12.3: Increase i by 1.
+                index += 1;
+            }
+            // Step 6.13: If va’s size is greater than vb’s size, then return 1.
+            // Step 6.14: If va’s size is less than vb’s size, then return -1.
+            // Step 6.15: Return 0.
+            first.len().cmp(&second.len())
+        }
+        _ => Ordering::Equal,
+    }
+}
+
 /// <https://w3c.github.io/IndexedDB/#convert-a-key-to-a-value>
 pub(crate) fn convert_key_to_value(
     key: &IdbKey,
@@ -190,9 +264,7 @@ pub(crate) fn js_value_to_serialized_record(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<SerializedRecord, Types> {
-    crate::html::structured_data::safe_passing_of_structured_data::structured_serialize_for_storage(
-        value, ec,
-    )
+    structured_serialize_for_storage(value, ec)
 }
 
 /// <https://w3c.github.io/IndexedDB/#key-range>
@@ -204,9 +276,6 @@ pub(crate) fn exact_key_range(key: IdbKey) -> IdbKeyRange {
         upper_open: false,
     }
 }
-
-#[allow(dead_code)]
-pub(crate) fn js_object_identity_is_absent(_object: &JsObject) {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KeyPathExtraction {

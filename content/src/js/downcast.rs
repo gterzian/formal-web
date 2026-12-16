@@ -13,7 +13,8 @@ use crate::html::{
     OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, Worker, WorkerGlobalScope,
 };
 use crate::indexeddb::{
-    IdbDatabase, IdbOpenDBRequest, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
+    IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange, IdbObjectStore,
+    IdbOpenDBRequest, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
 };
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -222,6 +223,24 @@ fn with_platform_reflector_slot_mut<R>(
     }
     if let Some(canvas) = data.downcast_mut::<OffscreenCanvas>() {
         return Some(f(&mut canvas.reflector));
+    }
+    if let Some(factory) = data.downcast_mut::<IdbFactory>() {
+        return Some(f(&mut factory.reflector));
+    }
+    if let Some(store) = data.downcast_mut::<IdbObjectStore>() {
+        return Some(f(&mut store.reflector));
+    }
+    if let Some(index) = data.downcast_mut::<IdbIndex>() {
+        return Some(f(&mut index.reflector));
+    }
+    if let Some(range) = data.downcast_mut::<IdbKeyRange>() {
+        return Some(f(&mut range.reflector));
+    }
+    if let Some(cursor) = data.downcast_mut::<IdbCursor>() {
+        return Some(f(&mut cursor.reflector));
+    }
+    if let Some(cursor) = data.downcast_mut::<IdbCursorWithValue>() {
+        return Some(f(&mut cursor.cursor.reflector));
     }
     if let Some(event) = data.downcast_mut::<Event>() {
         return Some(f(&mut event.event_mut().reflector));

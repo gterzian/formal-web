@@ -5,6 +5,7 @@ use crate::js::Types;
 type JsValue = <Types as JsTypes>::JsValue;
 
 use crate::html::{GlobalScope, TimerHandler, Window, WorkerGlobalScope};
+use crate::indexeddb::IdbFactory;
 use crate::webidl::Callback;
 
 use crate::html::structured_data::safe_passing_of_structured_data::{self, StructuredCloneOptions};
@@ -12,6 +13,15 @@ use crate::html::structured_data::safe_passing_of_structured_data::{self, Struct
 /// <https://html.spec.whatwg.org/#windoworworkerglobalscope>
 pub(crate) trait WindowOrWorkerGlobalScope {
     fn global_scope(&self) -> &GlobalScope;
+
+    /// <https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>
+    fn indexed_db(
+        &self,
+        ec: &mut dyn ExecutionContext<crate::js::Types>,
+    ) -> Completion<IdbFactory, crate::js::Types> {
+        // The indexedDB attribute provides applications a mechanism for accessing capabilities of indexed databases.
+        self.global_scope().indexed_db(ec)
+    }
 
     /// <https://html.spec.whatwg.org/#dom-structuredclone>
     fn structured_clone(

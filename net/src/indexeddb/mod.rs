@@ -4,9 +4,11 @@
 
 mod key;
 mod manager;
+mod operations;
+mod pool;
 mod storage;
 
-pub(crate) use manager::IndexedDbManager;
+pub(crate) use manager::IndexedDbHandle;
 
 use std::path::PathBuf;
 

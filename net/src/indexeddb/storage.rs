@@ -11,7 +11,7 @@ use ipc_messages::indexeddb::{
     IdbObjectStoreSchema, IdbTransactionDurability, IdbTransactionMode,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::cmp::Ordering;
 
 use super::key::{
@@ -174,20 +174,6 @@ pub(crate) fn prepare_connection(
     Ok(())
 }
 
-pub(crate) fn read_database_version(path: &Path) -> Option<u64> {
-    let connection = Connection::open(path).ok()?;
-    connection
-        .query_row(
-            "SELECT version FROM database_info WHERE id = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .map(|version| version.max(0) as u64)
-}
-
 pub(crate) fn set_database_version(connection: &Connection, version: u64) -> Result<(), String> {
     connection
         .execute(
@@ -293,18 +279,26 @@ pub(crate) fn list_databases(
         if path.extension().and_then(|extension| extension.to_str()) != Some("sqlite") {
             continue;
         }
-        let Some(description) = describe_database_file(&path) else {
+        let connection = match Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let Ok(description) = load_database_description(&connection) else {
             continue;
         };
         if description.version == 0 {
             continue;
         }
-        let connection = open_connection(&path)?;
-        let name: Vec<u8> = connection
-            .query_row("SELECT name FROM database_info WHERE id = 1", [], |row| {
-                row.get(0)
+        let Ok(name) =
+            connection.query_row("SELECT name FROM database_info WHERE id = 1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
             })
-            .map_err(|error| format!("failed to read database name: {error}"))?;
+        else {
+            continue;
+        };
         databases.push((name_from_blob(&name), description.version));
     }
     databases.sort_by(|left, right| left.0.cmp(&right.0));

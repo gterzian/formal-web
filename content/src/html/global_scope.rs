@@ -39,7 +39,7 @@ use crate::html::images_processing_model::{
     self, DecodeSettlement, ImageAttributes, ImageRegistry, ImageUpdateEnvironment,
     PendingImageDataUpdate,
 };
-use crate::indexeddb::IndexedDbState;
+use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::webidl::Callback;
 use crate::webidl::dom_exception::encoding_error_value;
@@ -330,8 +330,8 @@ pub struct GlobalScope {
     #[ignore_trace]
     content_command_sender: Rc<RefCell<Option<IpcSender<ContentCommand>>>>,
 
-    /// The Indexed Database script objects of this realm.
-    indexed_db_state: GcCell<Option<IndexedDbState>>,
+    /// <https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>
+    indexed_db: GcCell<Option<IdbFactory>>,
 
     /// The channel to the worker inbox of the event loop that owns the
     /// workers this realm spawns — that loop runs this realm (the window
@@ -496,7 +496,7 @@ impl GlobalScope {
             document_id: Rc::new(RefCell::new(None)),
             event_sender: Rc::new(RefCell::new(None)),
             content_command_sender: Rc::new(RefCell::new(None)),
-            indexed_db_state: gc_cell_new(None, ec),
+            indexed_db: gc_cell_new(None, ec),
             worker_owner_inbox: Rc::new(RefCell::new(None)),
             network_partition_event_loop_id: Rc::new(Cell::new(None)),
             network_extension_sender: Rc::new(RefCell::new(None)),
@@ -694,31 +694,17 @@ impl GlobalScope {
         self.content_command_sender.borrow().clone()
     }
 
-    /// The Indexed Database state of this realm, created on first use.
-    pub(crate) fn indexed_db_state(&self, ec: &mut dyn ExecutionContext<Types>) -> IndexedDbState {
-        if let Some(state) = self.indexed_db_state.get(ec) {
-            return state;
+    /// <https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>
+    pub(crate) fn indexed_db(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<IdbFactory, Types> {
+        if let Some(factory) = self.indexed_db.get(ec) {
+            return Ok(factory);
         }
-        let state = IndexedDbState::new(ec);
-        self.indexed_db_state.set(Some(state.clone()), ec);
-        state
-    }
-
-    /// The storage key of Indexed Database access in this realm: its origin's
-    /// partition key.  An opaque origin cannot access IndexedDB, except the
-    /// opaque origin of a file: document so local verification pages can use
-    /// it.  Each file: document gets its own origin identity.
-    pub(crate) fn indexed_db_storage_key(&self) -> Option<String> {
-        let origin = self.origin()?;
-        if origin.is_opaque()
-            && !self
-                .creation_url()
-                .map(|url| url.scheme() == "file")
-                .unwrap_or(false)
-        {
-            return None;
-        }
-        Some(origin.partition_key())
+        let factory = IdbFactory::create(ec)?;
+        self.indexed_db.set(Some(factory.clone()), ec);
+        Ok(factory)
     }
 
     /// Set the channel to the worker inbox of the event loop that owns the

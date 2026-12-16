@@ -326,6 +326,84 @@ ReturnFromHandlerTrace ==
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
                     transactions, requests, transactionCount >>
 
+IDBFactoryDatabasesTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBFactoryDatabases"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!IDBFactoryDatabases(EventArg(1), EventArg(2))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
+IDBObjectStoreDeleteIndexTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBObjectStoreDeleteIndex"
+    /\ Len(CurrentArgs) = 3
+    /\ Base!IDBObjectStoreDeleteIndex(TxOf(EventArg(1)), EventArg(2), EventArg(3))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
+IDBTransactionAbortTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBTransactionAbort"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!IDBTransactionAbort(TxOf(EventArg(1)))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
+AsynchronouslyExecuteRequestAgainTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "AsynchronouslyExecuteRequestAgain"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!AsynchronouslyExecuteRequestAgain(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
+IDBDatabaseCloseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBDatabaseClose"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!IDBDatabaseClose(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
+FinishDeletingADatabaseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "FinishDeletingADatabase"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!FinishDeletingADatabase(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+ForceCloseADatabaseConnectionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "ForceCloseADatabaseConnection"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!ForceCloseADatabaseConnection(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+CloseADatabaseConnectionTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "CloseADatabaseConnection"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!CloseADatabaseConnection(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
 Done ==
     /\ trace_index > TraceLength
     /\ UNCHANGED vars
@@ -333,12 +411,17 @@ Done ==
 Next ==
     \/ IDBFactoryOpenTrace
     \/ IDBFactoryDeleteDatabaseTrace
+    \/ IDBFactoryDatabasesTrace
     \/ IDBDatabaseTransactionTrace
+    \/ IDBDatabaseCloseTrace
     \/ IDBDatabaseCreateObjectStoreTrace
     \/ IDBDatabaseDeleteObjectStoreTrace
     \/ IDBObjectStoreCreateIndexTrace
+    \/ IDBObjectStoreDeleteIndexTrace
     \/ IDBTransactionCommitTrace
+    \/ IDBTransactionAbortTrace
     \/ AsynchronouslyExecuteRequestTrace
+    \/ AsynchronouslyExecuteRequestAgainTrace
     \/ ExecuteRequestTrace
     \/ ProcessParallelQueueTrace
     \/ OpenADatabaseConnectionTrace
@@ -346,6 +429,9 @@ Next ==
     \/ WaitForAllEventsToBeFiredTrace
     \/ UpgradeADatabaseTrace
     \/ WaitForUpgradeTransactionToFinishTrace
+    \/ FinishDeletingADatabaseTrace
+    \/ ForceCloseADatabaseConnectionTrace
+    \/ CloseADatabaseConnectionTrace
     \/ StartATransactionTrace
     \/ WriteOutstandingChangesTrace
     \/ AutomaticallyCommitATransactionTrace

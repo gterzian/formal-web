@@ -13,6 +13,7 @@ pub mod dom;
 mod generic_js_test;
 pub mod html;
 pub mod indexeddb;
+pub mod storage;
 pub mod streams;
 pub mod ui_events;
 #[cfg(all(boa_backend, feature = "wasm"))]
@@ -50,6 +51,9 @@ use crate::html::{
     },
     windowproxy::{WindowProxyBacking, same_content_process_backing},
     {MediaPipelineRegistry, NewDocumentRegistry, VideoPaintRegistry},
+};
+use crate::indexeddb::{
+    cleanup_indexed_db_transactions, finish_indexed_db_event_handler, handle_indexed_db_task,
 };
 use crate::infra::strip_and_collapse_ascii_whitespace;
 use crate::js::Engine;
@@ -5286,7 +5290,7 @@ impl ContentProcess {
             return Ok(());
         };
         let ec = content_document.settings.ec();
-        crate::indexeddb::handle_indexed_db_task(task, ec).map_err(|error| {
+        handle_indexed_db_task(task, ec).map_err(|error| {
             format!(
                 "IndexedDB task failed: {}",
                 ec.to_rust_string(error).unwrap_or_default()
@@ -5297,8 +5301,8 @@ impl ContentProcess {
     fn finish_indexed_db_task_boundary(&mut self) {
         for content_document in self.documents.values_mut() {
             let ec = content_document.settings.ec();
-            crate::indexeddb::finish_indexed_db_event_handler(ec);
-            crate::indexeddb::cleanup_indexed_db_transactions(ec);
+            cleanup_indexed_db_transactions(ec);
+            finish_indexed_db_event_handler(ec);
         }
     }
 

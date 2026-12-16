@@ -88,12 +88,12 @@ pub fn run_net_process_with_server(
     let mut pending: HashMap<Uuid, ResponseRecipient> = HashMap::new();
     let mut net_backend = Backend::new();
     let storage_root = storage_dir_from_args().unwrap_or_else(indexeddb::default_storage_root);
-    let mut indexed_db = indexeddb::IndexedDbManager::new(
+    let mut indexed_db = indexeddb::IndexedDbHandle::spawn(
         storage_root,
         TLATracer::new("IndexedDB", "formal-web:net", None),
     );
 
-    loop {
+    let loop_result: Result<(), String> = loop {
         crossbeam_channel::select! {
             recv(request_receiver) -> incoming => {
                 match incoming {
@@ -124,7 +124,7 @@ pub fn run_net_process_with_server(
                                 ) {
                                     pending.remove(&request_id);
                                     log::error!("{error}");
-                                    break;
+                                    break Ok(());
                                 }
                             }
                             Request::NavigationFetch {
@@ -155,16 +155,16 @@ pub fn run_net_process_with_server(
                                 ) {
                                     pending.remove(&request_id);
                                     log::error!("{error}");
-                                    break;
+                                    break Ok(());
                                 }
                             }
                             Request::IndexedDb(indexeddb_request) => {
                                 indexed_db.handle_request(indexeddb_request);
                             }
-                            Request::Shutdown => break,
+                            Request::Shutdown => break Ok(()),
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => break Ok(()),
                 }
             }
             recv(reply_receiver) -> reply => {
@@ -177,13 +177,13 @@ pub fn run_net_process_with_server(
                             log::error!("{error}");
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => break Ok(()),
                 }
             }
         }
-    }
-
-    Ok(())
+    };
+    indexed_db.shutdown();
+    loop_result
 }
 
 pub fn run_net_process_from_args() -> Result<(), String> {
