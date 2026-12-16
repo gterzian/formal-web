@@ -772,7 +772,7 @@ fn object_store_get_all(
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    store.get_all(args.first(), count, false, ec)
+    store.get_all(args.first(), count, ec)
 }
 
 fn object_store_get_all_keys(
@@ -782,7 +782,7 @@ fn object_store_get_all_keys(
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    store.get_all(args.first(), count, true, ec)
+    store.get_all_keys(args.first(), count, ec)
 }
 
 fn object_store_count(
@@ -804,7 +804,7 @@ fn object_store_open_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    store.open_cursor(args.first(), direction.as_deref(), false, ec)
+    store.open_cursor(args.first(), direction.as_deref(), ec)
 }
 
 fn object_store_open_key_cursor(
@@ -817,7 +817,7 @@ fn object_store_open_key_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    store.open_cursor(args.first(), direction.as_deref(), true, ec)
+    store.open_key_cursor(args.first(), direction.as_deref(), ec)
 }
 
 fn object_store_create_index(
@@ -956,7 +956,7 @@ fn index_get_all(
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    index.get_all(args.first(), count, false, ec)
+    index.get_all(args.first(), count, ec)
 }
 
 fn index_get_all_keys(
@@ -966,7 +966,7 @@ fn index_get_all_keys(
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
     let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
-    index.get_all(args.first(), count, true, ec)
+    index.get_all_keys(args.first(), count, ec)
 }
 
 fn index_count(
@@ -988,7 +988,7 @@ fn index_open_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    index.open_cursor(args.first(), direction.as_deref(), false, ec)
+    index.open_cursor(args.first(), direction.as_deref(), ec)
 }
 
 fn index_open_key_cursor(
@@ -1001,7 +1001,7 @@ fn index_open_key_cursor(
         Some(value) if !Types::value_is_undefined(value) => Some(ec.to_rust_string(value.clone())?),
         _ => None,
     };
-    index.open_cursor(args.first(), direction.as_deref(), true, ec)
+    index.open_key_cursor(args.first(), direction.as_deref(), ec)
 }
 
 impl WebIdlInterface<Types> for IdbTransaction {
@@ -1243,7 +1243,7 @@ fn cursor_continue(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    cursor.continue_(args.first(), None, false, ec)?;
+    cursor.continue_(args.first(), ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1256,7 +1256,7 @@ fn cursor_continue_primary_key(
     let undefined = ec.value_undefined();
     let key = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let primary = args.get(1).cloned().unwrap_or(undefined);
-    cursor.continue_(Some(&key), Some(&primary), true, ec)?;
+    cursor.continue_primary_key(&key, &primary, ec)?;
     Ok(ec.value_undefined())
 }
 

@@ -1,12 +1,13 @@
 # content/src/indexeddb — Indexed Database API domain layer
 
 Implements the script-handle side of <https://w3c.github.io/IndexedDB/>.
-Each spec interface has its own module (`factory`, `database`, `transaction`,
-`object_store`, `index`, `request`, `cursor`, `key_range`,
-`version_change_event`), with shared support in `events`, `key`, `key_path`,
-`key_range`, `name_list`, `realm` and `tasks`.  The realm's script-object
-registries and counters live on its `IDBFactory` platform object; the
-`indexedDB` attribute caches that object on the global scope (`[SameObject]`).
+Each spec interface has one module, with shared support in `events`, `key`,
+`key_path`, `key_range`, `name_list`, `realm` and `tasks`.  The `indexedDB`
+attribute caches one `IDBFactory` platform object per global scope
+(`[SameObject]`).  The factory's `objects` enum holds the script objects
+captured across an algorithm's event-loop steps, its parallel steps in the net
+process, and the queued task that resumes on the event loop; the factory UUID
+and its per-kind local id counters scope the matching parallel state in net.
 Storage keys come from `content/src/storage/`.
 
 ## Adding an operation
@@ -14,7 +15,11 @@ Storage keys come from `content/src/storage/`.
 - Add the request/operation variant to `ipc_messages::indexeddb` and handle it
   in `net/src/indexeddb/manager.rs`.  Content never opens the SQLite files; it
   serializes values with `structured_serialize_for_storage`, validates the
-  script-call steps synchronously, and sends an IPC request.
+  script-call steps synchronously, creates its local script object in the
+  factory's `objects`, allocates its id from the matching factory counter, and
+  sends an IPC request carrying the reply target's factory UUID and that local
+  id.  Net keys its parallel state by `(factory UUID, local id)` and queues the
+  continuation task back with the local id.
 - Validate everything the standard throws synchronously before sending:
   deleted object store/index, transaction state and mode, key conversion, key
   path validity, and key-path extraction/injection checks.  The net process

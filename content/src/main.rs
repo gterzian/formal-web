@@ -54,6 +54,7 @@ use crate::html::{
 };
 use crate::indexeddb::{
     cleanup_indexed_db_transactions, finish_indexed_db_event_handler, handle_indexed_db_task,
+    queue_a_database_task,
 };
 use crate::infra::strip_and_collapse_ascii_whitespace;
 use crate::js::Engine;
@@ -95,6 +96,7 @@ use ipc_messages::content::{
     ViewportSnapshot, WebviewId, WindowTimerKey, WorkerId, WorkerOwner,
 };
 use ipc_messages::graphics::{DecodedImage, GraphicsCommand, ImageFormat};
+use ipc_messages::indexeddb::IdbTask;
 use ipc_messages::media::{
     VideoEmbedData, VideoObjectFit, VideoObjectPosition, VideoObjectPositionComponent, VideoPaintId,
 };
@@ -5284,7 +5286,7 @@ impl ContentProcess {
     fn run_indexed_db_task(
         &mut self,
         document_id: DocumentId,
-        task: ipc_messages::indexeddb::IdbTask,
+        task: IdbTask,
     ) -> Result<(), String> {
         let Some(content_document) = self.documents.get_mut(&document_id) else {
             return Ok(());
@@ -5963,8 +5965,7 @@ impl ContentProcess {
                 Ok(true)
             }
             IndexedDbTask { document_id, task } => {
-                self.task_queue
-                    .queue_a_task(Task::RunIndexedDb { document_id, task });
+                queue_a_database_task(&self.task_queue, document_id, task);
                 Ok(true)
             }
             ContentBootstrap { .. } => {

@@ -9,16 +9,22 @@ use crate::js::platform_objects::with_global_scope;
 use crate::storage::obtain_a_storage_key;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
+/// Delivery and storage-key information for a realm's Indexed Database parallel steps.
 pub(crate) struct RealmIdbInfo {
+    /// Where the network process delivers the tasks this realm's requests produce.
     pub(crate) reply: IdbReplyTarget,
+
+    /// The realm's agent event loop identifier.
     pub(crate) env: ipc_messages::content::EventLoopId,
+
+    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
     pub(crate) storage_key: Option<String>,
 }
 
 pub(crate) fn realm_idb_info(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<RealmIdbInfo, Types> {
-    let outcome = with_global_scope(ec, |global_scope, _ec| {
+    let outcome = with_global_scope(ec, |global_scope, ec| {
         let Some(command_sender) = global_scope.content_command_sender() else {
             return Ok(None);
         };
@@ -28,8 +34,10 @@ pub(crate) fn realm_idb_info(
         let Some(env) = global_scope.event_loop_id() else {
             return Ok(None);
         };
+        let factory = global_scope.indexed_db(ec)?;
         Ok(Some(RealmIdbInfo {
             reply: IdbReplyTarget {
+                factory: factory.factory_id,
                 content_command_sender: command_sender,
                 document_id,
             },

@@ -26,40 +26,68 @@ type JsValue = <Types as JsTypes>::JsValue;
 /// <https://w3c.github.io/IndexedDB/#transaction-state>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransactionState {
+    /// <https://w3c.github.io/IndexedDB/#transaction-state> active
     Active,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-state> inactive
     Inactive,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-state> committing
     Committing,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-state> finished
     Finished,
 }
 
 /// <https://w3c.github.io/IndexedDB/#idbtransaction>
 #[gc_struct]
 pub(crate) struct IdbTransaction {
+    /// <https://dom.spec.whatwg.org/#interface-eventtarget>
     pub(crate) event_target: EventTarget,
+
+    /// The transaction's identifier in the parallel state.
     #[ignore_trace]
     pub(crate) id: u64,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-connection>
     #[ignore_trace]
     pub(crate) connection: u64,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-mode>
     #[ignore_trace]
     pub(crate) mode: IdbTransactionMode,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-scope>
     #[ignore_trace]
     pub(crate) scope: Rc<RefCell<Vec<IdbName>>>,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-state>
     #[ignore_trace]
     pub(crate) state: Rc<Cell<TransactionState>>,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-request-list>
     #[ignore_trace]
     pub(crate) request_list: Rc<RefCell<Vec<u64>>>,
+
+    /// Whether this transaction still has a cleanup event loop (<https://w3c.github.io/IndexedDB/#transaction-cleanup-event-loop>).
     #[ignore_trace]
     pub(crate) cleanup_pending: Rc<Cell<bool>>,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-durability-hint>
     #[ignore_trace]
     pub(crate) durability: IdbTransactionDurability,
+
+    /// <https://w3c.github.io/IndexedDB/#transaction-error>
     #[ignore_trace]
     pub(crate) error: Rc<RefCell<Option<IdbError>>>,
-    /// Cached IDBObjectStore objects for this transaction (SameObject).
+
+    /// Cached object store handles for this transaction (<https://w3c.github.io/IndexedDB/#object-store-handle>).
     pub(crate) object_stores: GcCell<Vec<IdbObjectStore>>,
-    /// Cached IDBIndex objects for this transaction (SameObject).
+
+    /// Cached index handles for this transaction (<https://w3c.github.io/IndexedDB/#index-handle>).
     pub(crate) indexes: GcCell<Vec<IdbIndex>>,
-    /// The database's state before an upgrade transaction, restored if the
-    /// transaction aborts.
+
+    /// Model-local copy of the database's state before an upgrade transaction, restored when the transaction aborts (<https://w3c.github.io/IndexedDB/#abort-a-transaction>).
     #[ignore_trace]
     pub(crate) old_description: Rc<RefCell<Option<IdbDatabaseDescription>>>,
 }
@@ -178,6 +206,7 @@ impl IdbTransaction {
         })
     }
 
+    /// Returns the object store handle associated with the named store and this transaction (<https://w3c.github.io/IndexedDB/#dom-idbtransaction-objectstore> step 3).
     pub(crate) fn object_store_handle(
         &self,
         store_name: &IdbName,
@@ -210,6 +239,7 @@ impl IdbTransaction {
         Ok(store)
     }
 
+    /// Returns the index handle associated with the named index and object store handle, if it exists (<https://w3c.github.io/IndexedDB/#dom-idbobjectstore-index> step 6).
     pub(crate) fn index_handle(
         &self,
         store_name: &IdbName,
@@ -277,7 +307,12 @@ impl IdbTransaction {
         // Step 1: Set transaction’s state to committing.
         self.state.set(TransactionState::Committing);
         // Step 2: Run the following steps in parallel:
-        // Note: Steps 2.1-2.5 run in the network process's IndexedDbManager; content sends the commit message that begins step 2.
+        // Step 2.1: Wait until every item in transaction’s request list is processed.
+        // Step 2.2: If transaction’s state is no longer committing, then terminate these steps.
+        // Step 2.3: Attempt to write any outstanding changes made by transaction to the database, considering transaction’s durability hint.
+        // Step 2.4: If an error occurs while writing the changes to the database, then run abort a transaction with transaction and an appropriate type for the error, for example a QuotaExceededError or an "UnknownError" DOMException, and terminate these steps.
+        // Step 2.5: Queue a database task to run these steps:
+        // Note: Steps 2.1-2.5 run in the network process's IndexedDbManager; content sends the commit message that begins step 2. The queued task of step 2.5 runs in content as handle_transaction_complete.
         send_indexeddb_request(
             ec,
             NetworkIndexedDbRequest::CommitTransaction {
@@ -335,8 +370,15 @@ impl IdbTransaction {
         // Step 5: Set transaction’s error to error.
         set_transaction_error(self, error);
         // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
+        // Step 6.1: Set request’s done flag to true.
+        // Step 6.2: Set request’s result to undefined.
+        // Step 6.3: Set request’s error to a newly created "AbortError" DOMException.
+        // Step 6.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
         // Step 7: Queue a database task to run these steps:
-        // Note: Steps 6 and 7 are queued by the network process when it aborts the transaction; content handles the resulting task.
+        // Step 7.1: If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s upgrade transaction to null.
+        // Step 7.2: Fire an event named abort at transaction with its bubbles attribute initialized to true.
+        // Step 7.3: If transaction is an upgrade transaction, then:
+        // Note: The network process queues the step 6 and 7 database tasks when it aborts the transaction; content handles the resulting task in handle_transaction_aborted.
         let info = realm_idb_info(ec)?;
         send_indexeddb_request(
             ec,
@@ -354,6 +396,7 @@ impl EventTargetAccess for IdbTransaction {
     }
 }
 
+/// Sets a transaction's error if none is set yet (<https://w3c.github.io/IndexedDB/#transaction-error>).
 pub(crate) fn set_transaction_error(transaction: &IdbTransaction, error: IdbError) {
     if transaction.error.borrow().is_none() {
         *transaction.error.borrow_mut() = Some(error);
@@ -390,12 +433,14 @@ pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContex
     true
 }
 
+/// Attempts to commit each transaction that satisfies the automatic commit condition of <https://w3c.github.io/IndexedDB/#transaction-lifecycle>.
 pub(crate) fn automatically_commit_transactions(ec: &mut dyn ExecutionContext<Types>) {
     let transactions = match with_idb_factory(ec, |factory, ec| Ok(factory.all_transactions(ec))) {
         Ok(transactions) => transactions,
         Err(_) => return,
     };
     for transaction in transactions {
+        // The implementation must attempt to commit an inactive transaction when all requests placed against the transaction have completed and their returned results handled, no new requests have been placed against the transaction, and the transaction has not been aborted
         if transaction.state.get() == TransactionState::Inactive
             && transaction.request_list.borrow().is_empty()
             && !transaction.cleanup_pending.get()

@@ -1,12 +1,12 @@
-//! IndexedDB key comparison, key-path extraction, key encoding and key-path
-//! evaluation over structured-clone records.
-//!
 //! <https://w3c.github.io/IndexedDB/#key-construct>
+//!
 //! <https://w3c.github.io/IndexedDB/#compare-two-keys>
+//!
 //! <https://w3c.github.io/IndexedDB/#key-path-construct>
+//!
 //! <https://w3c.github.io/IndexedDB/#evaluate-a-key-path-on-a-value>
 
-use ipc_messages::indexeddb::{IdbKey, IdbKeyPath};
+use ipc_messages::indexeddb::{IdbIndexSchema, IdbKey, IdbKeyPath};
 use ipc_messages::safe_passing_of_structured_data::{PrimitiveValue, SerializedRecord};
 
 /// <https://w3c.github.io/IndexedDB/#compare-two-keys>
@@ -27,23 +27,70 @@ pub(crate) fn compare_keys(first: &IdbKey, second: &IdbKey) -> std::cmp::Orderin
         first.partial_cmp(&second).unwrap_or(Ordering::Equal)
     }
 
+    // Step 1: Let ta be the type of a.
+    // Step 2: Let tb be the type of b.
     let first_rank = type_rank(first);
     let second_rank = type_rank(second);
+    // Step 3: If ta does not equal tb, then run these steps:
+    // Step 3.1: If ta is array, then return 1.
+    // Step 3.2: If tb is array, then return -1.
+    // Step 3.3: If ta is binary, then return 1.
+    // Step 3.4: If tb is binary, then return -1.
+    // Step 3.5: If ta is string, then return 1.
+    // Step 3.6: If tb is string, then return -1.
+    // Step 3.7: If ta is date, then return 1.
+    // Step 3.8: Assert: tb is date.
+    // Step 3.9: Return -1.
     if first_rank != second_rank {
         return first_rank.cmp(&second_rank);
     }
+    // Step 4: Let va be the value of a.
+    // Step 5: Let vb be the value of b.
+    // Step 6: Switch on ta:
     match (first, second) {
-        (IdbKey::Number(a), IdbKey::Number(b)) => compare_numbers(*a, *b),
-        (IdbKey::Date(a), IdbKey::Date(b)) => compare_numbers(*a, *b),
-        (IdbKey::String(a), IdbKey::String(b)) => compare_utf16(a, b),
-        (IdbKey::Binary(a), IdbKey::Binary(b)) => compare_bytes(a, b),
+        (IdbKey::Number(a), IdbKey::Number(b)) => {
+            // Step 6.1: If va is greater than vb, then return 1.
+            // Step 6.2: If va is less than vb, then return -1.
+            // Step 6.3: Return 0.
+            compare_numbers(*a, *b)
+        }
+        (IdbKey::Date(a), IdbKey::Date(b)) => {
+            // Step 6.1: If va is greater than vb, then return 1.
+            // Step 6.2: If va is less than vb, then return -1.
+            // Step 6.3: Return 0.
+            compare_numbers(*a, *b)
+        }
+        (IdbKey::String(a), IdbKey::String(b)) => {
+            // Step 6.4: If va is code unit less than vb, then return -1.
+            // Step 6.5: If vb is code unit less than va, then return 1.
+            // Step 6.6: Return 0.
+            compare_utf16(a, b)
+        }
+        (IdbKey::Binary(a), IdbKey::Binary(b)) => {
+            // Step 6.7: If va is byte less than vb, then return -1.
+            // Step 6.8: If vb is byte less than va, then return 1.
+            // Step 6.9: Return 0.
+            compare_bytes(a, b)
+        }
         (IdbKey::Array(a), IdbKey::Array(b)) => {
-            for (first_item, second_item) in a.iter().zip(b.iter()) {
-                let order = compare_keys(first_item, second_item);
+            // Step 6.10: Let length be the lesser of va’s size and vb’s size.
+            // Step 6.11: Let i be 0.
+            let length = a.len().min(b.len());
+            let mut index = 0;
+            // Step 6.12: While i is less than length, then:
+            while index < length {
+                // Step 6.12.1: Let c be the result of recursively comparing two keys with va[i] and vb[i].
+                let order = compare_keys(&a[index], &b[index]);
+                // Step 6.12.2: If c is not 0, return c.
                 if order != Ordering::Equal {
                     return order;
                 }
+                // Step 6.12.3: Increase i by 1.
+                index += 1;
             }
+            // Step 6.13: If va’s size is greater than vb’s size, then return 1.
+            // Step 6.14: If va’s size is less than vb’s size, then return -1.
+            // Step 6.15: Return 0.
             a.len().cmp(&b.len())
         }
         _ => Ordering::Equal,
@@ -297,41 +344,80 @@ fn lookup_property(record: &SerializedRecord, name: &str) -> Option<SerializedRe
         .map(|(_, value)| value.clone())
 }
 
-fn evaluate_steps_on_record(
+/// <https://w3c.github.io/IndexedDB/#evaluate-a-key-path-on-a-value>
+fn evaluate_a_key_path_on_a_value(
+    key_path: &IdbKeyPath,
     record: &SerializedRecord,
-    steps: &[&str],
-    depth: usize,
 ) -> Option<SerializedRecord> {
-    if depth >= 32 {
-        return None;
+    // Step 1: If keyPath is a list of strings, then:
+    if let IdbKeyPath::Array(parts) = key_path {
+        // Step 1.1: Let result be a new Array object created as if by the expression [].
+        let mut properties = Vec::with_capacity(parts.len());
+        // Step 1.2: Let i be 0.
+        // Step 1.3: For each item of keyPath:
+        for (index, part) in parts.iter().enumerate() {
+            // Step 1.3.1: Let key be the result of recursively evaluating a key path on a value with item and value.
+            let value = evaluate_a_key_path_on_a_value(&IdbKeyPath::String(part.clone()), record)?;
+            // Step 1.3.2: Assert: key is not an abrupt completion.
+            // Step 1.3.4: Let p be ! ToString(i).
+            let property: Vec<u16> = index.to_string().encode_utf16().collect();
+            // Step 1.3.5: Let status be CreateDataProperty(result, p, key).
+            properties.push((property, value));
+            // Step 1.3.6: Assert: status is true.
+            // Step 1.3.7: Increase i by 1.
+        }
+        // Step 1.4: Return result.
+        return Some(SerializedRecord::Array {
+            length: parts.len() as u64,
+            properties,
+        });
     }
-    let Some((first, rest)) = steps.split_first() else {
-        return Some(record.clone());
+    let IdbKeyPath::String(path) = key_path else {
+        return None;
     };
-    // Back references cannot be resolved without the memory map.  A record
-    // produced by structuredSerializeForStorage stores platform values inline.
-    if let SerializedRecord::BackReference(_) = record {
-        return None;
+    // Step 2: If keyPath is the empty string, return value and skip the remaining steps.
+    if path.is_empty() {
+        return Some(record.clone());
     }
-    if *first == "length" && rest.is_empty() && !matches!(record, SerializedRecord::Object(_)) {
-        let length = match record {
-            SerializedRecord::Primitive(PrimitiveValue::String(units)) => units.len() as f64,
-            SerializedRecord::Array { length, .. } => *length as f64,
-            SerializedRecord::ArrayBuffer {
-                data, byte_length, ..
-            } => data.len().min(*byte_length as usize) as f64,
-            _ => {
-                return lookup_property(record, first);
+    // Step 3: Let identifiers be the result of strictly splitting keyPath on U+002E FULL STOP characters (.).
+    let identifiers: Vec<&str> = path.split('.').collect();
+    let mut current = record.clone();
+    // Step 4: For each identifier of identifiers, jump to the appropriate step below:
+    for identifier in identifiers {
+        if matches!(current, SerializedRecord::BackReference(_)) {
+            return None;
+        }
+        // Step 4.1: If Type(value) is not Object, return failure.
+        // Step 4.2: Let hop be ! HasOwnProperty(value, identifier).
+        // Step 4.3: If hop is false, return failure.
+        // Step 4.4: Let value be ! Get(value, identifier).
+        // Step 4.5: If value is undefined, return failure.
+        // Note: Blob and File type-specific properties are not available on a serialized record.
+        let value = if identifier == "length" && !matches!(current, SerializedRecord::Object(_)) {
+            let length = match &current {
+                SerializedRecord::Primitive(PrimitiveValue::String(units)) => units.len() as f64,
+                SerializedRecord::Array { length, .. } => *length as f64,
+                SerializedRecord::ArrayBuffer {
+                    data, byte_length, ..
+                } => data.len().min(*byte_length as usize) as f64,
+                _ => return None,
+            };
+            SerializedRecord::Number(length)
+        } else {
+            let value = lookup_property(&current, identifier)?;
+            if matches!(
+                value,
+                SerializedRecord::Primitive(PrimitiveValue::Undefined)
+            ) {
+                return None;
             }
+            value
         };
-        return Some(SerializedRecord::Number(length));
+        current = value;
     }
-    let value = lookup_property(record, first)?;
-    if rest.is_empty() {
-        Some(value)
-    } else {
-        evaluate_steps_on_record(&value, rest, depth + 1)
-    }
+    // Step 5: Assert: value is not an abrupt completion.
+    // Step 6: Return value.
+    Some(current)
 }
 
 pub(crate) fn key_to_record(key: &IdbKey) -> SerializedRecord {
@@ -360,25 +446,13 @@ pub(crate) fn key_to_record(key: &IdbKey) -> SerializedRecord {
     }
 }
 
-/// <https://w3c.github.io/IndexedDB/#convert-a-value-to-a-key>
-pub(crate) fn extract_key_for_key_path(
-    key_path: &IdbKeyPath,
-    value: &SerializedRecord,
-) -> Option<IdbKey> {
-    match extract_key_path_result(key_path, value) {
-        ExtractKeyPathResult::Key(key) => Some(key),
-        _ => None,
-    }
-}
-
-/// Extract the keys contributed by a value to an index, including the
-/// multiEntry array expansion.
-/// <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>
+/// Extracts the keys an index contributes for a stored record, including the
+/// multiEntry expansion (<https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store> steps 5.1-5.6).
 pub(crate) fn index_keys_for_record(
-    index: &ipc_messages::indexeddb::IdbIndexSchema,
+    index: &IdbIndexSchema,
     value: &SerializedRecord,
 ) -> Vec<IdbKey> {
-    let key = match extract_key_path_result(&index.key_path, value) {
+    let key = match extract_a_key_from_a_value_using_a_key_path(&index.key_path, value) {
         ExtractKeyPathResult::Key(key) => key,
         _ => return Vec::new(),
     };
@@ -402,80 +476,67 @@ pub(crate) fn index_keys_for_record(
     }
 }
 
+/// The result of <https://w3c.github.io/IndexedDB/#extract-a-key-from-a-value-using-a-key-path>.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ExtractKeyPathResult {
     Failure,
+
     Invalid,
+
     Key(IdbKey),
 }
 
 /// <https://w3c.github.io/IndexedDB/#extract-a-key-from-a-value-using-a-key-path>
-pub(crate) fn extract_key_path_result(
+pub(crate) fn extract_a_key_from_a_value_using_a_key_path(
     key_path: &IdbKeyPath,
     value: &SerializedRecord,
 ) -> ExtractKeyPathResult {
-    match key_path {
-        IdbKeyPath::Null => ExtractKeyPathResult::Failure,
-        IdbKeyPath::String(path) => {
-            if path.is_empty() {
-                return match serialized_record_to_key(value) {
-                    Some(key) => ExtractKeyPathResult::Key(key),
-                    None => ExtractKeyPathResult::Invalid,
-                };
-            }
-            let steps: Vec<&str> = path.split('.').collect();
-            match evaluate_steps_on_record(value, &steps, 0) {
-                Some(evaluated) => match serialized_record_to_key(&evaluated) {
-                    Some(key) => ExtractKeyPathResult::Key(key),
-                    None => ExtractKeyPathResult::Invalid,
-                },
-                None => ExtractKeyPathResult::Failure,
-            }
-        }
-        IdbKeyPath::Array(parts) => {
-            let mut keys = Vec::with_capacity(parts.len());
-            for part in parts {
-                let evaluated = if part.is_empty() {
-                    value.clone()
-                } else {
-                    let steps: Vec<&str> = part.split('.').collect();
-                    match evaluate_steps_on_record(value, &steps, 0) {
-                        Some(evaluated) => evaluated,
-                        None => return ExtractKeyPathResult::Failure,
-                    }
-                };
-                match serialized_record_to_key(&evaluated) {
-                    Some(key) => keys.push(key),
-                    None => return ExtractKeyPathResult::Invalid,
-                }
-            }
-            ExtractKeyPathResult::Key(IdbKey::Array(keys))
-        }
-    }
+    // Step 1: Let r be the result of evaluating a key path on a value with value and keyPath. Rethrow any exceptions.
+    let evaluated = evaluate_a_key_path_on_a_value(key_path, value);
+    // Step 2: If r is failure, return failure.
+    let Some(evaluated) = evaluated else {
+        return ExtractKeyPathResult::Failure;
+    };
+    // Step 3: Let key be the result of converting a value to a key with r if the multiEntry flag is false, and the result of converting a value to a multiEntry key with r otherwise. Rethrow any exceptions.
+    // Note: the multiEntry conversion is applied by index_keys_for_record after this extraction; this path always uses the false branch.
+    let key = serialized_record_to_key(&evaluated);
+    // Step 4: If key is "invalid value" or "invalid type", return invalid.
+    let Some(key) = key else {
+        return ExtractKeyPathResult::Invalid;
+    };
+    // Step 5: Return key.
+    ExtractKeyPathResult::Key(key)
 }
 
-fn inject_at_path(record: &mut SerializedRecord, steps: &[&str], key: &IdbKey) -> bool {
-    let Some((first, rest)) = steps.split_first() else {
-        return false;
-    };
+fn inject_at_path(
+    record: &mut SerializedRecord,
+    steps: &[&str],
+    key_record: &SerializedRecord,
+) -> bool {
+    // Step 4.1: Assert: value is an Object or an Array.
     let properties = match record {
         SerializedRecord::Object(properties) => properties,
         SerializedRecord::Array { properties, .. } => properties,
         _ => return false,
     };
+    let Some((first, rest)) = steps.split_first() else {
+        return false;
+    };
     let property_name: Vec<u16> = first.encode_utf16().collect();
     if rest.is_empty() {
-        let key_record = key_to_record(key);
+        // Step 7: Let status be CreateDataProperty(value, last, keyValue).
+        // Step 8: Assert: status is true.
         if let Some((_, value)) = properties
             .iter_mut()
             .find(|(name, _)| *name == property_name)
         {
-            *value = key_record;
+            *value = key_record.clone();
         } else {
-            properties.push((property_name, key_record));
+            properties.push((property_name, key_record.clone()));
         }
         return true;
     }
+    // Step 4.2: Let hop be ! HasOwnProperty(value, identifier).
     let position = properties
         .iter()
         .position(|(name, _)| *name == property_name);
@@ -490,15 +551,20 @@ fn inject_at_path(record: &mut SerializedRecord, steps: &[&str], key: &IdbKey) -
             &mut properties[index].1
         }
         None => {
+            // Step 4.3.1: Let o be a new Object created as if by the expression ({}).
+            // Step 4.3.2: Let status be CreateDataProperty(value, identifier, o).
+            // Step 4.3.3: Assert: status is true.
+            let index = properties.len();
             properties.push((property_name, SerializedRecord::Object(Vec::new())));
-            &mut properties.last_mut().expect("just pushed").1
+            &mut properties[index].1
         }
     };
-    inject_at_path(child, rest, key)
+    // Step 4.4: Let value be ! Get(value, identifier).
+    inject_at_path(child, rest, key_record)
 }
 
 /// <https://w3c.github.io/IndexedDB/#inject-a-key-into-a-value-using-a-key-path>
-pub(crate) fn inject_key_into_record(
+pub(crate) fn inject_a_key_into_a_value_using_a_key_path(
     record: &mut SerializedRecord,
     key_path: &IdbKeyPath,
     key: &IdbKey,
@@ -506,11 +572,29 @@ pub(crate) fn inject_key_into_record(
     let IdbKeyPath::String(path) = key_path else {
         return false;
     };
-    if path.is_empty() {
+    // Step 1: Let identifiers be the result of strictly splitting keyPath on U+002E FULL STOP characters (.).
+    let mut identifiers: Vec<&str> = path.split('.').collect();
+    // Step 2: Assert: identifiers is not empty.
+    if identifiers.is_empty() {
         return false;
     }
-    let steps: Vec<&str> = path.split('.').collect();
-    inject_at_path(record, &steps, key)
+    // Step 3: Let last be the last item of identifiers and remove it from the list.
+    let Some(last) = identifiers.pop() else {
+        return false;
+    };
+    // Step 4: For each remaining identifier of identifiers:
+    let mut steps = identifiers;
+    steps.push(last);
+    // Step 5: Assert: value is an Object or an Array.
+    if !matches!(
+        record,
+        SerializedRecord::Object(_) | SerializedRecord::Array { .. }
+    ) {
+        return false;
+    }
+    // Step 6: Let keyValue be the result of converting a key to a value with key.
+    let key_record = key_to_record(key);
+    inject_at_path(record, &steps, &key_record)
 }
 
 /// Serialize a key path for the `key_path` TEXT column.

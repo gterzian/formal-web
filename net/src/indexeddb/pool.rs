@@ -3,7 +3,7 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{Sender, unbounded};
 use ipc_messages::indexeddb::{
-    IdbDatabaseDescription, IdbError, IdbName, IdbOperation, IdbReplyTarget, IdbSource,
+    IdbDatabaseDescription, IdbError, IdbName, IdbOperation, IdbReplyTarget, IdbSource, IdbStateId,
     IdbTransactionDurability, IdbTransactionMode,
 };
 use rusqlite::Connection;
@@ -11,106 +11,166 @@ use rusqlite::Connection;
 use super::operations::{self, CursorState, OperationOutcome, SchemaChange};
 use super::storage as store;
 
+/// One blocking SQLite job dispatched to a worker thread.
 pub(crate) enum DatabaseJob {
     DescribeDatabase {
-        open_request: u64,
+        open_request: IdbStateId,
+
         path: PathBuf,
     },
+
     ListDatabases {
         reply: IdbReplyTarget,
+
         promise: u64,
+
         root: PathBuf,
+
         storage_key: String,
     },
+
     DeleteDatabaseFile {
-        open_request: u64,
+        open_request: IdbStateId,
+
         path: PathBuf,
     },
+
     BeginUpgrade {
-        open_request: u64,
+        open_request: IdbStateId,
+
         path: PathBuf,
+
         name: IdbName,
+
         target_version: u64,
     },
+
     StartTransaction {
-        transaction: u64,
+        transaction: IdbStateId,
+
         path: PathBuf,
+
         name: IdbName,
+
         mode: IdbTransactionMode,
+
         durability: IdbTransactionDurability,
     },
+
     ExecuteRequest {
-        transaction: u64,
-        request: u64,
+        transaction: IdbStateId,
+
+        request: IdbStateId,
+
         connection: Box<Connection>,
+
         source: IdbSource,
+
         operation: Box<IdbOperation>,
+
         cursor: Option<Box<CursorState>>,
     },
+
     ApplySchemaChange {
-        transaction: u64,
+        transaction: IdbStateId,
+
         connection: Box<Connection>,
+
         change: Box<SchemaChange>,
     },
+
     CommitTransaction {
-        transaction: u64,
+        transaction: IdbStateId,
+
         connection: Option<Box<Connection>>,
+
         upgrade_path: Option<PathBuf>,
     },
+
     AbortTransaction {
-        transaction: u64,
+        transaction: IdbStateId,
+
         connection: Option<Box<Connection>>,
+
         upgrade_path: Option<PathBuf>,
     },
 }
 
+/// The manager's outcome of one SQLite job.
 pub(crate) enum JobCompletion {
     DatabaseDescribed {
-        open_request: u64,
+        open_request: IdbStateId,
+
         description: Option<IdbDatabaseDescription>,
     },
+
     DatabasesListed {
         reply: IdbReplyTarget,
+
         promise: u64,
+
         result: Result<Vec<(IdbName, u64)>, IdbError>,
     },
+
     DatabaseDeleted {
-        open_request: u64,
+        open_request: IdbStateId,
+
         result: Result<(), IdbError>,
     },
+
     UpgradeStarted {
-        open_request: u64,
+        open_request: IdbStateId,
+
         result: Result<(Box<Connection>, IdbDatabaseDescription), IdbError>,
     },
+
     TransactionStarted {
-        transaction: u64,
+        transaction: IdbStateId,
+
         result: Result<Box<Connection>, IdbError>,
     },
+
     RequestExecuted {
-        transaction: u64,
-        request: u64,
+        transaction: IdbStateId,
+
+        request: IdbStateId,
+
         connection: Box<Connection>,
+
         result: Box<Result<OperationOutcome, IdbError>>,
     },
+
     SchemaChanged {
-        transaction: u64,
+        transaction: IdbStateId,
+
         connection: Box<Connection>,
+
         result: Result<(), IdbError>,
     },
+
     TransactionCommitted {
-        transaction: u64,
+        transaction: IdbStateId,
+
         connection: Option<Box<Connection>>,
+
         result: Result<Option<IdbDatabaseDescription>, String>,
     },
+
     TransactionAborted {
-        transaction: u64,
+        transaction: IdbStateId,
+
         description: Option<IdbDatabaseDescription>,
+
         error: Option<String>,
     },
 }
 
+/// The worker pool executing blocking SQLite database jobs.
 pub(crate) struct DbThreadPool {
+    /// Channel to the worker threads, or `None` if no worker spawned.
     sender: Option<Sender<DatabaseJob>>,
+
+    /// Worker threads, joined on drop.
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -243,7 +303,7 @@ fn execute_job(job: DatabaseJob) -> JobCompletion {
             operation,
             cursor,
         } => {
-            let savepoint = format!("idb_request_{request}");
+            let savepoint = format!("idb_request_{}", request.local);
             if let Err(error) = connection.execute_batch(&format!("SAVEPOINT {savepoint}")) {
                 log::error!("failed to create savepoint: {error}");
             }

@@ -8,6 +8,7 @@ use ipc_messages::content::{
     BeforeUnloadCheckId, DispatchEventEntry, DocumentId, NavigableId, NavigationId, PortId,
     PortTaskKind, WindowTimerKey, WorkerId,
 };
+use ipc_messages::indexeddb::IdbTask;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::error;
 
@@ -156,7 +157,7 @@ pub(crate) enum Task {
     /// <https://w3c.github.io/IndexedDB/#queue-a-database-task>
     RunIndexedDb {
         document_id: DocumentId,
-        task: ipc_messages::indexeddb::IdbTask,
+        task: IdbTask,
     },
 }
 

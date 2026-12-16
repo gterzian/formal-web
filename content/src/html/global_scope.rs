@@ -330,7 +330,7 @@ pub struct GlobalScope {
     #[ignore_trace]
     content_command_sender: Rc<RefCell<Option<IpcSender<ContentCommand>>>>,
 
-    /// <https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>
+    /// Captured `[SameObject]` IDBFactory for the `indexedDB` getter (<https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>).
     indexed_db: GcCell<Option<IdbFactory>>,
 
     /// The channel to the worker inbox of the event loop that owns the
@@ -686,15 +686,17 @@ impl GlobalScope {
         self.event_sender.borrow().clone()
     }
 
+    /// Set the content process's own command sender for Indexed Database tasks.
     pub(crate) fn set_content_command_sender(&self, sender: IpcSender<ContentCommand>) {
         self.content_command_sender.borrow_mut().replace(sender);
     }
 
+    /// The content process's own command sender for Indexed Database tasks, if set.
     pub(crate) fn content_command_sender(&self) -> Option<IpcSender<ContentCommand>> {
         self.content_command_sender.borrow().clone()
     }
 
-    /// <https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>
+    /// Return the realm's cached IDBFactory, creating it on first access for the `indexedDB` getter (<https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>).
     pub(crate) fn indexed_db(
         &self,
         ec: &mut dyn ExecutionContext<Types>,

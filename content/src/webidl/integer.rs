@@ -29,10 +29,15 @@ pub(crate) fn enforce_range_unsigned_long(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<u32, Types> {
+    // Step 1: Let x be ? ConvertToInt(V, 32, "unsigned").
+    // Note: only the [EnforceRange] branch of ConvertToInt is implemented: the
+    // value is truncated toward zero and NaN, ±∞, or an out-of-range value
+    // throws a TypeError instead of wrapping.
     let number = ec.to_number(value.clone())?;
     let rounded = number.trunc();
     if !(0.0..=4_294_967_295.0).contains(&rounded) {
         return Err(ec.new_type_error("value is outside the unsigned long range"));
     }
+    // Step 2: Return the IDL unsigned long value that represents the same numeric value as x.
     Ok(rounded as u32)
 }

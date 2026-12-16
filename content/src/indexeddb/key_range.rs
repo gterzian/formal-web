@@ -14,7 +14,10 @@ type JsObject = <Types as JsTypes>::JsObject;
 /// <https://w3c.github.io/IndexedDB/#key-range>
 #[gc_struct]
 pub(crate) struct IdbKeyRange {
+    /// The `IDBKeyRange` platform object's JS wrapper (<https://w3c.github.io/IndexedDB/#idbkeyrange>).
     pub(crate) reflector: Option<JsObject>,
+
+    /// <https://w3c.github.io/IndexedDB/#key-range>
     #[ignore_trace]
     pub(crate) range: WireKeyRange,
 }
@@ -238,8 +241,45 @@ impl IdbKeyRange {
     }
 }
 
+/// <https://w3c.github.io/IndexedDB/#is-a-potentially-valid-key-range>
+pub(crate) fn is_a_potentially_valid_key_range(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<bool, Types> {
+    // Step 1: If value is a key range, return true.
+    if let Some(object) = Types::value_as_object(value) {
+        let is_key_range = ec
+            .with_object_any(&object)
+            .and_then(|data| data.downcast_ref::<IdbKeyRange>().map(|_| ()))
+            .is_some();
+        if is_key_range {
+            return Ok(true);
+        }
+    }
+    // Step 2: Let key be the result of converting a value to a key with value.
+    // Note: conversion collapses "invalid value" and "invalid type" into a DataError, so the check classifies the value's type instead of calling convert_value_to_key.
+    let has_key_type =
+        if Types::value_as_number(value).is_some() || Types::value_as_string(value).is_some() {
+            true
+        } else if let Some(object) = Types::value_as_object(value) {
+            Types::object_is_date(&object)
+                || Types::object_as_array_buffer(&object).is_some()
+                || Types::object_as_typed_array(&object).is_some()
+                || Types::object_as_data_view(&object).is_some()
+                || ec.is_array(value)?
+        } else {
+            false
+        };
+    // Step 3: If key is "invalid type" return false.
+    if !has_key_type {
+        return Ok(false);
+    }
+    // Step 4: Else return true.
+    Ok(true)
+}
+
 /// <https://w3c.github.io/IndexedDB/#convert-a-value-to-a-key-range>
-pub(crate) fn key_range_from_js_value(
+pub(crate) fn convert_a_value_to_a_key_range(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<Option<WireKeyRange>, Types> {

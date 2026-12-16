@@ -10,6 +10,7 @@ use crate::html::{
 use crate::js::bindings::html::global_event_handlers::{
     define_global_event_handlers, define_window_event_handlers,
 };
+use crate::js::bindings::indexeddb::define_indexed_db_attribute;
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 use crate::webidl::callback_function_value;
 
@@ -31,7 +32,7 @@ impl WebIdlInterface<crate::js::Types> for Window {
     fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
         define_global_event_handlers(def);
         define_window_event_handlers(def);
-        crate::js::bindings::indexeddb::define_indexed_db_attribute(def);
+        define_indexed_db_attribute(def);
         def.add_attribute(AttributeDef {
             id: "window",
             getter: get_window,

@@ -1,12 +1,15 @@
-use ipc_messages::indexeddb::{IdbKeyPath, IdbName, IdbOperation, IdbSource};
+use ipc_messages::indexeddb::{IdbCursorDirection, IdbKeyPath, IdbName, IdbOperation, IdbSource};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::key_path::key_path_to_js_value;
-use crate::indexeddb::key_range::key_range_from_js_value;
+use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
 use crate::indexeddb::realm::with_idb_factory;
-use crate::indexeddb::request::{RequestSource, asynchronously_execute_request, request_value};
+use crate::indexeddb::request::{
+    RequestSource, RetrieveMultipleItemsSource, asynchronously_execute_request,
+    create_a_request_to_retrieve_multiple_items, request_value,
+};
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
@@ -18,19 +21,34 @@ type JsObject = <Types as JsTypes>::JsObject;
 /// <https://w3c.github.io/IndexedDB/#idbindex>
 #[gc_struct]
 pub(crate) struct IdbIndex {
+    /// The `IDBIndex` platform object's JS wrapper (<https://w3c.github.io/IndexedDB/#idbindex>).
     pub(crate) reflector: Option<JsObject>,
+
+    /// <https://w3c.github.io/IndexedDB/#index-handle-transaction>
     #[ignore_trace]
     pub(crate) transaction: u64,
+
+    /// The associated object store handle's object store name (<https://w3c.github.io/IndexedDB/#index-handle-object-store-handle>).
     #[ignore_trace]
     pub(crate) store: IdbName,
+
+    /// <https://w3c.github.io/IndexedDB/#index-handle-name>
     #[ignore_trace]
     pub(crate) name: IdbName,
+
+    /// <https://w3c.github.io/IndexedDB/#index-key-path>
     #[ignore_trace]
     pub(crate) key_path: IdbKeyPath,
+
+    /// <https://w3c.github.io/IndexedDB/#index-unique-flag>
     #[ignore_trace]
     pub(crate) unique: bool,
+
+    /// <https://w3c.github.io/IndexedDB/#index-multientry-flag>
     #[ignore_trace]
     pub(crate) multi_entry: bool,
+
+    /// Cached value of the `keyPath` getter (<https://w3c.github.io/IndexedDB/#dom-idbindex-keypath>).
     pub(crate) key_path_cache: GcCell<Option<JsValue>>,
 }
 
@@ -125,6 +143,7 @@ impl IdbIndex {
         self.unique
     }
 
+    /// Runs the index-deleted and transaction-active checks shared by the index methods.
     fn validate_access(
         &self,
         factory: &IdbFactory,
@@ -182,7 +201,7 @@ impl IdbIndex {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = key_range_from_js_value(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a referenced value from an index with the current Realm record, index, and range.
@@ -214,7 +233,7 @@ impl IdbIndex {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = key_range_from_js_value(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a value from an index with index and range.
@@ -234,40 +253,35 @@ impl IdbIndex {
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-getall>
     pub(crate) fn get_all(
         &self,
-        query: Option<&JsValue>,
+        query_or_options: Option<&JsValue>,
         count: Option<u64>,
-        key_only: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Return the result of creating a request to retrieve multiple items with the current Realm record, this, "value", queryOrOptions, and count if given. Rethrow any exceptions.
-        // Note: Only the query-and-count overload is implemented; IDBGetAllOptions is not modeled.
-        // Step 1: Let transaction be this’s transaction.
-        // Step 2: Let index be this’s index.
-        // Step 3: If index or index’s object store has been deleted, throw an "InvalidStateError" DOMException.
-        // Step 4: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        with_idb_factory(ec, |factory, ec| {
-            self.validate_access(factory, ec)?;
-            Ok(())
-        })?;
-        // Step 5: Let range be the result of converting a value to a key range with queryOrOptions. Rethrow any exceptions.
-        let range = match query {
-            Some(value) => key_range_from_js_value(value, ec)?,
-            None => None,
-        };
-        if count.is_some_and(|count| count == 0) {
-            return Err(ec.new_type_error("The count provided is 0"));
-        }
-        let source = IdbSource::Index {
-            store: self.store.clone(),
-            index: self.name.clone(),
-        };
-        let operation = IdbOperation::GetAll {
-            source: source.clone(),
-            range,
+        create_a_request_to_retrieve_multiple_items(
+            RetrieveMultipleItemsSource::Index(self),
+            "value",
+            query_or_options,
             count,
-            key_only,
-        };
-        self.query_operation(operation, ec)
+            ec,
+        )
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-getallkeys>
+    pub(crate) fn get_all_keys(
+        &self,
+        query_or_options: Option<&JsValue>,
+        count: Option<u64>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Return the result of creating a request to retrieve multiple items with the current Realm record, this, "key", queryOrOptions, and count if given. Rethrow any exceptions.
+        create_a_request_to_retrieve_multiple_items(
+            RetrieveMultipleItemsSource::Index(self),
+            "key",
+            query_or_options,
+            count,
+            ec,
+        )
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-count>
@@ -286,7 +300,7 @@ impl IdbIndex {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => key_range_from_js_value(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
             None => None,
         };
         let source = IdbSource::Index {
@@ -307,7 +321,6 @@ impl IdbIndex {
         &self,
         query: Option<&JsValue>,
         direction: Option<&str>,
-        key_only: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Let transaction be this’s transaction.
@@ -320,15 +333,15 @@ impl IdbIndex {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => key_range_from_js_value(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
             None => None,
         };
         let direction = match direction {
-            Some(value) => ipc_messages::indexeddb::IdbCursorDirection::parse(value)
+            Some(value) => IdbCursorDirection::parse(value)
                 .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?,
-            None => ipc_messages::indexeddb::IdbCursorDirection::Next,
+            None => IdbCursorDirection::Next,
         };
-        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to key_only.
+        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to false.
         // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
         let source = IdbSource::Index {
             store: self.store.clone(),
@@ -338,14 +351,58 @@ impl IdbIndex {
             source: source.clone(),
             range,
             direction,
-            key_only,
+            key_only: false,
         };
         // Step 8: Let request be the result of running asynchronously execute a request with this and operation.
-        // Step 9: Set cursor's request to request.
+        // Step 9: Set cursor’s request to request.
         // Step 10: Return request.
         self.query_operation(operation, ec)
     }
 
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-openkeycursor>
+    pub(crate) fn open_key_cursor(
+        &self,
+        query: Option<&JsValue>,
+        direction: Option<&str>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Let transaction be this’s transaction.
+        // Step 2: Let index be this’s index.
+        // Step 3: If index or index’s object store has been deleted, throw an "InvalidStateError" DOMException.
+        // Step 4: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
+        with_idb_factory(ec, |factory, ec| {
+            self.validate_access(factory, ec)?;
+            Ok(())
+        })?;
+        // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
+        let range = match query {
+            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            None => None,
+        };
+        let direction = match direction {
+            Some(value) => IdbCursorDirection::parse(value)
+                .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?,
+            None => IdbCursorDirection::Next,
+        };
+        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to false.
+        // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
+        let source = IdbSource::Index {
+            store: self.store.clone(),
+            index: self.name.clone(),
+        };
+        let operation = IdbOperation::OpenCursor {
+            source: source.clone(),
+            range,
+            direction,
+            key_only: true,
+        };
+        // Step 8: Let request be the result of running asynchronously execute a request with this and operation.
+        // Step 9: Set cursor’s request to request.
+        // Step 10: Return request.
+        self.query_operation(operation, ec)
+    }
+
+    /// Validates the shared transaction checks and runs asynchronously execute a request for an operation.
     fn query_operation(
         &self,
         operation: IdbOperation,

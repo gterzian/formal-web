@@ -75,7 +75,10 @@ tasks through its command channel; it never opens a database file.
 The net main loop forwards Indexed Database messages to a dedicated manager
 thread (`IndexedDbHandle`), which owns the parallel state and never blocks: it
 runs the spec algorithms, sends tasks to content, and dispatches blocking
-SQLite work to a worker pool (`pool.rs`, `operations.rs`).  Worker threads run
+SQLite work to a worker pool (`pool.rs`, `operations.rs`).  Parallel state is
+keyed by `IdbStateId` — the content factory's UUID plus a factory-local id — so
+two realms' open requests, requests, connections and transactions never
+collide.  Worker threads run
 one database job at a time and send job completions back to the manager, whose
 state machine advances when they arrive.  Transactions on different databases
 can execute in parallel; a single transaction's jobs are serialized in its

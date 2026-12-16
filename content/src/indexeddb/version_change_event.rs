@@ -5,9 +5,14 @@ use crate::dom::event::{Event, HasEvent};
 /// <https://w3c.github.io/IndexedDB/#idbversionchangeevent>
 #[gc_struct]
 pub(crate) struct IdbVersionChangeEvent {
+    /// <https://dom.spec.whatwg.org/#interface-event>
     pub(crate) event: Event,
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbversionchangeevent-oldversion>
     #[ignore_trace]
     pub(crate) old_version: u64,
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbversionchangeevent-newversion>
     #[ignore_trace]
     pub(crate) new_version: Option<u64>,
 }

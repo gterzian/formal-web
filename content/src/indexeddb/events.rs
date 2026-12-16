@@ -1,5 +1,6 @@
 use ipc_messages::indexeddb::IdbError;
 use js_engine::{Completion, ExecutionContext};
+use uuid::Uuid;
 
 use crate::dom::event::{Event, EventTarget};
 use crate::dom::{EventPathItem, dispatch_with_path};
@@ -14,33 +15,45 @@ use crate::webidl::bindings::create_interface_instance;
 /// microtask checkpoint that follows the event dispatch.
 #[derive(Debug, Clone)]
 pub(crate) enum HandlerCompletion {
-    RequestSuccess {
-        transaction: u64,
-        threw: bool,
-    },
+    /// Post-event steps 8.1-8.3 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>.
+    RequestSuccess { transaction: u64, threw: bool },
+
+    /// Post-event steps 8.1-8.4 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>.
     RequestError {
         transaction: u64,
+
         error: IdbError,
+
         canceled: bool,
+
         threw: bool,
     },
-    UpgradeNeeded {
-        transaction: u64,
-        threw: bool,
-    },
+
+    /// Post-event step 10.6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>.
+    UpgradeNeeded { transaction: u64, threw: bool },
+
+    /// Notification of step 10.3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> or step 7 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
     VersionChange {
         open_request: u64,
+
+        open_request_factory: Uuid,
         connection: u64,
     },
-    TransactionComplete {
-        transaction: u64,
-    },
+
+    /// Continuation after step 2.5.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction> for the connection queue.
+    TransactionComplete { transaction: u64 },
+
+    /// An event with no post-event work.
     Other,
 }
 
+/// The result of dispatching an Indexed Database event.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EventDispatchOutcome {
+    /// Whether the event's canceled flag was set (<https://dom.spec.whatwg.org/#concept-event-dispatch>).
     pub(crate) canceled: bool,
+
+    /// The value of the dispatch algorithm's legacyOutputDidListenersThrowFlag (<https://dom.spec.whatwg.org/#concept-event-dispatch>).
     pub(crate) threw: bool,
 }
 
@@ -91,6 +104,7 @@ pub(crate) fn fire_a_version_change_event(
     })
 }
 
+/// Creates an Event and dispatches it at target without bubbling parents.
 pub(crate) fn dispatch_event_at_target(
     ec: &mut dyn ExecutionContext<Types>,
     target: &EventTarget,
@@ -102,6 +116,7 @@ pub(crate) fn dispatch_event_at_target(
     dispatch_event_at_target_with_parents(ec, target, ec_extra, event_type, bubbles, cancelable)
 }
 
+/// Creates an Event and dispatches it at target with the given event path parents.
 pub(crate) fn dispatch_event_at_target_with_parents(
     ec: &mut dyn ExecutionContext<Types>,
     target: &EventTarget,
@@ -134,6 +149,7 @@ pub(crate) fn dispatch_event_at_target_with_parents(
     })
 }
 
+/// Builds the event path from target through its captured parents.
 fn event_path(target: &EventTarget, parents: &[EventTarget]) -> Vec<EventPathItem> {
     let mut path = vec![EventPathItem {
         invocation_target: target.clone(),
@@ -150,6 +166,7 @@ fn event_path(target: &EventTarget, parents: &[EventTarget]) -> Vec<EventPathIte
     path
 }
 
+/// Returns the `get the parent` chain of a transaction event (<https://w3c.github.io/IndexedDB/#transaction-construct>).
 pub(crate) fn event_parents_for_transaction(
     factory: &IdbFactory,
     transaction: &IdbTransaction,
@@ -161,6 +178,7 @@ pub(crate) fn event_parents_for_transaction(
         .unwrap_or_default()
 }
 
+/// Returns the `get the parent` chain of a request event (<https://w3c.github.io/IndexedDB/#request-construct>).
 pub(crate) fn event_parents_for_request(
     factory: &IdbFactory,
     base: &IdbRequestBase,

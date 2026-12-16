@@ -1,14 +1,10 @@
-//! SQLite storage of the constructs of the Indexed Database standard.
-//!
-//! <https://w3c.github.io/IndexedDB/#database-operations>
-//! The schema and key encoding follow the SQLite storage section of the
-//! design document.
+//! <https://w3c.github.io/IndexedDB/#constructs>
 
 use std::path::{Path, PathBuf};
 
 use ipc_messages::indexeddb::{
-    IdbDatabaseDescription, IdbIndexSchema, IdbKey, IdbKeyPath, IdbKeyRange, IdbName,
-    IdbObjectStoreSchema, IdbTransactionDurability, IdbTransactionMode,
+    IdbCursorDirection, IdbDatabaseDescription, IdbIndexSchema, IdbKey, IdbKeyPath, IdbKeyRange,
+    IdbName, IdbObjectStoreSchema, IdbTransactionDurability, IdbTransactionMode,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -313,10 +309,18 @@ pub(crate) fn delete_database_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// One row of the `object_store` table (<https://w3c.github.io/IndexedDB/#object-store-construct>).
 pub(crate) struct StoreRow {
+    /// SQLite row identifier.
     pub id: i64,
+
+    /// <https://w3c.github.io/IndexedDB/#object-store-key-path>
     pub key_path: IdbKeyPath,
+
+    /// Whether the object store has a key generator (<https://w3c.github.io/IndexedDB/#key-generator>).
     pub auto_increment: bool,
+
+    /// <https://w3c.github.io/IndexedDB/#key-generator-current-number>
     pub key_generator_current: i64,
 }
 
@@ -466,7 +470,9 @@ pub(crate) fn delete_index(
     Ok(())
 }
 
+/// A key produced by <https://w3c.github.io/IndexedDB/#generate-a-key>.
 pub(crate) struct GeneratedKey {
+    /// The generated key.
     pub key: IdbKey,
 }
 
@@ -628,8 +634,12 @@ pub(crate) fn delete_record(
     Ok(())
 }
 
+/// One record of an object store (<https://w3c.github.io/IndexedDB/#object-store-construct>).
 pub(crate) struct RecordRow {
+    /// The record's key.
     pub key: IdbKey,
+
+    /// The record's serialized value.
     pub value: SerializedRecord,
 }
 
@@ -777,9 +787,15 @@ pub(crate) fn count_records(
     Ok(count.max(0) as u64)
 }
 
+/// One record of an index and its referenced object store record (<https://w3c.github.io/IndexedDB/#index-construct>).
 pub(crate) struct IndexRow {
+    /// The index's key.
     pub key: IdbKey,
+
+    /// The referenced object store record's key.
     pub primary_key: IdbKey,
+
+    /// The referenced object store record's serialized value.
     pub value: SerializedRecord,
 }
 
@@ -931,9 +947,12 @@ pub(crate) fn index_count(
     Ok(count.max(0) as u64)
 }
 
+/// The cursor position an index lookup resumes from (<https://w3c.github.io/IndexedDB/#cursor-position>).
 pub(crate) enum IndexCursorPosition<'a> {
     After(&'a IdbKey, &'a IdbKey),
+
     KeyInclusive(&'a IdbKey),
+
     PairInclusive(&'a IdbKey, &'a IdbKey),
 }
 
@@ -941,19 +960,17 @@ pub(crate) fn index_cursor_next(
     connection: &Connection,
     index_id: i64,
     range: Option<&IdbKeyRange>,
-    direction: ipc_messages::indexeddb::IdbCursorDirection,
+    direction: IdbCursorDirection,
     position: Option<IndexCursorPosition<'_>>,
     skip: u64,
 ) -> Result<Option<IndexRow>, String> {
     let descending = matches!(
         direction,
-        ipc_messages::indexeddb::IdbCursorDirection::Prev
-            | ipc_messages::indexeddb::IdbCursorDirection::PrevUnique
+        IdbCursorDirection::Prev | IdbCursorDirection::PrevUnique
     );
     let unique = matches!(
         direction,
-        ipc_messages::indexeddb::IdbCursorDirection::NextUnique
-            | ipc_messages::indexeddb::IdbCursorDirection::PrevUnique
+        IdbCursorDirection::NextUnique | IdbCursorDirection::PrevUnique
     );
     let mut sql = String::from(
         "SELECT ir.key, ir.primary_key, r.value
@@ -1063,14 +1080,13 @@ pub(crate) fn store_cursor_next(
     connection: &Connection,
     store_row: &StoreRow,
     range: Option<&IdbKeyRange>,
-    direction: ipc_messages::indexeddb::IdbCursorDirection,
+    direction: IdbCursorDirection,
     position: Option<(&IdbKey, bool)>,
     skip: u64,
 ) -> Result<Option<RecordRow>, String> {
     let descending = matches!(
         direction,
-        ipc_messages::indexeddb::IdbCursorDirection::Prev
-            | ipc_messages::indexeddb::IdbCursorDirection::PrevUnique
+        IdbCursorDirection::Prev | IdbCursorDirection::PrevUnique
     );
     let mut sql = String::from("SELECT key, value FROM record WHERE object_store_id = ?1");
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(store_row.id)];

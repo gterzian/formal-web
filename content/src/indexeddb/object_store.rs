@@ -1,6 +1,6 @@
 use ipc_messages::indexeddb::{
-    IdbIndexSchema, IdbKeyPath, IdbName, IdbOperation, IdbSource, IdbTransactionMode,
-    Request as NetworkIndexedDbRequest,
+    IdbCursorDirection, IdbIndexSchema, IdbKeyPath, IdbName, IdbOperation, IdbSource,
+    IdbTransactionMode, Request as NetworkIndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -8,17 +8,18 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key::{
-    KeyPathExtraction, can_inject_key_path, convert_value_to_key, extract_key_from_record,
-    is_valid_key_path, js_value_to_serialized_record,
+    KeyPathExtraction, check_that_a_key_could_be_injected_into_a_value, convert_value_to_key,
+    extract_a_key_from_a_value_using_a_key_path, is_valid_key_path, js_value_to_serialized_record,
 };
 use crate::indexeddb::key_path::{key_path_to_js_value, parse_key_path_option};
-use crate::indexeddb::key_range::key_range_from_js_value;
+use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::realm::{
     log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
 };
 use crate::indexeddb::request::{
-    IdbRequest, RequestSource, asynchronously_execute_request, request_value, transaction_value,
+    IdbRequest, RequestSource, RetrieveMultipleItemsSource, asynchronously_execute_request,
+    create_a_request_to_retrieve_multiple_items, request_value, transaction_value,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -31,15 +32,26 @@ type JsObject = <Types as JsTypes>::JsObject;
 /// <https://w3c.github.io/IndexedDB/#idbobjectstore>
 #[gc_struct]
 pub(crate) struct IdbObjectStore {
+    /// The `IDBObjectStore` platform object's JS wrapper (<https://w3c.github.io/IndexedDB/#idbobjectstore>).
     pub(crate) reflector: Option<JsObject>,
+
+    /// <https://w3c.github.io/IndexedDB/#object-store-handle-transaction>
     #[ignore_trace]
     pub(crate) transaction: u64,
+
+    /// <https://w3c.github.io/IndexedDB/#object-store-handle-name>
     #[ignore_trace]
     pub(crate) name: IdbName,
+
+    /// <https://w3c.github.io/IndexedDB/#object-store-key-path>
     #[ignore_trace]
     pub(crate) key_path: IdbKeyPath,
+
+    /// Whether the object store has a key generator (<https://w3c.github.io/IndexedDB/#key-generator>).
     #[ignore_trace]
     pub(crate) auto_increment: bool,
+
+    /// Cached value of the `keyPath` getter (<https://w3c.github.io/IndexedDB/#dom-idbobjectstore-keypath>).
     pub(crate) key_path_cache: GcCell<Option<JsValue>>,
 }
 
@@ -155,6 +167,7 @@ impl IdbObjectStore {
         self.auto_increment
     }
 
+    /// Runs the store-deleted, transaction-active and optional read-only checks shared by the object store methods.
     fn validate_access(
         &self,
         factory: &IdbFactory,
@@ -259,10 +272,10 @@ impl IdbObjectStore {
             // Step 8: If key was given, then:
             // Step 8.1: Let r be the result of converting a value to a key with key. Rethrow any exceptions.
             // Step 8.2: If r is "invalid value" or "invalid type", throw a "DataError" DOMException.
-            let explicit_key = if key_given {
-                Some(convert_value_to_key(key_value.expect("key was given"), ec)?)
-            } else {
-                None
+            // Step 8.3: Let key be r.
+            let explicit_key = match key_value.filter(|value| !Types::value_is_undefined(value)) {
+                Some(value) => Some(convert_value_to_key(value, ec)?),
+                None => None,
             };
             // Step 9: Let targetRealm be a user-agent defined Realm.
             // Step 10: Let clone be a clone of value in targetRealm during transaction. Rethrow any exceptions.
@@ -270,7 +283,7 @@ impl IdbObjectStore {
             // Step 11: If store uses in-line keys, then:
             if uses_inline_keys {
                 // Step 11.1: Let kpk be the result of extracting a key from a value using a key path with clone and store’s key path. Rethrow any exceptions.
-                match extract_key_from_record(&self.key_path, &serialized) {
+                match extract_a_key_from_a_value_using_a_key_path(&self.key_path, &serialized) {
                     // Step 11.2: If kpk is invalid, throw a "DataError" DOMException.
                     KeyPathExtraction::Invalid => {
                         return Err(dom_exception_named_value(
@@ -280,6 +293,7 @@ impl IdbObjectStore {
                         ));
                     }
                     // Step 11.3: If kpk is not failure, let key be kpk.
+                    // Note: the extracted key is not carried in the IdbOperation; the network side extracts it again from the serialized clone in store a record into an object store.
                     KeyPathExtraction::Key(_) => {}
                     // Step 11.4: Otherwise (kpk is failure):
                     KeyPathExtraction::Failure => {
@@ -292,7 +306,10 @@ impl IdbObjectStore {
                             ));
                         }
                         // Step 11.4.2: If check that a key could be injected into a value with clone and store’s key path return false, throw a "DataError" DOMException.
-                        if !can_inject_key_path(&self.key_path, &serialized) {
+                        if !check_that_a_key_could_be_injected_into_a_value(
+                            &self.key_path,
+                            &serialized,
+                        ) {
                             return Err(dom_exception_named_value(
                                 "DataError",
                                 "a key cannot be injected into the value",
@@ -331,12 +348,14 @@ impl IdbObjectStore {
         })
     }
 
+    /// Builds the `store` field of the request's source (<https://w3c.github.io/IndexedDB/#dom-idbobjectstore-transaction>).
     fn source_for_store(&self) -> IdbSource {
         IdbSource::ObjectStore {
             store: self.name.clone(),
         }
     }
 
+    /// Validates the shared transaction checks and runs asynchronously execute a request for an operation.
     fn add_request_operation(
         &self,
         source: IdbSource,
@@ -373,7 +392,7 @@ impl IdbObjectStore {
             Ok(())
         })?;
         // Step 6: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = key_range_from_js_value(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 7: Let operation be an algorithm to run delete records from an object store with store and range.
@@ -419,7 +438,7 @@ impl IdbObjectStore {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = key_range_from_js_value(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a value from an object store with the current Realm record, store, and range.
@@ -448,7 +467,7 @@ impl IdbObjectStore {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = key_range_from_js_value(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a key from an object store with store and range.
@@ -465,39 +484,35 @@ impl IdbObjectStore {
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getall>
     pub(crate) fn get_all(
         &self,
-        query: Option<&JsValue>,
+        query_or_options: Option<&JsValue>,
         count: Option<u64>,
-        key_only: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Return the result of creating a request to retrieve multiple items with the current Realm record, this, "value", queryOrOptions, and count if given. Rethrow any exceptions.
-        // Note: Only the query-and-count overload is implemented; IDBGetAllOptions is not modeled.
-        // Step 1: Let transaction be this’s transaction.
-        // Step 2: Let store be this’s object store.
-        // Step 3: If store has been deleted, throw an "InvalidStateError" DOMException.
-        // Step 4: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        with_idb_factory(ec, |factory, ec| {
-            self.validate_access(factory, false, ec)?;
-            Ok(())
-        })?;
-        // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
-        let range = match query {
-            Some(value) => key_range_from_js_value(value, ec)?,
-            None => None,
-        };
-        if count.is_some_and(|count| count == 0) {
-            return Err(ec.new_type_error("The count provided is 0"));
-        }
-        // Step 6: Let operation be an algorithm to run retrieve multiple items from an object store with targetRealm, store, range, kind, direction, and count.
-        let source = self.source_for_store();
-        let operation = IdbOperation::GetAll {
-            source: source.clone(),
-            range,
+        create_a_request_to_retrieve_multiple_items(
+            RetrieveMultipleItemsSource::ObjectStore(self),
+            "value",
+            query_or_options,
             count,
-            key_only,
-        };
-        // Step 7: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-        self.add_request_operation(source, operation, ec)
+            ec,
+        )
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallkeys>
+    pub(crate) fn get_all_keys(
+        &self,
+        query_or_options: Option<&JsValue>,
+        count: Option<u64>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Return the result of creating a request to retrieve multiple items with the current Realm record, this, "key", queryOrOptions, and count if given. Rethrow any exceptions.
+        create_a_request_to_retrieve_multiple_items(
+            RetrieveMultipleItemsSource::ObjectStore(self),
+            "key",
+            query_or_options,
+            count,
+            ec,
+        )
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-count>
@@ -516,7 +531,7 @@ impl IdbObjectStore {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => key_range_from_js_value(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
             None => None,
         };
         // Step 6: Let operation be an algorithm to run count the records in a range with store and range.
@@ -534,7 +549,6 @@ impl IdbObjectStore {
         &self,
         query: Option<&JsValue>,
         direction: Option<&str>,
-        key_only: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Let transaction be this’s transaction.
@@ -547,24 +561,64 @@ impl IdbObjectStore {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => key_range_from_js_value(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
             None => None,
         };
         let direction = match direction {
-            Some(value) => ipc_messages::indexeddb::IdbCursorDirection::parse(value)
+            Some(value) => IdbCursorDirection::parse(value)
                 .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?,
-            None => ipc_messages::indexeddb::IdbCursorDirection::Next,
+            None => IdbCursorDirection::Next,
         };
-        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to key_only.
+        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to false.
         // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
         // Step 8: Let request be the result of running asynchronously execute a request with this and operation.
-        // Step 9: Set cursor's request to request.
+        // Step 9: Set cursor’s request to request.
         let source = self.source_for_store();
         let operation = IdbOperation::OpenCursor {
             source: source.clone(),
             range,
             direction,
-            key_only,
+            key_only: false,
+        };
+        // Step 10: Return request.
+        self.add_request_operation(source, operation, ec)
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-openkeycursor>
+    pub(crate) fn open_key_cursor(
+        &self,
+        query: Option<&JsValue>,
+        direction: Option<&str>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Let transaction be this’s transaction.
+        // Step 2: Let store be this’s object store.
+        // Step 3: If store has been deleted, throw an "InvalidStateError" DOMException.
+        // Step 4: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
+        with_idb_factory(ec, |factory, ec| {
+            self.validate_access(factory, false, ec)?;
+            Ok(())
+        })?;
+        // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
+        let range = match query {
+            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            None => None,
+        };
+        let direction = match direction {
+            Some(value) => IdbCursorDirection::parse(value)
+                .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?,
+            None => IdbCursorDirection::Next,
+        };
+        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to true.
+        // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
+        // Step 8: Let request be the result of running asynchronously execute a request with this and operation.
+        // Step 9: Set cursor’s request to request.
+        let source = self.source_for_store();
+        let operation = IdbOperation::OpenCursor {
+            source: source.clone(),
+            range,
+            direction,
+            key_only: true,
         };
         // Step 10: Return request.
         self.add_request_operation(source, operation, ec)
@@ -627,22 +681,22 @@ impl IdbObjectStore {
                     dom_exception_named_value("InvalidStateError", "missing database", ec)
                 })?;
             // Step 6: If an index named name already exists in store, throw a "ConstraintError" DOMException.
-            {
+            let index_already_exists = {
                 let description = database.description.borrow();
-                if description
+                description
                     .stores
                     .iter()
                     .find(|candidate| candidate.name == self.name)
                     .is_some_and(|store_schema| {
                         store_schema.indexes.iter().any(|index| index.name == name)
                     })
-                {
-                    return Err(dom_exception_named_value(
-                        "ConstraintError",
-                        "an index with that name already exists",
-                        ec,
-                    ));
-                }
+            };
+            if index_already_exists {
+                return Err(dom_exception_named_value(
+                    "ConstraintError",
+                    "an index with that name already exists",
+                    ec,
+                ));
             }
             let key_path = parse_key_path_option(Some(key_path_value), ec)?;
             // Step 7: If keyPath is not a valid key path, throw a "SyntaxError" DOMException.
@@ -663,31 +717,39 @@ impl IdbObjectStore {
                     ec,
                 ));
             }
-            {
+            let store_found = {
                 let mut description = database.description.borrow_mut();
-                let Some(store_schema) = description
+                match description
                     .stores
                     .iter_mut()
                     .find(|candidate| candidate.name == self.name)
-                else {
-                    return Err(dom_exception_named_value(
-                        "NotFoundError",
-                        "the object store was not found",
-                        ec,
-                    ));
-                };
-                store_schema.indexes.push(IdbIndexSchema {
-                    name: name.clone(),
-                    key_path: key_path.clone(),
-                    unique,
-                    multi_entry,
-                });
-                store_schema
-                    .indexes
-                    .sort_by(|left, right| left.name.cmp(&right.name));
+                {
+                    Some(store_schema) => {
+                        // Step 11: Let index be a new index in store. Set index’s name to name, key path to keyPath, unique flag to unique, and multiEntry flag to multiEntry.
+                        let new_index = IdbIndexSchema {
+                            name: name.clone(),
+                            key_path: key_path.clone(),
+                            unique,
+                            multi_entry,
+                        };
+                        // Step 12: Add index to this’s index set.
+                        store_schema.indexes.push(new_index);
+                        store_schema
+                            .indexes
+                            .sort_by(|left, right| left.name.cmp(&right.name));
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if !store_found {
+                return Err(dom_exception_named_value(
+                    "NotFoundError",
+                    "the object store was not found",
+                    ec,
+                ));
             }
-            // Step 11: Let index be a new index in store. Set the created index’s name to name, key path to keyPath, unique flag to unique, and multiEntry flag to multiEntry.
-            // Step 12: Return a new index handle associated with index and this.
+            // Step 13: Return a new index handle associated with index and this.
             let index = IdbIndex::new(
                 self.transaction,
                 self.name.clone(),
@@ -778,22 +840,41 @@ impl IdbObjectStore {
                     dom_exception_named_value("InvalidStateError", "missing database", ec)
                 })?;
             // Step 6: Let index be the index named name in store, or throw a "NotFoundError" DOMException if none.
-            {
+            // Step 7: Remove index from this’s index set.
+            enum RemovedIndex {
+                Removed,
+                StoreNotFound,
+                IndexNotFound,
+            }
+            let removed = {
                 let mut description = database.description.borrow_mut();
-                let Some(store_schema) = description
+                match description
                     .stores
                     .iter_mut()
                     .find(|candidate| candidate.name == self.name)
-                else {
+                {
+                    Some(store_schema) => {
+                        let before = store_schema.indexes.len();
+                        store_schema.indexes.retain(|index| index.name != name);
+                        if store_schema.indexes.len() == before {
+                            RemovedIndex::IndexNotFound
+                        } else {
+                            RemovedIndex::Removed
+                        }
+                    }
+                    None => RemovedIndex::StoreNotFound,
+                }
+            };
+            match removed {
+                RemovedIndex::Removed => {}
+                RemovedIndex::StoreNotFound => {
                     return Err(dom_exception_named_value(
                         "NotFoundError",
                         "the object store was not found",
                         ec,
                     ));
-                };
-                let before = store_schema.indexes.len();
-                store_schema.indexes.retain(|index| index.name != name);
-                if store_schema.indexes.len() == before {
+                }
+                RemovedIndex::IndexNotFound => {
                     return Err(dom_exception_named_value(
                         "NotFoundError",
                         "the index was not found",
@@ -801,8 +882,7 @@ impl IdbObjectStore {
                     ));
                 }
             }
-            // Step 7: Remove index from store’s index set.
-            // Step 8: If there is an index handle associated with index and this, remove all entries from its index set? Destroy index.
+            // Step 8: Destroy index.
             transaction
                 .indexes
                 .borrow_mut(ec)
@@ -834,13 +914,15 @@ impl IdbObjectStore {
         index_name: IdbName,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Return an index handle associated with index and this.
         with_idb_factory(ec, |factory, ec| {
+            // Step 1: Let transaction be this’s transaction.
+            // Step 2: Let store be this’s object store.
             let transaction = factory
                 .find_transaction(self.transaction, ec)
                 .ok_or_else(|| {
                     dom_exception_named_value("InvalidStateError", "missing transaction", ec)
                 })?;
+            // Step 3: If store has been deleted, throw an "InvalidStateError" DOMException.
             let deleted = match factory.find_database(transaction.connection, ec) {
                 Some(database) => !database
                     .description
@@ -857,6 +939,7 @@ impl IdbObjectStore {
                     ec,
                 ));
             }
+            // Step 4: If transaction’s state is finished, then throw an "InvalidStateError" DOMException.
             if transaction.state.get() == TransactionState::Finished {
                 return Err(dom_exception_named_value(
                     "InvalidStateError",
@@ -864,16 +947,19 @@ impl IdbObjectStore {
                     ec,
                 ));
             }
+            // Step 5: Let index be the index named name in this’s index set if one exists, or throw a "NotFoundError" DOMException otherwise.
             let index = transaction
                 .index_handle(&self.name, &index_name, factory, ec)?
                 .ok_or_else(|| {
                     dom_exception_named_value("NotFoundError", "the index was not found", ec)
                 })?;
+            // Step 6: Return an index handle associated with index and this.
             index.object_value(ec)
         })
     }
 }
 
+/// Converts a wire source to the request's captured source field.
 fn request_source_from_idb_source(source: &IdbSource) -> RequestSource {
     match source {
         IdbSource::ObjectStore { store } => RequestSource::ObjectStore(store.clone()),

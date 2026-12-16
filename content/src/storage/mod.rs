@@ -1,4 +1,4 @@
-//! Storage Standard (<https://storage.spec.whatwg.org/>).
+//! <https://storage.spec.whatwg.org/>
 
 use ipc_messages::origin::Origin;
 

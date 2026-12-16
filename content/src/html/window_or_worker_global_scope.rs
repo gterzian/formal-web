@@ -15,10 +15,7 @@ pub(crate) trait WindowOrWorkerGlobalScope {
     fn global_scope(&self) -> &GlobalScope;
 
     /// <https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>
-    fn indexed_db(
-        &self,
-        ec: &mut dyn ExecutionContext<crate::js::Types>,
-    ) -> Completion<IdbFactory, crate::js::Types> {
+    fn indexed_db(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<IdbFactory, Types> {
         // The indexedDB attribute provides applications a mechanism for accessing capabilities of indexed databases.
         self.global_scope().indexed_db(ec)
     }

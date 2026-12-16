@@ -381,8 +381,10 @@ fn inner_invoke(
                     &[event_value],
                     this_value.as_ref(),
                 ) {
-                    *event.legacy_output_did_listeners_throw_flag.borrow_mut(ec) = true;
+                    // Step 2.13.1: Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
                     ec.report_exception(error);
+                    // Step 2.13.2: Set legacyOutputDidListenersThrowFlag if given.
+                    *event.legacy_output_did_listeners_throw_flag.borrow_mut(ec) = true;
                 }
             }
         }

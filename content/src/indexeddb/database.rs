@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
-    IdbDatabaseDescription, IdbName, IdbObjectStoreSchema, IdbTransactionDurability,
+    IdbDatabaseDescription, IdbKeyPath, IdbName, IdbObjectStoreSchema, IdbTransactionDurability,
     IdbTransactionMode, Request as NetworkIndexedDbRequest,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -26,20 +26,32 @@ type JsValue = <Types as JsTypes>::JsValue;
 /// <https://w3c.github.io/IndexedDB/#idbdatabase>
 #[gc_struct]
 pub(crate) struct IdbDatabase {
+    /// <https://dom.spec.whatwg.org/#interface-eventtarget>
     pub(crate) event_target: EventTarget,
+
+    /// The associated connection's identifier (<https://w3c.github.io/IndexedDB/#database-connection>).
     #[ignore_trace]
     pub(crate) connection: u64,
+
+    /// <https://w3c.github.io/IndexedDB/#database-name>
     #[ignore_trace]
     pub(crate) name: IdbName,
+
+    /// Model-local mirror of the database's version and object store set (<https://w3c.github.io/IndexedDB/#database-construct>).
     #[ignore_trace]
     pub(crate) description: Rc<RefCell<IdbDatabaseDescription>>,
+
+    /// <https://w3c.github.io/IndexedDB/#connection-close-pending-flag>
     #[ignore_trace]
     pub(crate) close_pending: Rc<Cell<bool>>,
+
+    /// <https://w3c.github.io/IndexedDB/#database-upgrade-transaction>
     #[ignore_trace]
     pub(crate) upgrade_transaction: Rc<Cell<Option<u64>>>,
 }
 
 impl IdbDatabase {
+    /// Creates the platform object's backing state for a connection (<https://w3c.github.io/IndexedDB/#database-connection>).
     pub(crate) fn new(
         connection: u64,
         name: IdbName,
@@ -56,6 +68,7 @@ impl IdbDatabase {
         }
     }
 
+    /// Creates and registers the `IDBDatabase` platform object for a connection.
     pub(crate) fn create(
         connection: u64,
         name: IdbName,
@@ -134,27 +147,23 @@ impl IdbDatabase {
             .iter()
             .map(|store| store.name.clone())
             .collect();
-        let scope: Vec<IdbName> = if scope_names.is_empty() {
-            store_names.clone()
-        } else {
-            let mut scope = Vec::new();
-            for idb_name in scope_names {
-                if !store_names.contains(&idb_name) {
-                    // Step 4: If any string in scope is not the name of an object store in the connected database, throw a "NotFoundError" DOMException.
-                    return Err(dom_exception_named_value(
-                        "NotFoundError",
-                        "the object store was not found",
-                        ec,
-                    ));
-                }
-                if !scope.contains(&idb_name) {
-                    scope.push(idb_name);
-                }
+        // Note: the binding converts a single string and a sequence into the same IdbName list, so deduplicating the list gives the set of step 3.
+        let mut scope: Vec<IdbName> = Vec::new();
+        for idb_name in scope_names {
+            if !store_names.contains(&idb_name) {
+                // Step 4: If any string in scope is not the name of an object store in the connected database, throw a "NotFoundError" DOMException.
+                return Err(dom_exception_named_value(
+                    "NotFoundError",
+                    "the object store was not found",
+                    ec,
+                ));
             }
-            scope
-        };
+            if !scope.contains(&idb_name) {
+                scope.push(idb_name);
+            }
+        }
         // Step 5: If scope is empty, throw an "InvalidAccessError" DOMException.
-        if scope.is_empty() && !store_names.is_empty() {
+        if scope.is_empty() {
             return Err(dom_exception_named_value(
                 "InvalidAccessError",
                 "the transaction scope is empty",
@@ -174,7 +183,7 @@ impl IdbDatabase {
         // Step 8: Set transaction’s cleanup event loop to the current event loop.
         // Step 9: Return an IDBTransaction object representing transaction.
         with_idb_factory(ec, |factory, ec| {
-            let tx_id = factory.alloc_transaction_id();
+            let tx_id = factory.allocate_transaction_id();
             let transaction = IdbTransaction::new(
                 tx_id,
                 self.connection,
@@ -273,44 +282,48 @@ impl IdbDatabase {
             // Step 4: Let keyPath be options’s keyPath member if it is not undefined or null, or null otherwise.
             let key_path = parse_key_path_option(key_path_value, ec)?;
             // Step 5: If keyPath is not null and is not a valid key path, throw a "SyntaxError" DOMException.
-            if key_path != ipc_messages::indexeddb::IdbKeyPath::Null
-                && !is_valid_key_path(&key_path)
-            {
+            if key_path != IdbKeyPath::Null && !is_valid_key_path(&key_path) {
                 return Err(dom_exception_named_value(
                     "SyntaxError",
                     "the key path is not valid",
                     ec,
                 ));
             }
+            // Step 6: If an object store named name already exists in database throw a "ConstraintError" DOMException.
+            let already_exists = self
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|store| store.name == name);
+            if already_exists {
+                return Err(dom_exception_named_value(
+                    "ConstraintError",
+                    "an object store with that name already exists",
+                    ec,
+                ));
+            }
+            if transaction.mode != IdbTransactionMode::Versionchange {
+                return Err(dom_exception_named_value(
+                    "InvalidStateError",
+                    "not an upgrade transaction",
+                    ec,
+                ));
+            }
+            // Step 7: Let autoIncrement be options’s autoIncrement member.
+            // Step 8: If autoIncrement is true and keyPath is an empty string or any sequence (empty or otherwise), throw an "InvalidAccessError" DOMException.
+            if auto_increment
+                && (key_path == IdbKeyPath::String(String::new())
+                    || matches!(key_path, IdbKeyPath::Array(_)))
+            {
+                return Err(dom_exception_named_value(
+                    "InvalidAccessError",
+                    "autoIncrement cannot be used with an empty or sequence key path",
+                    ec,
+                ));
+            }
             {
                 let mut description = self.description.borrow_mut();
-                // Step 6: If an object store named name already exists in database throw a "ConstraintError" DOMException.
-                if description.stores.iter().any(|store| store.name == name) {
-                    return Err(dom_exception_named_value(
-                        "ConstraintError",
-                        "an object store with that name already exists",
-                        ec,
-                    ));
-                }
-                if transaction.mode != IdbTransactionMode::Versionchange {
-                    return Err(dom_exception_named_value(
-                        "InvalidStateError",
-                        "not an upgrade transaction",
-                        ec,
-                    ));
-                }
-                // Step 7: Let autoIncrement be options’s autoIncrement member.
-                // Step 8: If autoIncrement is true and keyPath is an empty string or any sequence (empty or otherwise), throw an "InvalidAccessError" DOMException.
-                if auto_increment
-                    && (key_path == ipc_messages::indexeddb::IdbKeyPath::String(String::new())
-                        || matches!(key_path, ipc_messages::indexeddb::IdbKeyPath::Array(_)))
-                {
-                    return Err(dom_exception_named_value(
-                        "InvalidAccessError",
-                        "autoIncrement cannot be used with an empty or sequence key path",
-                        ec,
-                    ));
-                }
                 // Step 9: Let store be a new object store in database. Set the created object store’s name to name. If autoIncrement is true, then the created object store uses a key generator. If keyPath is not null, set the created object store’s key path to keyPath.
                 description.stores.push(IdbObjectStoreSchema {
                     name: name.clone(),
@@ -372,19 +385,21 @@ impl IdbDatabase {
                 ));
             }
             // Step 4: Let store be the object store named name in database, or throw a "NotFoundError" DOMException if none.
-            {
+            let existed = {
                 let mut description = self.description.borrow_mut();
                 let before = description.stores.len();
                 description.stores.retain(|store| store.name != name);
-                if description.stores.len() == before {
-                    return Err(dom_exception_named_value(
-                        "NotFoundError",
-                        "the object store was not found",
-                        ec,
-                    ));
-                }
+                description.stores.len() != before
+            };
+            if !existed {
+                return Err(dom_exception_named_value(
+                    "NotFoundError",
+                    "the object store was not found",
+                    ec,
+                ));
             }
             // Step 5: Remove store from this’s object store set.
+            // Note: step 4 already removed it from the mirrored database description.
             // Step 6: If there is an object store handle associated with store and transaction, remove all entries from its index set.
             // Step 7: Destroy store.
             transaction
@@ -415,6 +430,7 @@ impl IdbDatabase {
         })
     }
 
+    /// Looks up the mirrored object store construct for `name`.
     pub(crate) fn find_store_schema(&self, name: &IdbName) -> Option<IdbObjectStoreSchema> {
         self.description
             .borrow()
@@ -431,6 +447,7 @@ impl EventTargetAccess for IdbDatabase {
     }
 }
 
+/// Formats a transaction scope for the TLA+ trace arguments.
 fn scope_to_comma(scope: &[IdbName]) -> String {
     let mut names: Vec<String> = scope.iter().map(|name| name.to_rust_string()).collect();
     names.sort();

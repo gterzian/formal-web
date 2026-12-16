@@ -1,5 +1,6 @@
 use crate::html::{DedicatedWorkerGlobalScope, WindowOrWorkerGlobalScope, WorkerGlobalScope};
 use crate::js::Types;
+use crate::js::bindings::indexeddb::define_indexed_db_attribute;
 use crate::js::downcast::event_target_from_js_object;
 use crate::js::platform_objects::with_worker_global_scope;
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
@@ -100,7 +101,7 @@ impl WebIdlInterface<Types> for WorkerGlobalScope {
         // <https://html.spec.whatwg.org/#windoworworkerglobalscope>
         // The WindowOrWorkerGlobalScope mixin members, included by the
         // WorkerGlobalScope interface (as by the Window interface).
-        crate::js::bindings::indexeddb::define_indexed_db_attribute(def);
+        define_indexed_db_attribute(def);
         define_window_or_worker_global_scope_members(def);
         define_worker_global_scope_event_handlers(def);
     }
