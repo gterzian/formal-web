@@ -10,7 +10,7 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::dom::event::{EventTarget, EventTargetAccess};
 use crate::indexeddb::database::IdbDatabase;
-use crate::indexeddb::factory::IdbFactory;
+use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
@@ -134,7 +134,7 @@ impl IdbTransaction {
             .with_object_any(&object)
             .and_then(|data| data.downcast_ref::<IdbTransaction>().cloned())
             .ok_or_else(|| ec.new_type_error("IdbTransaction creation failed"))?;
-        factory.upsert_transaction(transaction.clone(), ec);
+        factory.upsert_script_object(IdbScriptObject::Transaction(transaction.clone()), ec);
         Ok(transaction)
     }
 

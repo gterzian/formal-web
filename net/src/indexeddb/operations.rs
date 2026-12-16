@@ -241,18 +241,20 @@ pub(crate) fn execute_operation(
             .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
             // Step 9.1 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>: Let kpk be the result of extracting a key from a value using a key path with clone and the key path of this’s effective object store. Rethrow any exceptions.
             // Step 9.2 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>: If kpk is failure, invalid, or not equal to this’s effective key, throw a "DataError" DOMException.
-            if store_row.key_path != IdbKeyPath::Null
-                && let Some(key) =
+            if store_row.key_path != IdbKeyPath::Null {
+                let matches_key =
                     match extract_a_key_from_a_value_using_a_key_path(&store_row.key_path, value) {
-                        ExtractKeyPathResult::Key(key) => Some(key),
-                        ExtractKeyPathResult::Failure | ExtractKeyPathResult::Invalid => None,
-                    }
-                && compare_keys(&key, &current.primary_key) != std::cmp::Ordering::Equal
-            {
-                return Err(IdbError::new(
-                    "DataError",
-                    "the key path yields a different key",
-                ));
+                        ExtractKeyPathResult::Key(key) => {
+                            compare_keys(&key, &current.primary_key) == std::cmp::Ordering::Equal
+                        }
+                        ExtractKeyPathResult::Failure | ExtractKeyPathResult::Invalid => false,
+                    };
+                if !matches_key {
+                    return Err(IdbError::new(
+                        "DataError",
+                        "the key path yields a different key",
+                    ));
+                }
             }
             // Step 10 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>: Let operation be an algorithm to run store a record into an object store with this’s effective object store, clone, this’s effective key, and false.
             // Step 2 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If the no-overwrite flag was given to these steps and is true, and a record already exists in store with its key equal to key, then this operation failed with a "ConstraintError" DOMException. Abort this algorithm without taking any further steps.

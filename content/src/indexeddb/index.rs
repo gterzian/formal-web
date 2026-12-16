@@ -201,7 +201,7 @@ impl IdbIndex {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, true, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a referenced value from an index with the current Realm record, index, and range.
@@ -233,7 +233,7 @@ impl IdbIndex {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, true, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a value from an index with index and range.
@@ -300,7 +300,7 @@ impl IdbIndex {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
             None => None,
         };
         let source = IdbSource::Index {
@@ -333,7 +333,7 @@ impl IdbIndex {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
             None => None,
         };
         let direction = match direction {
@@ -376,7 +376,7 @@ impl IdbIndex {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
             None => None,
         };
         let direction = match direction {
@@ -384,7 +384,7 @@ impl IdbIndex {
                 .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?,
             None => IdbCursorDirection::Next,
         };
-        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to false.
+        // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to true.
         // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
         let source = IdbSource::Index {
             store: self.store.clone(),

@@ -4,6 +4,7 @@
 //! <https://w3c.github.io/IndexedDB/#constructs>
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::Location;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
@@ -352,9 +353,16 @@ impl IndexedDbManager {
         self.tracer = tracer;
     }
 
+    #[track_caller]
     fn trace_event(&mut self, event: &str, args: Vec<String>) {
-        self.tracer
-            .log_with_location(Some("IndexedDB"), event, args, file!(), line!());
+        let location = Location::caller();
+        self.tracer.log_with_location(
+            Some("IndexedDB"),
+            event,
+            args,
+            location.file(),
+            location.line(),
+        );
     }
 
     fn database_path(&self, storage_key: &str, name: &IdbName) -> PathBuf {

@@ -171,11 +171,13 @@ against it; `verification/indexeddb-trace-page.html` opens database `d1`,
 creates object store `s1` and adds one record during `upgradeneeded`, then lets
 the upgrade transaction commit and the open request succeed.  Content traces
 the script calls and `RunNextTask`/`ReturnFromHandler`; net traces the parallel
-steps and message processing.  Implementation transaction ids differ between
-upgrade transactions (the open request id) and script-created transactions
-(allocated in the content process), so the trace consumer carries `tx_alias`,
-a set of `<<code id, model id>>` pairs populated when the model's
-`UpgradeADatabase` or `IDBDatabaseTransaction` action creates a transaction.
+steps and message processing.  The content factory allocates one id sequence for open requests, requests,
+promises and transactions, and an upgrade transaction reuses its open
+request's id (which is also its connection id). The trace consumer therefore
+renumbers each kind's code ids into the model's id universes in trace order,
+and carries `tx_alias`, the set of `<<code id, model id>>` pairs populated when
+the model's `UpgradeADatabase` or `IDBDatabaseTransaction` action creates a
+transaction.
 Content sends `TransactionCommitted` after dispatching a transaction's complete
 event, so net records the commit and then runs `WaitForUpgradeTransactionToFinish`.
 The trace consumer also accepts the `IDBFactoryDatabases`, `IDBDatabaseClose`,

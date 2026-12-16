@@ -281,6 +281,7 @@ pub(crate) fn is_a_potentially_valid_key_range(
 /// <https://w3c.github.io/IndexedDB/#convert-a-value-to-a-key-range>
 pub(crate) fn convert_a_value_to_a_key_range(
     value: &JsValue,
+    null_disallowed: bool,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<Option<WireKeyRange>, Types> {
     // Step 1: If value is a key range, return value.
@@ -292,9 +293,15 @@ pub(crate) fn convert_a_value_to_a_key_range(
             return Ok(Some(range.range.clone()));
         }
     }
-    // Step 2: If value is undefined or is null, then throw a "DataError" DOMException.
+    // Step 2: If value is undefined or is null, then throw a "DataError" DOMException if null disallowed flag is true, or return an unbounded key range otherwise.
     if Types::value_is_undefined(value) || Types::value_is_null(value) {
-        // Note: The callers that allow an omitted query handle it before this point; this helper also serves the optional-query call sites.
+        if null_disallowed {
+            return Err(dom_exception_named_value(
+                "DataError",
+                "the query is not a valid key",
+                ec,
+            ));
+        }
         return Ok(None);
     }
     // Step 3: Let key be the result of converting a value to a key with value. Rethrow any exceptions.

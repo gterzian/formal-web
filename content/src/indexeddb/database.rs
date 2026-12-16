@@ -8,7 +8,7 @@ use ipc_messages::indexeddb::{
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::dom::event::{EventTarget, EventTargetAccess};
-use crate::indexeddb::factory::IdbFactory;
+use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::key::is_valid_key_path;
 use crate::indexeddb::key_path::parse_key_path_option;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
@@ -82,7 +82,7 @@ impl IdbDatabase {
             .with_object_any(&object)
             .and_then(|data| data.downcast_ref::<IdbDatabase>().cloned())
             .ok_or_else(|| ec.new_type_error("IdbDatabase creation failed"))?;
-        factory.upsert_database(database.clone(), ec);
+        factory.upsert_script_object(IdbScriptObject::Database(database.clone()), ec);
         Ok(database)
     }
 
@@ -183,7 +183,7 @@ impl IdbDatabase {
         // Step 8: Set transaction’s cleanup event loop to the current event loop.
         // Step 9: Return an IDBTransaction object representing transaction.
         with_idb_factory(ec, |factory, ec| {
-            let tx_id = factory.allocate_transaction_id();
+            let tx_id = factory.allocate_id();
             let transaction = IdbTransaction::new(
                 tx_id,
                 self.connection,
@@ -235,8 +235,9 @@ impl IdbDatabase {
     ) -> Completion<(), Types> {
         let info = realm_idb_info(ec)?;
         // Step 1: Set connection’s close pending flag to true.
+        let was_close_pending = self.close_pending.get();
         self.close_pending.set(true);
-        if !forced {
+        if !forced && !was_close_pending {
             log_trace(ec, "IDBDatabaseClose", vec![self.connection.to_string()]);
         }
         // Step 2: If the forced flag is true, then for each transaction created using connection run abort a transaction with transaction and a newly created "AbortError" DOMException.

@@ -1,3 +1,5 @@
+use std::panic::Location;
+
 use ipc_messages::indexeddb::{IdbReplyTarget, Request as NetworkIndexedDbRequest};
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::{Completion, ExecutionContext};
@@ -50,13 +52,21 @@ pub(crate) fn realm_idb_info(
     })
 }
 
+#[track_caller]
 pub(crate) fn log_trace(ec: &mut dyn ExecutionContext<Types>, event: &str, args: Vec<String>) {
     let sender = with_global_scope(ec, |global_scope, _ec| Ok(global_scope.trace_sender()))
         .ok()
         .flatten();
     if let Some(sender) = sender {
         let mut tracer = TLATracer::new("IndexedDB", "formal-web:content", Some(sender));
-        tracer.log_with_location(Some("IndexedDB"), event, args, file!(), line!());
+        let location = Location::caller();
+        tracer.log_with_location(
+            Some("IndexedDB"),
+            event,
+            args,
+            location.file(),
+            location.line(),
+        );
     }
 }
 

@@ -79,28 +79,17 @@ pub(crate) struct IdbFactory {
     /// Identity this factory's captured state carries into the parallel steps in
     /// the network process.  An algorithm such as
     /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-open> creates its local
-    /// script object in `objects`, allocates its id from the kind's counter,
+    /// script object in `objects`, allocates its id from the factory's counter,
     /// and sends `(factory_id, id)` with the message to net; net creates the
     /// matching parallel state under that pair and queues the continuation task
     /// back with the local id, which content looks up in `objects`.
     #[ignore_trace]
     pub(crate) factory_id: Uuid,
 
-    /// Counter allocating captured open request ids (<https://w3c.github.io/IndexedDB/#dom-idbfactory-open> and <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase>).
+    /// Counter allocating captured open request, request, promise and
+    /// transaction ids (<https://w3c.github.io/IndexedDB/#idbfactory>).
     #[ignore_trace]
-    pub(crate) next_open: Rc<Cell<u64>>,
-
-    /// Counter allocating captured request ids (<https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>).
-    #[ignore_trace]
-    pub(crate) next_request: Rc<Cell<u64>>,
-
-    /// Counter allocating captured promise ids (<https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>).
-    #[ignore_trace]
-    pub(crate) next_promise: Rc<Cell<u64>>,
-
-    /// Counter allocating captured transaction ids, offset from open request ids so an upgrade transaction can reuse its open request id (<https://w3c.github.io/IndexedDB/#transaction-construct>).
-    #[ignore_trace]
-    pub(crate) next_transaction: Rc<Cell<u64>>,
+    pub(crate) next_id: Rc<Cell<u64>>,
 
     /// Captured post-event steps of the Indexed Database event awaiting the
     /// microtask checkpoint (<https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>).
@@ -114,10 +103,7 @@ impl IdbFactory {
             reflector: None,
             objects: gc_cell_new(Vec::new(), ec),
             factory_id: Uuid::new_v4(),
-            next_open: Rc::new(Cell::new(1)),
-            next_request: Rc::new(Cell::new(1)),
-            next_promise: Rc::new(Cell::new(1)),
-            next_transaction: Rc::new(Cell::new(1_000_000)),
+            next_id: Rc::new(Cell::new(1)),
             pending_handler_completion: Rc::new(RefCell::new(None)),
         }
     }
@@ -130,102 +116,42 @@ impl IdbFactory {
             .ok_or_else(|| ec.new_type_error("IdbFactory creation failed"))
     }
 
-    /// Allocates a new open request id.
-    pub(crate) fn allocate_open_id(&self) -> u64 {
-        let id = self.next_open.get();
-        self.next_open.set(id + 1);
+    /// Allocates a new captured id.
+    pub(crate) fn allocate_id(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
         id
     }
 
-    /// Allocates a new request id.
-    pub(crate) fn allocate_request_id(&self) -> u64 {
-        let id = self.next_request.get();
-        self.next_request.set(id + 1);
-        id
-    }
-
-    /// Allocates a new promise id.
-    pub(crate) fn allocate_promise_id(&self) -> u64 {
-        let id = self.next_promise.get();
-        self.next_promise.set(id + 1);
-        id
-    }
-
-    /// Allocates a new transaction id.
-    pub(crate) fn allocate_transaction_id(&self) -> u64 {
-        let id = self.next_transaction.get();
-        self.next_transaction.set(id + 1);
-        id
-    }
-
-    pub(crate) fn upsert_request(&self, request: IdbRequest, ec: &mut dyn ExecutionContext<Types>) {
-        let id = request.base.id;
-        let mut objects = self.objects.borrow_mut(ec);
-        if let Some(IdbScriptObject::Request(existing)) = objects.iter_mut().find(
-            |entry| matches!(entry, IdbScriptObject::Request(request) if request.base.id == id),
-        ) {
-            *existing = request;
-        } else {
-            objects.push(IdbScriptObject::Request(request));
-        }
-    }
-
-    pub(crate) fn upsert_open_request(
+    /// Inserts or replaces a captured script object in the factory's state.
+    pub(crate) fn upsert_script_object(
         &self,
-        request: IdbOpenDBRequest,
+        object: IdbScriptObject,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
-        let id = request.base.id;
         let mut objects = self.objects.borrow_mut(ec);
-        if let Some(IdbScriptObject::OpenRequest(existing)) = objects.iter_mut().find(
-            |entry| matches!(entry, IdbScriptObject::OpenRequest(request) if request.base.id == id),
-        ) {
-            *existing = request;
-        } else {
-            objects.push(IdbScriptObject::OpenRequest(request));
+        let position = objects.iter().position(|entry| match (entry, &object) {
+            (IdbScriptObject::Request(existing), IdbScriptObject::Request(incoming)) => {
+                existing.base.id == incoming.base.id
+            }
+            (IdbScriptObject::OpenRequest(existing), IdbScriptObject::OpenRequest(incoming)) => {
+                existing.base.id == incoming.base.id
+            }
+            (IdbScriptObject::Database(existing), IdbScriptObject::Database(incoming)) => {
+                existing.connection == incoming.connection
+            }
+            (IdbScriptObject::Transaction(existing), IdbScriptObject::Transaction(incoming)) => {
+                existing.id == incoming.id
+            }
+            (IdbScriptObject::Promise(existing), IdbScriptObject::Promise(incoming)) => {
+                existing.id == incoming.id
+            }
+            _ => false,
+        });
+        match position {
+            Some(position) => objects[position] = object,
+            None => objects.push(object),
         }
-    }
-
-    pub(crate) fn upsert_database(
-        &self,
-        database: IdbDatabase,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) {
-        let connection = database.connection;
-        let mut objects = self.objects.borrow_mut(ec);
-        if let Some(IdbScriptObject::Database(existing)) = objects.iter_mut().find(|entry| {
-            matches!(entry, IdbScriptObject::Database(database) if database.connection == connection)
-        }) {
-            *existing = database;
-        } else {
-            objects.push(IdbScriptObject::Database(database));
-        }
-    }
-
-    pub(crate) fn upsert_transaction(
-        &self,
-        transaction: IdbTransaction,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) {
-        let id = transaction.id;
-        let mut objects = self.objects.borrow_mut(ec);
-        if let Some(IdbScriptObject::Transaction(existing)) = objects.iter_mut().find(|entry| {
-            matches!(entry, IdbScriptObject::Transaction(transaction) if transaction.id == id)
-        }) {
-            *existing = transaction;
-        } else {
-            objects.push(IdbScriptObject::Transaction(transaction));
-        }
-    }
-
-    pub(crate) fn add_pending_promise(
-        &self,
-        promise: PendingPromise,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) {
-        self.objects
-            .borrow_mut(ec)
-            .push(IdbScriptObject::Promise(promise));
     }
 
     pub(crate) fn take_pending_promise(
@@ -233,32 +159,17 @@ impl IdbFactory {
         id: u64,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Option<PromiseResolvers<Types>> {
-        let mut objects = self.objects.get(ec);
-        let position = objects.iter().position(
-            |entry| matches!(entry, IdbScriptObject::Promise(promise) if promise.id == id),
-        )?;
-        let removed = objects.remove(position);
-        self.objects.set(objects, ec);
+        let position = {
+            let objects = self.objects.borrow(ec);
+            objects.iter().position(
+                |entry| matches!(entry, IdbScriptObject::Promise(promise) if promise.id == id),
+            )?
+        };
+        let removed = self.objects.remove(position, ec);
         match removed {
             IdbScriptObject::Promise(promise) => Some(promise.resolvers),
             _ => None,
         }
-    }
-
-    pub(crate) fn add_cursor(&self, cursor: IdbCursor, ec: &mut dyn ExecutionContext<Types>) {
-        self.objects
-            .borrow_mut(ec)
-            .push(IdbScriptObject::Cursor(cursor));
-    }
-
-    pub(crate) fn add_cursor_with_value(
-        &self,
-        cursor: IdbCursorWithValue,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) {
-        self.objects
-            .borrow_mut(ec)
-            .push(IdbScriptObject::CursorWithValue(cursor));
     }
 
     pub(crate) fn all_open_requests(
@@ -374,11 +285,11 @@ impl IdbFactory {
         };
         // Step 4: Let request be a new open request.
         // Note: The spec's open request is split across processes: content creates the IDBOpenDBRequest script object with a captured id here; the network process creates the request-open-request parallel state under (factory_id, id) and queues the task that resumes this request on the event loop.
-        let id = self.allocate_open_id();
+        let id = self.allocate_id();
         let base = IdbRequestBase::new(id, 0, RequestSource::None, ec);
         *base.database_name.borrow_mut() = Some(name.clone());
         let request = IdbOpenDBRequest::create(base, ec)?;
-        self.upsert_open_request(request.clone(), ec);
+        self.upsert_script_object(IdbScriptObject::OpenRequest(request.clone()), ec);
         // Step 5: Run these steps in parallel:
         // Step 5.1: Let result be the result of opening a database connection, with storageKey, name, version if given and undefined otherwise, and request.
         // Step 5.2: Set request’s processed flag to true.
@@ -436,11 +347,11 @@ impl IdbFactory {
         };
         // Step 3: Let request be a new open request.
         // Note: The spec's open request is split across processes: content creates the IDBOpenDBRequest script object with a captured id here; the network process creates the request-open-request parallel state under (factory_id, id) and queues the task that resumes this request on the event loop.
-        let id = self.allocate_open_id();
+        let id = self.allocate_id();
         let base = IdbRequestBase::new(id, 0, RequestSource::None, ec);
         *base.database_name.borrow_mut() = Some(name.clone());
         let request = IdbOpenDBRequest::create(base, ec)?;
-        self.upsert_open_request(request.clone(), ec);
+        self.upsert_script_object(IdbScriptObject::OpenRequest(request.clone()), ec);
         // Step 4: Run these steps in parallel:
         // Step 4.1: Let result be the result of deleting a database, with storageKey, name, and request.
         // Step 4.2: Set request’s processed flag to true.
@@ -493,8 +404,11 @@ impl IdbFactory {
         // Step 4.3.5: Append info to result.
         // Step 4.4: Queue a database task to resolve p with result.
         // Note: Steps 4.1-4.4 run in the network process; the step 4.4 task runs in content in handle_settle_databases.
-        let id = self.allocate_promise_id();
-        self.add_pending_promise(PendingPromise { id, resolvers }, ec);
+        let id = self.allocate_id();
+        self.upsert_script_object(
+            IdbScriptObject::Promise(PendingPromise { id, resolvers }),
+            ec,
+        );
         log_trace(
             ec,
             "IDBFactoryDatabases",

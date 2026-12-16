@@ -392,7 +392,7 @@ impl IdbObjectStore {
             Ok(())
         })?;
         // Step 6: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, true, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 7: Let operation be an algorithm to run delete records from an object store with store and range.
@@ -438,7 +438,7 @@ impl IdbObjectStore {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, true, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a value from an object store with the current Realm record, store, and range.
@@ -467,7 +467,7 @@ impl IdbObjectStore {
             Ok(())
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let range = convert_a_value_to_a_key_range(query, ec)?.ok_or_else(|| {
+        let range = convert_a_value_to_a_key_range(query, true, ec)?.ok_or_else(|| {
             dom_exception_named_value("DataError", "the query is not a valid key", ec)
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a key from an object store with store and range.
@@ -531,7 +531,7 @@ impl IdbObjectStore {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
             None => None,
         };
         // Step 6: Let operation be an algorithm to run count the records in a range with store and range.
@@ -561,7 +561,7 @@ impl IdbObjectStore {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
             None => None,
         };
         let direction = match direction {
@@ -601,7 +601,7 @@ impl IdbObjectStore {
         })?;
         // Step 5: Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
         let range = match query {
-            Some(value) => convert_a_value_to_a_key_range(value, ec)?,
+            Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
             None => None,
         };
         let direction = match direction {

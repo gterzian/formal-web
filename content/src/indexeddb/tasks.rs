@@ -13,6 +13,7 @@ use crate::indexeddb::events::{
     HandlerCompletion, dispatch_event_at_target, dispatch_event_at_target_with_parents,
     event_parents_for_request, event_parents_for_transaction, fire_a_version_change_event,
 };
+use crate::indexeddb::factory::IdbScriptObject;
 use crate::indexeddb::key::{convert_key_to_value, serialized_record_to_js_value};
 use crate::indexeddb::realm::{
     log_trace, realm_idb_info, send_indexeddb_request, with_idb_factory,
@@ -504,7 +505,7 @@ fn request_result_to_js(
                 let object = IdbCursorWithValue::create(cursor, ec)?;
                 let value = object.object_value(ec)?;
                 with_idb_factory(ec, |factory, ec| {
-                    factory.add_cursor_with_value(object, ec);
+                    factory.upsert_script_object(IdbScriptObject::CursorWithValue(object), ec);
                     Ok(())
                 })?;
                 Ok(value)
@@ -512,7 +513,7 @@ fn request_result_to_js(
                 let cursor = IdbCursor::create(cursor, ec)?;
                 let value = cursor.object_value(ec)?;
                 with_idb_factory(ec, |factory, ec| {
-                    factory.add_cursor(cursor, ec);
+                    factory.upsert_script_object(IdbScriptObject::Cursor(cursor), ec);
                     Ok(())
                 })?;
                 Ok(value)

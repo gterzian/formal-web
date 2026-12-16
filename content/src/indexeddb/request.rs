@@ -9,7 +9,7 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::dom::event::EventTarget;
 use crate::indexeddb::database::IdbDatabase;
-use crate::indexeddb::factory::IdbFactory;
+use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key_range::{
     convert_a_value_to_a_key_range, is_a_potentially_valid_key_range,
@@ -251,7 +251,7 @@ pub(crate) fn create_request(
 ) -> Completion<IdbRequest, Types> {
     let base = IdbRequestBase::new(id, transaction, source, ec);
     let request = IdbRequest::create(base, ec)?;
-    factory.upsert_request(request.clone(), ec);
+    factory.upsert_script_object(IdbScriptObject::Request(request.clone()), ec);
     Ok(request)
 }
 
@@ -406,7 +406,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
         // Step 8: If running is a potentially valid key range with queryOrOptions is true, then:
         // Step 8.1: Set range to the result of converting a value to a key range with queryOrOptions.  Rethrow any exceptions.
         if let Some(value) = query_or_options {
-            range = convert_a_value_to_a_key_range(value, ec)?;
+            range = convert_a_value_to_a_key_range(value, false, ec)?;
         }
         // Step 8.2: Set direction to "next".
     } else {
@@ -420,7 +420,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
         range = if Types::value_is_undefined(&query_value) || Types::value_is_null(&query_value) {
             None
         } else {
-            convert_a_value_to_a_key_range(&query_value, ec)?
+            convert_a_value_to_a_key_range(&query_value, false, ec)?
         };
         // Step 9.2: Set count to queryOrOptions["count"].
         // TODO: The IDBGetAllOptions count member is not read by the bindings.
@@ -466,7 +466,7 @@ pub(crate) fn asynchronously_execute_request(
         let request = if let Some(base) = existing_request {
             IdbRequest { base }
         } else {
-            let request_id = factory.allocate_request_id();
+            let request_id = factory.allocate_id();
             create_request(factory, request_id, transaction.id, request_source, ec)?
         };
         let request_id = request.base.id;
