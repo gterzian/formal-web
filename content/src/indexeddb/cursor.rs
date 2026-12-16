@@ -618,7 +618,7 @@ impl IdbCursor {
 /// <https://w3c.github.io/IndexedDB/#idbcursorwithvalue>
 #[gc_struct]
 pub(crate) struct IdbCursorWithValue {
-    /// <https://w3c.github.io/IndexedDB/#idbcursorwithvalue>
+    /// <https://w3c.github.io/IndexedDB/#idbcursor>
     pub(crate) cursor: IdbCursor,
 }
 

@@ -153,15 +153,16 @@ before the task is considered done.
    comments and their notes carry that information.  A function-level
    contract that is not tied to any step (e.g. keeping a returned value
    alive) belongs in the note of the step that returns it.
-   **Mirror the split on both sides.**  When an algorithm is split between
-   processes (e.g. content runs the document-owning steps, the user agent
-   the navigable-owning ones), each side documents **every** step of the
-   same algorithm with the same step numbers, and each step's note states
-   where it ran ("ran in content", "runs in the user agent", "not
-   implemented") — never "steps X-Y are handled elsewhere" without per-step
-   comments.  A step that ran entirely on the other side still gets its
-   `// Step N:` comment and a note saying so, so the two halves read as
-   mirrors of each other.
+   **Quote only the steps that run in the context.**  When an algorithm is
+   split between processes (e.g. content runs the document-owning steps,
+   the user agent the navigable-owning ones), each side quotes the steps
+   that run on that side with the same step numbers, and a `// Note:` states
+   where a split step (or its queued task) ran.  Do not quote steps that ran
+   entirely on the other side.  When all substeps of a container step (e.g.
+   "Run these steps in parallel" or "Queue a database task to run these
+   steps") run on the other side, quote only the container step with a
+   `// Note:` below it naming where the substeps run; do not list the
+   substeps that did not execute here.
    **Another algorithm's step carries that algorithm's anchor URL.**  A step
    comment that quotes a step of an algorithm other than the one the enclosing
    item implements writes the link inline — `// Step 9 of

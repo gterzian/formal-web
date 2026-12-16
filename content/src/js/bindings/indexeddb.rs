@@ -87,7 +87,7 @@ fn request_base(
                 .map(|request| request.base.clone())
                 .or_else(|| {
                     data.downcast_ref::<IdbOpenDBRequest>()
-                        .map(|request| request.base.clone())
+                        .map(|request| request.request.base.clone())
                 })
         })
         .ok_or_else(|| ec.new_type_error("receiver is not an IDBRequest"))
@@ -352,7 +352,7 @@ fn open(
         _ => None,
     };
     let request = factory.open(name, version, ec)?;
-    request_value(&request.base, ec)
+    request_value(&request.request.base, ec)
 }
 
 fn delete_database(
@@ -364,7 +364,7 @@ fn delete_database(
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
     let request = factory.delete_database(name, ec)?;
-    request_value(&request.base, ec)
+    request_value(&request.request.base, ec)
 }
 
 fn cmp(

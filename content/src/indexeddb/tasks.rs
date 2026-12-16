@@ -134,7 +134,8 @@ fn handle_open_error(
 ) -> Completion<(), Types> {
     let base = with_idb_factory(ec, |factory, ec| {
         factory
-            .find_open_request_base(open_request, ec)
+            .find_open_request(open_request, ec)
+            .map(|request| request.request.base)
             .ok_or_else(|| ec.new_type_error("missing open request"))
     })?;
     // Step 5.3.1.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Set request’s result to undefined.
@@ -158,23 +159,25 @@ fn handle_open_success(
     description: IdbDatabaseDescription,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let base = with_idb_factory(ec, |factory, ec| {
+    let request = with_idb_factory(ec, |factory, ec| {
         factory
-            .find_open_request_base(open_request, ec)
+            .find_open_request(open_request, ec)
             .ok_or_else(|| ec.new_type_error("missing open request"))
     })?;
+    let base = request.request.base;
     let database = with_idb_factory(ec, |factory, ec| {
         if let Some(existing) = factory.find_database(connection, ec) {
             *existing.description.borrow_mut() = description.clone();
             existing.close_pending.set(false);
             Ok(existing)
         } else {
-            let name = base
-                .database_name
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| IdbName::from_rust_str(""));
-            IdbDatabase::create(connection, name, description.clone(), factory, ec)
+            IdbDatabase::create(
+                connection,
+                request.database_name,
+                description.clone(),
+                factory,
+                ec,
+            )
         }
     })?;
     let database_value = database_value(&database, ec)?;
@@ -198,22 +201,13 @@ fn handle_upgrade_needed(
     description: IdbDatabaseDescription,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let base = with_idb_factory(ec, |factory, ec| {
+    let request = with_idb_factory(ec, |factory, ec| {
         factory
-            .find_open_request_base(open_request, ec)
+            .find_open_request(open_request, ec)
             .ok_or_else(|| ec.new_type_error("missing open request"))
     })?;
+    let base = request.request.base;
     let database = with_idb_factory(ec, |factory, ec| {
-        let name = base
-            .database_name
-            .borrow()
-            .clone()
-            .or_else(|| {
-                factory
-                    .find_database(connection, ec)
-                    .map(|database| database.name.clone())
-            })
-            .unwrap_or_else(|| IdbName::from_rust_str(""));
         let old_description = IdbDatabaseDescription {
             version: old_version,
             stores: description.stores.clone(),
@@ -222,7 +216,13 @@ fn handle_upgrade_needed(
             *existing.description.borrow_mut() = description.clone();
             existing
         } else {
-            IdbDatabase::create(connection, name, description.clone(), factory, ec)?
+            IdbDatabase::create(
+                connection,
+                request.database_name,
+                description.clone(),
+                factory,
+                ec,
+            )?
         };
         database.upgrade_transaction.set(Some(transaction_id));
         // Step 10.4 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set transaction’s state to active.
@@ -315,7 +315,9 @@ fn handle_blocked(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     let base = with_idb_factory(ec, |factory, ec| {
-        Ok(factory.find_open_request_base(open_request, ec))
+        Ok(factory
+            .find_open_request(open_request, ec)
+            .map(|request| request.request.base))
     })?;
     if let Some(base) = base {
         // Step 10.4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If any of the connections in openConnections are still not closed, queue a database task to fire a version change event named blocked at request with db’s version and version.
@@ -340,7 +342,9 @@ fn handle_delete_success(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     let base = with_idb_factory(ec, |factory, ec| {
-        Ok(factory.find_open_request_base(open_request, ec))
+        Ok(factory
+            .find_open_request(open_request, ec)
+            .map(|request| request.request.base))
     })?;
     if let Some(base) = base {
         // Step 4.3.2 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase>: Otherwise, set request’s result to undefined, set request’s done flag to true, and fire a version change event named success at request with result and null.
@@ -856,17 +860,18 @@ fn handle_transaction_aborted(
     if transaction.mode == IdbTransactionMode::Versionchange {
         with_idb_factory(ec, |factory, ec| {
             for request in factory.all_open_requests(ec) {
-                if request.base.transaction.get() == transaction_id {
+                let base = request.request.base;
+                if base.transaction.get() == transaction_id {
                     // Step 7.3.1 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Let request be the open request associated with transaction.
                     // Step 7.3.2 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s transaction to null.
-                    request.base.transaction.set(0);
+                    base.transaction.set(0);
                     // Step 7.3.3 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s result to undefined.
                     let undefined = ec.value_undefined();
-                    request.base.result.set(undefined, ec);
+                    base.result.set(undefined, ec);
                     // Step 7.3.4 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s processed flag to false.
                     // Note: the processed flag lives in the network process; the open error task that follows leaves the request pending until it sets done true.
                     // Step 7.3.5 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s done flag to false.
-                    request.base.done.set(false);
+                    base.done.set(false);
                 }
             }
             Ok(())
@@ -918,8 +923,8 @@ fn handle_transaction_complete(
     // Step 2.5.4 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: If transaction is an upgrade transaction, then let request be the request associated with transaction and set request’s transaction to null.
     with_idb_factory(ec, |factory, ec| {
         for request in factory.all_open_requests(ec) {
-            if request.base.transaction.get() == transaction_id {
-                request.base.transaction.set(0);
+            if request.request.base.transaction.get() == transaction_id {
+                request.request.base.transaction.set(0);
             }
         }
         Ok(())

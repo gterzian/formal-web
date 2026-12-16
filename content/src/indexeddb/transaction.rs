@@ -307,11 +307,6 @@ impl IdbTransaction {
         // Step 1: Set transaction’s state to committing.
         self.state.set(TransactionState::Committing);
         // Step 2: Run the following steps in parallel:
-        // Step 2.1: Wait until every item in transaction’s request list is processed.
-        // Step 2.2: If transaction’s state is no longer committing, then terminate these steps.
-        // Step 2.3: Attempt to write any outstanding changes made by transaction to the database, considering transaction’s durability hint.
-        // Step 2.4: If an error occurs while writing the changes to the database, then run abort a transaction with transaction and an appropriate type for the error, for example a QuotaExceededError or an "UnknownError" DOMException, and terminate these steps.
-        // Step 2.5: Queue a database task to run these steps:
         // Note: Steps 2.1-2.5 run in the network process's IndexedDbManager; content sends the commit message that begins step 2. The queued task of step 2.5 runs in content as handle_transaction_complete.
         send_indexeddb_request(
             ec,
@@ -370,14 +365,7 @@ impl IdbTransaction {
         // Step 5: Set transaction’s error to error.
         set_transaction_error(self, error);
         // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
-        // Step 6.1: Set request’s done flag to true.
-        // Step 6.2: Set request’s result to undefined.
-        // Step 6.3: Set request’s error to a newly created "AbortError" DOMException.
-        // Step 6.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
         // Step 7: Queue a database task to run these steps:
-        // Step 7.1: If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s upgrade transaction to null.
-        // Step 7.2: Fire an event named abort at transaction with its bubbles attribute initialized to true.
-        // Step 7.3: If transaction is an upgrade transaction, then:
         // Note: The network process queues the step 6 and 7 database tasks when it aborts the transaction; content handles the resulting task in handle_transaction_aborted.
         let info = realm_idb_info(ec)?;
         send_indexeddb_request(

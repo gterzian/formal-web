@@ -83,10 +83,6 @@ pub(crate) struct IdbRequestBase {
     #[ignore_trace]
     pub(crate) error: Rc<RefCell<Option<IdbError>>>,
 
-    /// The database name an open request was created with (<https://w3c.github.io/IndexedDB/#dom-idbfactory-open>).
-    #[ignore_trace]
-    pub(crate) database_name: Rc<RefCell<Option<IdbName>>>,
-
     /// Whether the open request fired `upgradeneeded` (<https://w3c.github.io/IndexedDB/#request-open-request>).
     #[ignore_trace]
     pub(crate) upgraded: Rc<Cell<bool>>,
@@ -108,7 +104,6 @@ impl IdbRequestBase {
             source: Rc::new(RefCell::new(source)),
             done: Rc::new(Cell::new(false)),
             error: Rc::new(RefCell::new(None)),
-            database_name: Rc::new(RefCell::new(None)),
             upgraded: Rc::new(Cell::new(false)),
         }
     }
@@ -220,20 +215,40 @@ impl IdbRequest {
     }
 }
 
-/// <https://w3c.github.io/IndexedDB/#request-open-request>
+/// <https://w3c.github.io/IndexedDB/#idbopendbrequest>
 #[gc_struct]
 pub(crate) struct IdbOpenDBRequest {
-    /// <https://w3c.github.io/IndexedDB/#request-open-request>
-    pub(crate) base: IdbRequestBase,
+    /// <https://w3c.github.io/IndexedDB/#idbrequest>
+    pub(crate) request: IdbRequest,
+
+    /// The database name the open request was created with (<https://w3c.github.io/IndexedDB/#dom-idbfactory-open>).
+    #[ignore_trace]
+    pub(crate) database_name: IdbName,
 }
 
 impl IdbOpenDBRequest {
+    pub(crate) fn new(
+        id: u64,
+        database_name: IdbName,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Self {
+        Self {
+            request: IdbRequest {
+                base: IdbRequestBase::new(id, 0, RequestSource::None, ec),
+            },
+            database_name,
+        }
+    }
+
     pub(crate) fn create(
-        base: IdbRequestBase,
+        id: u64,
+        database_name: IdbName,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Self, Types> {
-        let object =
-            create_interface_instance::<Types, IdbOpenDBRequest>(IdbOpenDBRequest { base }, ec)?;
+        let object = create_interface_instance::<Types, IdbOpenDBRequest>(
+            Self::new(id, database_name, ec),
+            ec,
+        )?;
         ec.with_object_any(&object)
             .and_then(|data| data.downcast_ref::<IdbOpenDBRequest>().cloned())
             .ok_or_else(|| ec.new_type_error("IdbOpenDBRequest creation failed"))
@@ -473,22 +488,6 @@ pub(crate) fn asynchronously_execute_request(
         // Step 4: Add request to the end of transaction’s request list.
         transaction.request_list.borrow_mut().push(request_id);
         // Step 5: Run these steps in parallel:
-        // Step 5.1: Wait until request is the first item in transaction’s request list that is not processed.
-        // Step 5.2: Let result be the result of performing operation.
-        // Step 5.3: If result is an error and transaction’s state is committing, then run abort a transaction with transaction and result, and terminate these steps.
-        // Step 5.4: If result is an error, then revert all changes made by operation.
-        // Step 5.5: Set request’s processed flag to true.
-        // Step 5.6: Queue a database task to run these steps:
-        // Step 5.6.1: Remove request from transaction’s request list.
-        // Step 5.6.2: Set request’s done flag to true.
-        // Step 5.6.3: If result is an error, then:
-        // Step 5.6.3.1: Set request’s result to undefined.
-        // Step 5.6.3.2: Set request’s error to result.
-        // Step 5.6.3.3: Fire an error event at request.
-        // Step 5.6.4: Otherwise:
-        // Step 5.6.4.1: Set request’s result to result.
-        // Step 5.6.4.2: Set request’s error to undefined.
-        // Step 5.6.4.3: Fire a success event at request.
         // Note: Steps 5.1-5.6 run in the network process's IndexedDbManager; the queued task of step 5.6 runs in content in handle_request_success/handle_request_error.
         if existing {
             log_trace(
@@ -503,7 +502,6 @@ pub(crate) fn asynchronously_execute_request(
                 vec![request_id.to_string(), transaction.id.to_string()],
             );
         }
-        // Note: The parallel steps 5.1-5.6 run in the network process's IndexedDbManager; this message adds the request to the transaction's request list and starts operation execution.
         send_indexeddb_request(
             ec,
             NetworkIndexedDbRequest::ExecuteRequest {

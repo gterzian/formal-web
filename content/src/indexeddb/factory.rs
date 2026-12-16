@@ -11,7 +11,7 @@ use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::events::HandlerCompletion;
 use crate::indexeddb::key::{compare_two_keys, convert_value_to_key};
 use crate::indexeddb::realm::{log_trace, realm_idb_info, send_indexeddb_request};
-use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest, IdbRequestBase, RequestSource};
+use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest, IdbRequestBase};
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
@@ -135,7 +135,7 @@ impl IdbFactory {
                 existing.base.id == incoming.base.id
             }
             (IdbScriptObject::OpenRequest(existing), IdbScriptObject::OpenRequest(incoming)) => {
-                existing.base.id == incoming.base.id
+                existing.request.base.id == incoming.request.base.id
             }
             (IdbScriptObject::Database(existing), IdbScriptObject::Database(incoming)) => {
                 existing.connection == incoming.connection
@@ -200,17 +200,17 @@ impl IdbFactory {
             })
     }
 
-    pub(crate) fn find_open_request_base(
+    pub(crate) fn find_open_request(
         &self,
         id: u64,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<IdbRequestBase> {
+    ) -> Option<IdbOpenDBRequest> {
         self.objects
             .get(ec)
             .into_iter()
             .find_map(|entry| match entry {
-                IdbScriptObject::OpenRequest(request) if request.base.id == id => {
-                    Some(request.base)
+                IdbScriptObject::OpenRequest(request) if request.request.base.id == id => {
+                    Some(request)
                 }
                 _ => None,
             })
@@ -286,23 +286,9 @@ impl IdbFactory {
         // Step 4: Let request be a new open request.
         // Note: The spec's open request is split across processes: content creates the IDBOpenDBRequest script object with a captured id here; the network process creates the request-open-request parallel state under (factory_id, id) and queues the task that resumes this request on the event loop.
         let id = self.allocate_id();
-        let base = IdbRequestBase::new(id, 0, RequestSource::None, ec);
-        *base.database_name.borrow_mut() = Some(name.clone());
-        let request = IdbOpenDBRequest::create(base, ec)?;
+        let request = IdbOpenDBRequest::create(id, name.clone(), ec)?;
         self.upsert_script_object(IdbScriptObject::OpenRequest(request.clone()), ec);
         // Step 5: Run these steps in parallel:
-        // Step 5.1: Let result be the result of opening a database connection, with storageKey, name, version if given and undefined otherwise, and request.
-        // Step 5.2: Set request’s processed flag to true.
-        // Step 5.3: Queue a database task to run these steps:
-        // Step 5.3.1: If result is an error, then:
-        // Step 5.3.1.1: Set request’s result to undefined.
-        // Step 5.3.1.2: Set request’s error to result.
-        // Step 5.3.1.3: Set request’s done flag to true.
-        // Step 5.3.1.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
-        // Step 5.3.2: Otherwise:
-        // Step 5.3.2.1: Set request’s result to result.
-        // Step 5.3.2.2: Set request’s done flag to true.
-        // Step 5.3.2.3: Fire an event named success at request.
         // Note: Steps 5.1-5.3 run in the network process; the step 5.3 tasks run in content in handle_open_error and handle_open_success.
         log_trace(
             ec,
@@ -348,16 +334,9 @@ impl IdbFactory {
         // Step 3: Let request be a new open request.
         // Note: The spec's open request is split across processes: content creates the IDBOpenDBRequest script object with a captured id here; the network process creates the request-open-request parallel state under (factory_id, id) and queues the task that resumes this request on the event loop.
         let id = self.allocate_id();
-        let base = IdbRequestBase::new(id, 0, RequestSource::None, ec);
-        *base.database_name.borrow_mut() = Some(name.clone());
-        let request = IdbOpenDBRequest::create(base, ec)?;
+        let request = IdbOpenDBRequest::create(id, name.clone(), ec)?;
         self.upsert_script_object(IdbScriptObject::OpenRequest(request.clone()), ec);
         // Step 4: Run these steps in parallel:
-        // Step 4.1: Let result be the result of deleting a database, with storageKey, name, and request.
-        // Step 4.2: Set request’s processed flag to true.
-        // Step 4.3: Queue a database task to run these steps:
-        // Step 4.3.1: If result is an error, set request’s error to result, set request’s done flag to true, and fire an event named error at request with its bubbles and cancelable attributes initialized to true.
-        // Step 4.3.2: Otherwise, set request’s result to undefined, set request’s done flag to true, and fire a version change event named success at request with result and null.
         // Note: Steps 4.1-4.3 run in the network process; the step 4.3 tasks run in content in handle_open_error and handle_delete_success.
         log_trace(
             ec,
@@ -394,15 +373,6 @@ impl IdbFactory {
         // Step 3: Let p be a new promise.
         let (promise_value, resolvers) = ec.new_promise_pending()?;
         // Step 4: Run these steps in parallel:
-        // Step 4.1: Let databases be the set of databases in storageKey. If this cannot be determined for any reason, then queue a database task to reject p with an appropriate error (e.g. an "UnknownError" DOMException) and terminate these steps.
-        // Step 4.2: Let result be a new list.
-        // Step 4.3: For each db of databases:
-        // Step 4.3.1: If db’s version is 0, then continue.
-        // Step 4.3.2: Let info be a new IDBDatabaseInfo dictionary.
-        // Step 4.3.3: Set info’s name dictionary member to db’s name.
-        // Step 4.3.4: Set info’s version dictionary member to db’s version.
-        // Step 4.3.5: Append info to result.
-        // Step 4.4: Queue a database task to resolve p with result.
         // Note: Steps 4.1-4.4 run in the network process; the step 4.4 task runs in content in handle_settle_databases.
         let id = self.allocate_id();
         self.upsert_script_object(

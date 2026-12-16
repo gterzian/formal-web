@@ -1166,14 +1166,6 @@ impl IndexedDbManager {
             open_request.processed = true;
         }
         // Step 10: Queue a database task to run these steps:
-        // Step 10.1: Set request’s result to connection.
-        // Step 10.2: Set request’s transaction to transaction.
-        // Step 10.3: Set request’s done flag to true.
-        // Step 10.4: Set transaction’s state to active.
-        // Step 10.5: Let didThrow be the result of firing a version change event named upgradeneeded at request with old version and version.
-        // Step 10.6: If transaction’s state is active, then:
-        // Step 10.6.1: Set transaction’s state to inactive.
-        // Step 10.6.2: If didThrow is true, run abort a transaction with transaction and a newly created "AbortError" DOMException.
         // Note: Steps 10.1-10.6 run in content when the UpgradeNeeded task and its post-event continuation run.
         self.send_task(
             &request.reply,
@@ -1518,17 +1510,7 @@ impl IndexedDbManager {
                     state.cursor = Some(cursor);
                 }
                 // Step 5.6: Queue a database task to run these steps:
-                // Step 5.6.1: Remove request from transaction’s request list.
-                // Step 5.6.2: Set request’s done flag to true.
-                // Step 5.6.3: If result is an error, then:
-                // Step 5.6.3.1: Set request’s result to undefined.
-                // Step 5.6.3.2: Set request’s error to result.
-                // Step 5.6.3.3: Fire an error event at request.
-                // Step 5.6.4: Otherwise:
-                // Step 5.6.4.1: Set request’s result to result.
-                // Step 5.6.4.2: Set request’s error to undefined.
-                // Step 5.6.4.3: Fire a success event at request.
-                // Note: steps 5.6.1-5.6.4 run in content in handle_request_success.
+                // Note: Steps 5.6.1-5.6.4 run in content in handle_request_success.
                 self.send_task(
                     &reply,
                     IdbTask::RequestSuccess {
@@ -1550,17 +1532,7 @@ impl IndexedDbManager {
                     // Note: The database worker rolled the request's SAVEPOINT back to revert its changes.
                     // Step 5.5: Set request’s processed flag to true.
                     // Step 5.6: Queue a database task to run these steps:
-                    // Step 5.6.1: Remove request from transaction’s request list.
-                    // Step 5.6.2: Set request’s done flag to true.
-                    // Step 5.6.3: If result is an error, then:
-                    // Step 5.6.3.1: Set request’s result to undefined.
-                    // Step 5.6.3.2: Set request’s error to result.
-                    // Step 5.6.3.3: Fire an error event at request.
-                    // Step 5.6.4: Otherwise:
-                    // Step 5.6.4.1: Set request’s result to result.
-                    // Step 5.6.4.2: Set request’s error to undefined.
-                    // Step 5.6.4.3: Fire a success event at request.
-                    // Note: steps 5.6.1-5.6.4 run in content in handle_request_error.
+                    // Note: Steps 5.6.1-5.6.4 run in content in handle_request_error.
                     self.send_task(
                         &reply,
                         IdbTask::RequestError {
@@ -1698,10 +1670,6 @@ impl IndexedDbManager {
                     tx.sqlite = None;
                 }
                 // Step 2.5: Queue a database task to run these steps:
-                // Step 2.5.1: If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s upgrade transaction to null.
-                // Step 2.5.2: Set transaction’s state to finished.
-                // Step 2.5.3: Fire an event named complete at transaction.
-                // Step 2.5.4: If transaction is an upgrade transaction, then let request be the request associated with transaction and set request’s transaction to null.
                 // Note: Steps 2.5.1-2.5.4 run in content in handle_transaction_complete.
                 if let Some(reply) = reply {
                     self.send_task(
