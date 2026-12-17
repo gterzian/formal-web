@@ -8,6 +8,7 @@ use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::dom::event::EventTarget;
+use crate::indexeddb::cursor::IdbCursor;
 use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::index::IdbIndex;
@@ -25,38 +26,17 @@ use crate::webidl::dom_exception::dom_exception_named_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
 
-/// The source of a request or cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RequestSource {
-    None,
-    ObjectStore(IdbName),
-    Index(IdbName, IdbName),
-}
-
-impl RequestSource {
-    pub(crate) fn to_idb_source(&self) -> Option<IdbSource> {
-        match self {
-            Self::None => None,
-            Self::ObjectStore(store) => Some(IdbSource::ObjectStore {
-                store: store.clone(),
-            }),
-            Self::Index(store, index) => Some(IdbSource::Index {
-                store: store.clone(),
-                index: index.clone(),
-            }),
-        }
-    }
-}
-
-/// The platform object an IDBRequest's source resolves to.
+/// The source object of an IDBRequest.
+#[gc_struct]
 pub(crate) enum RequestSourceObject {
     ObjectStore(IdbObjectStore),
     Index(IdbIndex),
+    Cursor(IdbCursor),
 }
 
-/// <https://w3c.github.io/IndexedDB/#request-construct>
+/// <https://w3c.github.io/IndexedDB/#idbrequest>
 #[gc_struct]
-pub(crate) struct IdbRequestBase {
+pub(crate) struct IdbRequest {
     /// <https://dom.spec.whatwg.org/#interface-eventtarget>
     pub(crate) event_target: EventTarget,
 
@@ -75,8 +55,7 @@ pub(crate) struct IdbRequestBase {
     pub(crate) transaction_object: GcCell<Option<IdbTransaction>>,
 
     /// <https://w3c.github.io/IndexedDB/#request-source>
-    #[ignore_trace]
-    pub(crate) source: Rc<RefCell<RequestSource>>,
+    pub(crate) source: GcCell<Option<RequestSourceObject>>,
 
     /// <https://w3c.github.io/IndexedDB/#request-done-flag>
     #[ignore_trace]
@@ -91,11 +70,11 @@ pub(crate) struct IdbRequestBase {
     pub(crate) upgraded: Rc<Cell<bool>>,
 }
 
-impl IdbRequestBase {
+impl IdbRequest {
     pub(crate) fn new(
         id: u64,
         transaction: u64,
-        source: RequestSource,
+        source: Option<RequestSourceObject>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
         let undefined = ec.value_undefined();
@@ -105,7 +84,7 @@ impl IdbRequestBase {
             id,
             transaction: Rc::new(Cell::new(transaction)),
             transaction_object: gc_cell_new(None, ec),
-            source: Rc::new(RefCell::new(source)),
+            source: gc_cell_new(source, ec),
             done: Rc::new(Cell::new(false)),
             error: Rc::new(RefCell::new(None)),
             upgraded: Rc::new(Cell::new(false)),
@@ -168,29 +147,7 @@ impl IdbRequestBase {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Option<RequestSourceObject>, Types> {
         // The source getter steps are to return this’s source, or null if no source is set.
-        if self.transaction.get() == 0 {
-            return Ok(None);
-        }
-        let source = self.source.borrow().clone();
-        with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = self.transaction_object(factory, ec) else {
-                return Ok(None);
-            };
-            match source {
-                RequestSource::None => Ok(None),
-                RequestSource::ObjectStore(name) => {
-                    let store = transaction.object_store_handle(&name, factory, ec)?;
-                    Ok(Some(RequestSourceObject::ObjectStore(store)))
-                }
-                RequestSource::Index(store_name, index_name) => {
-                    let index = transaction.index_handle(&store_name, &index_name, factory, ec)?;
-                    match index {
-                        Some(index) => Ok(Some(RequestSourceObject::Index(index))),
-                        None => Ok(None),
-                    }
-                }
-            }
-        })
+        Ok(self.source.get(ec))
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbrequest-transaction>
@@ -210,21 +167,12 @@ impl IdbRequestBase {
         // The readyState getter steps are to return "pending" if this’s done flag is false, and "done" otherwise.
         if self.done.get() { "done" } else { "pending" }
     }
-}
 
-/// <https://w3c.github.io/IndexedDB/#idbrequest>
-#[gc_struct]
-pub(crate) struct IdbRequest {
-    /// <https://w3c.github.io/IndexedDB/#request-construct>
-    pub(crate) base: IdbRequestBase,
-}
-
-impl IdbRequest {
     pub(crate) fn create(
-        base: IdbRequestBase,
+        request: Self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Self, Types> {
-        let object = create_interface_instance::<Types, IdbRequest>(IdbRequest { base }, ec)?;
+        let object = create_interface_instance::<Types, IdbRequest>(request, ec)?;
         ec.with_object_any(&object)
             .and_then(|data| data.downcast_ref::<IdbRequest>().cloned())
             .ok_or_else(|| ec.new_type_error("IdbRequest creation failed"))
@@ -249,9 +197,7 @@ impl IdbOpenDBRequest {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
         Self {
-            request: IdbRequest {
-                base: IdbRequestBase::new(id, 0, RequestSource::None, ec),
-            },
+            request: IdbRequest::new(id, 0, None, ec),
             database_name,
         }
     }
@@ -277,22 +223,22 @@ pub(crate) fn create_request(
     factory: &IdbFactory,
     id: u64,
     transaction: Option<&IdbTransaction>,
-    source: RequestSource,
+    source: Option<RequestSourceObject>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<IdbRequest, Types> {
     let transaction_id = transaction.map(|transaction| transaction.id).unwrap_or(0);
-    let base = IdbRequestBase::new(id, transaction_id, source, ec);
-    base.transaction_object.set(transaction.cloned(), ec);
-    let request = IdbRequest::create(base, ec)?;
+    let request = IdbRequest::new(id, transaction_id, source, ec);
+    request.transaction_object.set(transaction.cloned(), ec);
+    let request = IdbRequest::create(request, ec)?;
     factory.upsert_script_object(IdbScriptObject::Request(request.clone()), ec);
     Ok(request)
 }
 
 pub(crate) fn request_value(
-    base: &IdbRequestBase,
+    request: &IdbRequest,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    let object = base
+    let object = request
         .event_target
         .reflector
         .clone()
@@ -469,23 +415,31 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
         count,
         key_only: kind == "key",
     };
-    let request_source = match &source {
-        IdbSource::ObjectStore { store } => RequestSource::ObjectStore(store.clone()),
-        IdbSource::Index { store, index } => RequestSource::Index(store.clone(), index.clone()),
+    let source_object = match &source_handle {
+        RetrieveMultipleItemsSource::ObjectStore(store) => {
+            RequestSourceObject::ObjectStore((*store).clone())
+        }
+        RetrieveMultipleItemsSource::Index(index) => RequestSourceObject::Index((*index).clone()),
     };
     // Step 13: Return the result (an IDBRequest) of running asynchronously execute a request with sourceHandle and operation.
-    let request =
-        asynchronously_execute_request(&transaction, source, request_source, operation, None, ec)?;
-    request_value(&request.base, ec)
+    let request = asynchronously_execute_request(
+        &transaction,
+        source,
+        Some(source_object),
+        operation,
+        None,
+        ec,
+    )?;
+    request_value(&request, ec)
 }
 
 /// <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>
 pub(crate) fn asynchronously_execute_request(
     transaction: &IdbTransaction,
     source: IdbSource,
-    request_source: RequestSource,
+    source_object: Option<RequestSourceObject>,
     operation: IdbOperation,
-    existing_request: Option<IdbRequestBase>,
+    existing_request: Option<IdbRequest>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<IdbRequest, Types> {
     let info = realm_idb_info(ec)?;
@@ -496,13 +450,13 @@ pub(crate) fn asynchronously_execute_request(
         // Note: Callers validate the transaction state before invoking this algorithm.
         // Step 3: If request was not given, let request be a new request with source as source.
         let existing = existing_request.is_some();
-        let request = if let Some(base) = existing_request {
-            IdbRequest { base }
+        let request = if let Some(request) = existing_request {
+            request
         } else {
             let request_id = factory.allocate_id();
-            create_request(factory, request_id, Some(transaction), request_source, ec)?
+            create_request(factory, request_id, Some(transaction), source_object, ec)?
         };
-        let request_id = request.base.id;
+        let request_id = request.id;
         // Step 4: Add request to the end of transaction’s request list.
         transaction.request_list.borrow_mut().push(request_id);
         // Step 5: Run these steps in parallel:

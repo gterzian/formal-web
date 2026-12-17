@@ -279,6 +279,10 @@ pub struct GlobalScope {
     #[ignore_trace]
     task_sources: Rc<RefCell<Option<EventLoopTaskSources>>>,
 
+    /// <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
+    #[ignore_trace]
+    pub(crate) performing_microtask_checkpoint: Rc<Cell<bool>>,
+
     /// <https://html.spec.whatwg.org/#concept-navigable>
     #[ignore_trace]
     source_navigable_id: Rc<Cell<Option<NavigableId>>>,
@@ -496,6 +500,7 @@ impl GlobalScope {
             window_timers: gc_cell_new(Vec::new(), ec),
             current_timer_nesting_level: Cell::new(None),
             task_sources: Rc::new(RefCell::new(None)),
+            performing_microtask_checkpoint: Rc::new(Cell::new(false)),
             source_navigable_id: Rc::new(Cell::new(None)),
             event_loop_id: Rc::new(Cell::new(None)),
             worker_id: Rc::new(Cell::new(None)),

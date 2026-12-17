@@ -121,8 +121,8 @@ fn with_platform_event_target_mut<R>(
         return Some(f(target_value));
     }
     target!(MessagePort, port, port.event_target);
-    target!(IdbRequest, request, request.base.event_target);
-    target!(IdbOpenDBRequest, request, request.request.base.event_target);
+    target!(IdbRequest, request, request.event_target);
+    target!(IdbOpenDBRequest, request, request.request.event_target);
     target!(IdbDatabase, database, database.event_target);
     target!(IdbTransaction, transaction, transaction.event_target);
     target!(Worker, worker, worker.event_target);
@@ -200,8 +200,8 @@ fn with_platform_reflector_slot_mut<R>(
         return Some(f(&mut target_value.reflector));
     }
     slot!(MessagePort, port, port.event_target);
-    slot!(IdbRequest, request, request.base.event_target);
-    slot!(IdbOpenDBRequest, request, request.request.base.event_target);
+    slot!(IdbRequest, request, request.event_target);
+    slot!(IdbOpenDBRequest, request, request.request.event_target);
     slot!(IdbDatabase, database, database.event_target);
     slot!(IdbTransaction, transaction, transaction.event_target);
     slot!(Worker, worker, worker.event_target);
@@ -437,9 +437,9 @@ pub(crate) fn event_target_from_js_object(
         } else if let Some(port) = data.downcast_ref::<MessagePort>() {
             Some(port.event_target.clone())
         } else if let Some(request) = data.downcast_ref::<IdbRequest>() {
-            Some(request.base.event_target.clone())
+            Some(request.event_target.clone())
         } else if let Some(request) = data.downcast_ref::<IdbOpenDBRequest>() {
-            Some(request.request.base.event_target.clone())
+            Some(request.request.event_target.clone())
         } else if let Some(database) = data.downcast_ref::<IdbDatabase>() {
             Some(database.event_target.clone())
         } else if let Some(transaction) = data.downcast_ref::<IdbTransaction>() {

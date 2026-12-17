@@ -24,8 +24,7 @@ pub(crate) use key_range::IdbKeyRange;
 pub(crate) use object_store::IdbObjectStore;
 pub(crate) use request::{IdbOpenDBRequest, IdbRequest};
 pub(crate) use tasks::{
-    cleanup_indexed_db_transactions, finish_indexed_db_event_handler, handle_indexed_db_task,
-    queue_a_database_task,
+    cleanup_indexed_db_transactions, handle_indexed_db_task, queue_a_database_task,
 };
 pub(crate) use transaction::IdbTransaction;
 pub(crate) use version_change_event::IdbVersionChangeEvent;

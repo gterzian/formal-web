@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use ipc_messages::indexeddb::{IdbKey, IdbName, Request as NetworkIndexedDbRequest};
@@ -8,13 +8,12 @@ use uuid::Uuid;
 
 use crate::indexeddb::cursor::{IdbCursor, IdbCursorWithValue};
 use crate::indexeddb::database::IdbDatabase;
-use crate::indexeddb::events::HandlerCompletion;
 use crate::indexeddb::key::{compare_two_keys, convert_value_to_key};
 use crate::indexeddb::realm::{
     log_trace, realm_idb_info, realm_storage_key, send_indexeddb_request, trace_environment_id,
     trace_state_id,
 };
-use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest, IdbRequestBase};
+use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest};
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
@@ -93,11 +92,6 @@ pub(crate) struct IdbFactory {
     /// transaction ids (<https://w3c.github.io/IndexedDB/#idbfactory>).
     #[ignore_trace]
     pub(crate) next_id: Rc<Cell<u64>>,
-
-    /// Captured post-event steps of the Indexed Database event awaiting the
-    /// microtask checkpoint (<https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>).
-    #[ignore_trace]
-    pub(crate) pending_handler_completion: Rc<RefCell<Option<HandlerCompletion>>>,
 }
 
 impl IdbFactory {
@@ -107,7 +101,6 @@ impl IdbFactory {
             objects: gc_cell_new(Vec::new(), ec),
             factory_id: Uuid::new_v4(),
             next_id,
-            pending_handler_completion: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -138,10 +131,10 @@ impl IdbFactory {
         let mut objects = self.objects.borrow_mut(ec);
         let position = objects.iter().position(|entry| match (entry, &object) {
             (IdbScriptObject::Request(existing), IdbScriptObject::Request(incoming)) => {
-                existing.base.id == incoming.base.id
+                existing.id == incoming.id
             }
             (IdbScriptObject::OpenRequest(existing), IdbScriptObject::OpenRequest(incoming)) => {
-                existing.request.base.id == incoming.request.base.id
+                existing.request.id == incoming.request.id
             }
             (IdbScriptObject::Database(existing), IdbScriptObject::Database(incoming)) => {
                 existing.connection == incoming.connection
@@ -172,8 +165,8 @@ impl IdbFactory {
             )?
         };
         let removed = self.objects.remove(position, ec);
-        match removed {
-            IdbScriptObject::Promise(promise) => Some(promise.resolvers),
+        match &removed {
+            IdbScriptObject::Promise(promise) => Some(promise.resolvers.clone()),
             _ => None,
         }
     }
@@ -185,23 +178,23 @@ impl IdbFactory {
         self.objects
             .get(ec)
             .into_iter()
-            .filter_map(|entry| match entry {
-                IdbScriptObject::OpenRequest(request) => Some(request),
+            .filter_map(|entry| match &entry {
+                IdbScriptObject::OpenRequest(request) => Some(request.clone()),
                 _ => None,
             })
             .collect()
     }
 
-    pub(crate) fn find_request_base(
+    pub(crate) fn find_request(
         &self,
         id: u64,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<IdbRequestBase> {
+    ) -> Option<IdbRequest> {
         self.objects
             .get(ec)
             .into_iter()
-            .find_map(|entry| match entry {
-                IdbScriptObject::Request(request) if request.base.id == id => Some(request.base),
+            .find_map(|entry| match &entry {
+                IdbScriptObject::Request(request) if request.id == id => Some(request.clone()),
                 _ => None,
             })
     }
@@ -214,9 +207,9 @@ impl IdbFactory {
         self.objects
             .get(ec)
             .into_iter()
-            .find_map(|entry| match entry {
-                IdbScriptObject::OpenRequest(request) if request.request.base.id == id => {
-                    Some(request)
+            .find_map(|entry| match &entry {
+                IdbScriptObject::OpenRequest(request) if request.request.id == id => {
+                    Some(request.clone())
                 }
                 _ => None,
             })
@@ -230,9 +223,9 @@ impl IdbFactory {
         self.objects
             .get(ec)
             .into_iter()
-            .find_map(|entry| match entry {
+            .find_map(|entry| match &entry {
                 IdbScriptObject::Transaction(transaction) if transaction.id == id => {
-                    Some(transaction)
+                    Some(transaction.clone())
                 }
                 _ => None,
             })
@@ -246,9 +239,9 @@ impl IdbFactory {
         self.objects
             .get(ec)
             .into_iter()
-            .find_map(|entry| match entry {
+            .find_map(|entry| match &entry {
                 IdbScriptObject::Database(database) if database.connection == connection => {
-                    Some(database)
+                    Some(database.clone())
                 }
                 _ => None,
             })
@@ -261,8 +254,8 @@ impl IdbFactory {
         self.objects
             .get(ec)
             .into_iter()
-            .filter_map(|entry| match entry {
-                IdbScriptObject::Transaction(transaction) => Some(transaction),
+            .filter_map(|entry| match &entry {
+                IdbScriptObject::Transaction(transaction) => Some(transaction.clone()),
                 _ => None,
             })
             .collect()
@@ -276,10 +269,14 @@ impl IdbFactory {
         self.objects
             .get(ec)
             .into_iter()
-            .find_map(|entry| match entry {
-                IdbScriptObject::Cursor(cursor) if cursor.request == request => Some(cursor),
-                IdbScriptObject::CursorWithValue(cursor) if cursor.cursor.request == request => {
-                    Some(cursor.cursor)
+            .find_map(|entry| match &entry {
+                IdbScriptObject::Cursor(cursor) if cursor.request.get(ec).id == request => {
+                    Some(cursor.clone())
+                }
+                IdbScriptObject::CursorWithValue(cursor)
+                    if cursor.cursor.request.get(ec).id == request =>
+                {
+                    Some(cursor.cursor.clone())
                 }
                 _ => None,
             })
@@ -289,7 +286,7 @@ impl IdbFactory {
         self.objects.borrow_mut(ec).retain(|entry| {
             !matches!(
                 entry,
-                IdbScriptObject::OpenRequest(request) if request.request.base.id == id
+                IdbScriptObject::OpenRequest(request) if request.request.id == id
             )
         });
     }
@@ -297,7 +294,7 @@ impl IdbFactory {
     pub(crate) fn prune_transaction(&self, id: u64, ec: &mut dyn ExecutionContext<Types>) {
         self.objects.borrow_mut(ec).retain(|entry| match entry {
             IdbScriptObject::Transaction(transaction) => transaction.id != id,
-            IdbScriptObject::Request(request) => request.base.transaction.get() != id,
+            IdbScriptObject::Request(request) => request.transaction.get() != id,
             IdbScriptObject::Cursor(cursor) => cursor.transaction != id,
             IdbScriptObject::CursorWithValue(cursor) => cursor.cursor.transaction != id,
             _ => true,
@@ -310,14 +307,12 @@ impl IdbFactory {
     ) -> Vec<u64> {
         let mut ids = Vec::new();
         for entry in self.objects.get(ec) {
-            match entry {
+            match &entry {
                 IdbScriptObject::Database(database) if !ids.contains(&database.connection) => {
                     ids.push(database.connection);
                 }
-                IdbScriptObject::OpenRequest(request)
-                    if !ids.contains(&request.request.base.id) =>
-                {
-                    ids.push(request.request.base.id);
+                IdbScriptObject::OpenRequest(request) if !ids.contains(&request.request.id) => {
+                    ids.push(request.request.id);
                 }
                 _ => {}
             }

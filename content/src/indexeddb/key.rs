@@ -156,9 +156,13 @@ fn convert_value_to_key_inner(
         // Step 3.15: While index is less than len:
         for index in 0..length as u32 {
             // Step 3.15.1: Let hop be ? HasOwnProperty(input, index).
-            // Step 3.15.2: If hop is false, return "invalid value".
-            // Step 3.15.3: Let entry be ? Get(input, index).
             let property_key = ec.property_key_from_index(index);
+            let hop = ec.has_own_property(object.clone(), property_key.clone())?;
+            // Step 3.15.2: If hop is false, return "invalid value".
+            if !hop {
+                return Err(invalid_key(ec));
+            }
+            // Step 3.15.3: Let entry be ? Get(input, index).
             let item = ExecutionContext::get(ec, object.clone(), property_key)
                 .map_err(|_| invalid_key(ec))?;
             // Step 3.15.4: Let key be the result of converting a value to a key with arguments entry and seen.

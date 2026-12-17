@@ -82,12 +82,18 @@ pub(crate) fn name_from_blob(bytes: &[u8]) -> IdbName {
     )
 }
 
-pub(crate) fn encode_value(record: &SerializedRecord) -> Vec<u8> {
-    postcard::to_allocvec(record).unwrap_or_default()
+pub(crate) fn encode_value(record: &SerializedRecord) -> Result<Vec<u8>, String> {
+    postcard::to_allocvec(record).map_err(|error| format!("failed to serialize record: {error}"))
 }
 
 pub(crate) fn decode_value(bytes: &[u8]) -> Option<SerializedRecord> {
-    postcard::from_bytes(bytes).ok()
+    match postcard::from_bytes(bytes) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            log::error!("failed to deserialize IndexedDB record: {error}");
+            None
+        }
+    }
 }
 
 const STORAGE_PATH_NAMESPACE: uuid::Uuid =
@@ -254,8 +260,26 @@ pub(crate) fn describe_database_file(path: &Path) -> Option<IdbDatabaseDescripti
     if !path.exists() {
         return None;
     }
-    let connection = Connection::open(path).ok()?;
-    load_database_description(&connection).ok()
+    let connection = match Connection::open(path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            log::error!(
+                "failed to open IndexedDB database file {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match load_database_description(&connection) {
+        Ok(description) => Some(description),
+        Err(error) => {
+            log::error!(
+                "failed to read IndexedDB database file {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn list_databases(
@@ -603,7 +627,7 @@ pub(crate) fn store_record(
             params![store_row.id, key_blob],
         )
         .map_err(|error| format!("failed to delete existing record: {error}"))?;
-    let value_blob = encode_value(value);
+    let value_blob = encode_value(value)?;
     connection
         .execute(
             "INSERT INTO record (object_store_id, key, value) VALUES (?1, ?2, ?3)",

@@ -15,8 +15,8 @@ use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key_range::IdbKeyRange;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::request::{
-    IdbOpenDBRequest, IdbRequest, IdbRequestBase, RequestSourceObject, database_value,
-    request_value, transaction_value,
+    IdbOpenDBRequest, IdbRequest, RequestSourceObject, database_value, request_value,
+    transaction_value,
 };
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::indexeddb::version_change_event::IdbVersionChangeEvent;
@@ -75,31 +75,29 @@ fn parse_string_or_sequence(
     Ok(values)
 }
 
-fn request_base(
+fn request_from_receiver(
     this: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<IdbRequestBase, Types> {
+) -> Completion<IdbRequest, Types> {
     let object = Types::value_as_object(this)
         .ok_or_else(|| ec.new_type_error("receiver is not an object"))?;
     ec.with_object_any(&object)
         .and_then(|data| {
-            data.downcast_ref::<IdbRequest>()
-                .map(|request| request.base.clone())
-                .or_else(|| {
-                    data.downcast_ref::<IdbOpenDBRequest>()
-                        .map(|request| request.request.base.clone())
-                })
+            data.downcast_ref::<IdbRequest>().cloned().or_else(|| {
+                data.downcast_ref::<IdbOpenDBRequest>()
+                    .map(|request| request.request.clone())
+            })
         })
         .ok_or_else(|| ec.new_type_error("receiver is not an IDBRequest"))
 }
 
-fn with_request_base<R>(
+fn with_request<R>(
     this: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-    f: impl FnOnce(&IdbRequestBase, &mut dyn ExecutionContext<Types>) -> Completion<R, Types>,
+    f: impl FnOnce(&IdbRequest, &mut dyn ExecutionContext<Types>) -> Completion<R, Types>,
 ) -> Completion<R, Types> {
-    let base = request_base(this, ec)?;
-    f(&base, ec)
+    let request = request_from_receiver(this, ec)?;
+    f(&request, ec)
 }
 
 fn convert_dictionary(
@@ -305,21 +303,21 @@ fn resolve_source_object(
     source: Option<RequestSourceObject>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    match source {
+    match &source {
         None => Ok(ec.value_null()),
         Some(RequestSourceObject::ObjectStore(store)) => store.object_value(ec),
         Some(RequestSourceObject::Index(index)) => index.object_value(ec),
+        Some(RequestSourceObject::Cursor(cursor)) => cursor.object_value(ec),
     }
 }
 
 fn resolve_cursor_source(
-    source: Option<CursorSourceObject>,
+    source: CursorSourceObject,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    match source {
-        None => Ok(ec.value_null()),
-        Some(CursorSourceObject::ObjectStore(store)) => store.object_value(ec),
-        Some(CursorSourceObject::Index(index)) => index.object_value(ec),
+    match &source {
+        CursorSourceObject::ObjectStore(store) => store.object_value(ec),
+        CursorSourceObject::Index(index) => index.object_value(ec),
     }
 }
 
@@ -352,7 +350,7 @@ fn open(
         _ => None,
     };
     let request = factory.open(name, version, ec)?;
-    request_value(&request.request.base, ec)
+    request_value(&request.request, ec)
 }
 
 fn delete_database(
@@ -364,7 +362,7 @@ fn delete_database(
     let undefined = ec.value_undefined();
     let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
     let request = factory.delete_database(name, ec)?;
-    request_value(&request.request.base, ec)
+    request_value(&request.request, ec)
 }
 
 fn cmp(
@@ -423,7 +421,7 @@ fn get_result(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| base.result(ec))
+    with_request(this, ec, |request, ec| request.result(ec))
 }
 
 fn get_error(
@@ -431,7 +429,7 @@ fn get_error(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| match base.error(ec)? {
+    with_request(this, ec, |request, ec| match request.error(ec)? {
         Some(error) => Ok(dom_exception_named_value(&error.name, &error.message, ec)),
         None => Ok(ec.value_null()),
     })
@@ -442,8 +440,8 @@ fn get_source(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| {
-        let source = base.source(ec)?;
+    with_request(this, ec, |request, ec| {
+        let source = request.source(ec)?;
         resolve_source_object(source, ec)
     })
 }
@@ -453,7 +451,7 @@ fn get_transaction(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| match base.transaction(ec)? {
+    with_request(this, ec, |request, ec| match request.transaction(ec)? {
         Some(transaction) => transaction_value(&transaction, ec),
         None => Ok(ec.value_null()),
     })
@@ -464,8 +462,8 @@ fn get_ready_state(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_request_base(this, ec, |base, ec| {
-        Ok(ec.value_from_string(ec.js_string_from_str(base.ready_state())))
+    with_request(this, ec, |request, ec| {
+        Ok(ec.value_from_string(ec.js_string_from_str(request.ready_state())))
     })
 }
 
@@ -1171,7 +1169,7 @@ fn get_cursor_source(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    let source = cursor.source(ec)?;
+    let source = cursor.source(ec);
     resolve_cursor_source(source, ec)
 }
 
@@ -1208,10 +1206,8 @@ fn get_cursor_request(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    match cursor.request(ec)? {
-        Some(base) => request_value(&base, ec),
-        None => Ok(ec.value_null()),
-    }
+    let request = cursor.request(ec);
+    request_value(&request, ec)
 }
 
 fn get_cursor_value(

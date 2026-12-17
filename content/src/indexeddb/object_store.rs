@@ -18,7 +18,7 @@ use crate::indexeddb::realm::{
     log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::request::{
-    IdbRequest, RequestSource, RetrieveMultipleItemsSource, asynchronously_execute_request,
+    IdbRequest, RequestSourceObject, RetrieveMultipleItemsSource, asynchronously_execute_request,
     create_a_request_to_retrieve_multiple_items, request_value, transaction_value,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
@@ -216,7 +216,7 @@ impl IdbObjectStore {
     ) -> Completion<JsValue, Types> {
         // The put(value, key) method steps are to return the result of running add or put with this, value, key and the no-overwrite flag false.
         let request = self.add_or_put(value, key, false, ec)?;
-        request_value(&request.base, ec)
+        request_value(&request, ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-add>
@@ -228,7 +228,7 @@ impl IdbObjectStore {
     ) -> Completion<JsValue, Types> {
         // The add(value, key) method steps are to return the result of running add or put with this, value, key and the no-overwrite flag true.
         let request = self.add_or_put(value, key, true, ec)?;
-        request_value(&request.base, ec)
+        request_value(&request, ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#add-or-put>
@@ -334,7 +334,7 @@ impl IdbObjectStore {
                 IdbSource::ObjectStore {
                     store: self.name.clone(),
                 },
-                RequestSource::ObjectStore(self.name.clone()),
+                Some(RequestSourceObject::ObjectStore(self.clone())),
                 operation,
                 None,
                 ec,
@@ -362,12 +362,12 @@ impl IdbObjectStore {
             let request = asynchronously_execute_request(
                 &transaction,
                 source.clone(),
-                request_source_from_idb_source(&source),
+                Some(RequestSourceObject::ObjectStore(self.clone())),
                 operation,
                 None,
                 ec,
             )?;
-            request_value(&request.base, ec)
+            request_value(&request, ec)
         })
     }
 
@@ -743,6 +743,7 @@ impl IdbObjectStore {
             // Step 13: Return a new index handle associated with index and this.
             let index = IdbIndex::new(
                 transaction.clone(),
+                self.clone(),
                 self.name.clone(),
                 name.clone(),
                 key_path.clone(),
@@ -941,13 +942,5 @@ impl IdbObjectStore {
             // Step 6: Return an index handle associated with index and this.
             index.object_value(ec)
         })
-    }
-}
-
-/// Converts a wire source to the request's captured source field.
-fn request_source_from_idb_source(source: &IdbSource) -> RequestSource {
-    match source {
-        IdbSource::ObjectStore { store } => RequestSource::ObjectStore(store.clone()),
-        IdbSource::Index { store, index } => RequestSource::Index(store.clone(), index.clone()),
     }
 }

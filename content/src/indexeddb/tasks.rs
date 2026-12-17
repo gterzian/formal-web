@@ -7,19 +7,19 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 use uuid::Uuid;
 
 use crate::html::event_loop::{Task, TaskQueue};
-use crate::indexeddb::cursor::{IdbCursor, IdbCursorWithValue};
+use crate::indexeddb::cursor::{CursorSourceObject, IdbCursor, IdbCursorWithValue};
 use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::events::{
-    HandlerCompletion, dispatch_event_at_target, dispatch_event_at_target_with_parents,
-    event_parents_for_request, event_parents_for_transaction, fire_a_version_change_event,
+    dispatch_event_at_target, dispatch_event_at_target_with_parents, event_parents_for_request,
+    event_parents_for_transaction, fire_a_version_change_event,
 };
 use crate::indexeddb::factory::IdbScriptObject;
 use crate::indexeddb::key::{convert_key_to_value, serialized_record_to_js_value};
 use crate::indexeddb::realm::{
     log_trace, realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id,
-    with_existing_idb_factory, with_idb_factory,
+    with_idb_factory,
 };
-use crate::indexeddb::request::database_value;
+use crate::indexeddb::request::{RequestSourceObject, database_value};
 use crate::indexeddb::transaction::{
     IdbTransaction, TransactionState, automatically_commit_transactions,
     cleanup_indexed_database_transactions,
@@ -29,7 +29,7 @@ use crate::webidl::dom_exception::dom_exception_named_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
 
-/// Run the cleanup and automatic commit checks at a task boundary.
+/// Runs step 5 of <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint> and the automatic commit check of <https://w3c.github.io/IndexedDB/#transaction-lifecycle>.
 pub(crate) fn cleanup_indexed_db_transactions(ec: &mut dyn ExecutionContext<Types>) {
     cleanup_indexed_database_transactions(ec);
     automatically_commit_transactions(ec);
@@ -54,13 +54,13 @@ pub(crate) fn handle_indexed_db_task(
     match &task {
         IdbTask::RequestSuccess { request, .. } | IdbTask::RequestError { request, .. } => {
             let runs = with_idb_factory(ec, |factory, ec| {
-                let Some(base) = factory.find_request_base(*request, ec) else {
+                let Some(request) = factory.find_request(*request, ec) else {
                     return Ok(false);
                 };
-                if base.done.get() {
+                if request.done.get() {
                     return Ok(false);
                 }
-                let Some(transaction) = base.transaction_object(factory, ec) else {
+                let Some(transaction) = request.transaction_object(factory, ec) else {
                     return Ok(true);
                 };
                 Ok(transaction.state.get() != TransactionState::Finished)
@@ -73,8 +73,8 @@ pub(crate) fn handle_indexed_db_task(
         IdbTask::AbortRequest { request } => {
             let runs = with_idb_factory(ec, |factory, ec| {
                 Ok(factory
-                    .find_request_base(*request, ec)
-                    .is_some_and(|base| !base.done.get()))
+                    .find_request(*request, ec)
+                    .is_some_and(|request| !request.done.get()))
             })
             .unwrap_or(false);
             if !runs {
@@ -151,14 +151,9 @@ pub(crate) fn handle_indexed_db_task(
     }
 }
 
-/// Captures the post-event steps to run after the event handler's microtask checkpoint.
-fn mark_pending_handler(completion: HandlerCompletion, ec: &mut dyn ExecutionContext<Types>) {
-    if let Err(error) = with_idb_factory(ec, |factory, _ec| {
-        *factory.pending_handler_completion.borrow_mut() = Some(completion);
-        Ok(())
-    }) {
-        ec.report_exception(error);
-    }
+fn log_return_from_handler(ec: &mut dyn ExecutionContext<Types>) {
+    let environment = trace_environment_id(ec);
+    log_trace(ec, "ReturnFromHandler", vec![environment]);
 }
 
 /// Runs the queued error steps of step 5.3.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>.
@@ -167,27 +162,27 @@ fn handle_open_error(
     error: IdbError,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let base = with_idb_factory(ec, |factory, ec| {
+    let request = with_idb_factory(ec, |factory, ec| {
         factory
             .find_open_request(open_request, ec)
-            .map(|request| request.request.base)
+            .map(|request| request.request.clone())
             .ok_or_else(|| ec.new_type_error("missing open request"))
     })?;
     // Step 5.3.1.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Set request’s result to undefined.
     // Note: deleteDatabase step 4.3.1 shares this continuation and does not set result.
     let undefined = ec.value_undefined();
-    base.result.set(undefined, ec);
+    request.result.set(undefined, ec);
     // Step 5.3.1.2 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Set request’s error to result.
-    *base.error.borrow_mut() = Some(error);
+    *request.error.borrow_mut() = Some(error);
     // Step 5.3.1.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Set request’s done flag to true.
-    base.done.set(true);
+    request.done.set(true);
     // Step 5.3.1.4 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
-    dispatch_event_at_target(ec, &base.event_target, "error", true, true, &[])?;
+    dispatch_event_at_target(ec, &request.event_target, "error", true, true, &[])?;
+    log_return_from_handler(ec);
     with_idb_factory(ec, |factory, ec| {
         factory.remove_open_request(open_request, ec);
         Ok(())
     })?;
-    mark_pending_handler(HandlerCompletion::Other, ec);
     Ok(())
 }
 
@@ -198,12 +193,12 @@ fn handle_open_success(
     description: IdbDatabaseDescription,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let request = with_idb_factory(ec, |factory, ec| {
+    let open_request_object = with_idb_factory(ec, |factory, ec| {
         factory
             .find_open_request(open_request, ec)
             .ok_or_else(|| ec.new_type_error("missing open request"))
     })?;
-    let base = request.request.base;
+    let request = open_request_object.request.clone();
     let database = with_idb_factory(ec, |factory, ec| {
         if let Some(existing) = factory.find_database(connection, ec) {
             *existing.description.borrow_mut() = description.clone();
@@ -211,7 +206,7 @@ fn handle_open_success(
         } else {
             IdbDatabase::create(
                 connection,
-                request.database_name,
+                open_request_object.database_name.clone(),
                 description.clone(),
                 factory,
                 ec,
@@ -220,17 +215,17 @@ fn handle_open_success(
     })?;
     let database_value = database_value(&database, ec)?;
     // Step 5.3.2.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Set request’s result to result.
-    base.result.set(database_value, ec);
+    request.result.set(database_value, ec);
     // Step 5.3.2.2 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Set request’s done flag to true.
-    base.done.set(true);
-    base.transaction.set(0);
+    request.done.set(true);
+    request.transaction.set(0);
     // Step 5.3.2.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Fire an event named success at request.
-    dispatch_event_at_target(ec, &base.event_target, "success", false, false, &[])?;
+    dispatch_event_at_target(ec, &request.event_target, "success", false, false, &[])?;
+    log_return_from_handler(ec);
     with_idb_factory(ec, |factory, ec| {
         factory.remove_open_request(open_request, ec);
         Ok(())
     })?;
-    mark_pending_handler(HandlerCompletion::Other, ec);
     Ok(())
 }
 
@@ -243,12 +238,12 @@ fn handle_upgrade_needed(
     description: IdbDatabaseDescription,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let request = with_idb_factory(ec, |factory, ec| {
+    let open_request_object = with_idb_factory(ec, |factory, ec| {
         factory
             .find_open_request(open_request, ec)
             .ok_or_else(|| ec.new_type_error("missing open request"))
     })?;
-    let base = request.request.base;
+    let request = open_request_object.request.clone();
     let database = with_idb_factory(ec, |factory, ec| {
         let old_description = IdbDatabaseDescription {
             version: old_version,
@@ -260,7 +255,7 @@ fn handle_upgrade_needed(
         } else {
             IdbDatabase::create(
                 connection,
-                request.database_name,
+                open_request_object.database_name.clone(),
                 description.clone(),
                 factory,
                 ec,
@@ -284,33 +279,33 @@ fn handle_upgrade_needed(
             ec,
         );
         let transaction = IdbTransaction::create(transaction, factory, ec)?;
-        base.transaction_object.set(Some(transaction), ec);
+        request.transaction_object.set(Some(transaction), ec);
         Ok(database)
     })?;
-    base.upgraded.set(true);
+    request.upgraded.set(true);
     let database_value = database_value(&database, ec)?;
     // Step 10.1 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set request’s result to connection.
-    base.result.set(database_value, ec);
+    request.result.set(database_value, ec);
     // Step 10.2 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set request’s transaction to transaction.
-    base.transaction.set(transaction_id);
+    request.transaction.set(transaction_id);
     // Step 10.3 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set request’s done flag to true.
-    base.done.set(true);
+    request.done.set(true);
     // Step 10.5 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Let didThrow be the result of firing a version change event named upgradeneeded at request with old version and version.
     let outcome = fire_a_version_change_event(
         "upgradeneeded",
-        &base.event_target,
+        &request.event_target,
         &[],
         old_version,
         Some(description.version),
         ec,
     )?;
-    mark_pending_handler(
-        HandlerCompletion::UpgradeNeeded {
-            transaction: transaction_id,
-            threw: outcome.threw,
-        },
-        ec,
-    );
+    log_return_from_handler(ec);
+    with_idb_factory(ec, |factory, ec| {
+        let Some(transaction) = factory.find_transaction(transaction_id, ec) else {
+            return Ok(());
+        };
+        finish_request_success_handler(&transaction, outcome.threw, true, ec)
+    })?;
     Ok(())
 }
 
@@ -337,15 +332,8 @@ fn handle_version_change(
             new_version,
             ec,
         )?;
-        mark_pending_handler(
-            HandlerCompletion::VersionChange {
-                open_request,
-                open_request_factory,
-                connection,
-            },
-            ec,
-        );
-        return Ok(());
+        log_return_from_handler(ec);
+        return send_version_change_dispatched(ec, open_request, open_request_factory, connection);
     }
     // Note: the connection closed before the event was fired, so the event is skipped and the wait ends without a handler return.
     send_version_change_dispatched(ec, open_request, open_request_factory, connection)
@@ -376,23 +364,23 @@ fn handle_blocked(
     new_version: Option<u64>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let base = with_idb_factory(ec, |factory, ec| {
+    let request = with_idb_factory(ec, |factory, ec| {
         Ok(factory
             .find_open_request(open_request, ec)
-            .map(|request| request.request.base))
+            .map(|request| request.request.clone()))
     })?;
-    if let Some(base) = base {
+    if let Some(request) = request {
         // Step 10.4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If any of the connections in openConnections are still not closed, queue a database task to fire a version change event named blocked at request with db’s version and version.
         // Step 8 of <https://w3c.github.io/IndexedDB/#delete-a-database>: If any of the connections in openConnections are still not closed, queue a database task to fire a version change event named blocked at request with db’s version and null.
         fire_a_version_change_event(
             "blocked",
-            &base.event_target,
+            &request.event_target,
             &[],
             old_version,
             new_version,
             ec,
         )?;
-        mark_pending_handler(HandlerCompletion::Other, ec);
+        log_return_from_handler(ec);
     }
     Ok(())
 }
@@ -403,45 +391,45 @@ fn handle_delete_success(
     old_version: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let base = with_idb_factory(ec, |factory, ec| {
+    let request = with_idb_factory(ec, |factory, ec| {
         Ok(factory
             .find_open_request(open_request, ec)
-            .map(|request| request.request.base))
+            .map(|request| request.request.clone()))
     })?;
-    if let Some(base) = base {
+    if let Some(request) = request {
         // Step 4.3.2 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase>: Otherwise, set request’s result to undefined, set request’s done flag to true, and fire a version change event named success at request with result and null.
-        base.done.set(true);
+        request.done.set(true);
         let undefined = ec.value_undefined();
-        base.result.set(undefined, ec);
-        fire_a_version_change_event("success", &base.event_target, &[], old_version, None, ec)?;
+        request.result.set(undefined, ec);
+        fire_a_version_change_event("success", &request.event_target, &[], old_version, None, ec)?;
+        log_return_from_handler(ec);
         with_idb_factory(ec, |factory, ec| {
             factory.remove_open_request(open_request, ec);
             Ok(())
         })?;
-        mark_pending_handler(HandlerCompletion::Other, ec);
     }
     Ok(())
 }
 
 /// Runs the queued success steps of step 5.6 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>.
 fn handle_request_success(
-    request: u64,
+    request_id: u64,
     result: IdbRequestResult,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let (base, transaction, parents) = with_idb_factory(ec, |factory, ec| {
-        let base = factory
-            .find_request_base(request, ec)
+    let (request, transaction, parents) = with_idb_factory(ec, |factory, ec| {
+        let request = factory
+            .find_request(request_id, ec)
             .ok_or_else(|| ec.new_type_error("missing request"))?;
-        let transaction = if base.transaction.get() == 0 {
+        let transaction = if request.transaction.get() == 0 {
             None
         } else {
-            base.transaction_object(factory, ec)
+            request.transaction_object(factory, ec)
         };
-        let parents = event_parents_for_request(factory, &base, ec);
-        Ok((base, transaction, parents))
+        let parents = event_parents_for_request(factory, &request, ec);
+        Ok((request, transaction, parents))
     })?;
-    if base.done.get() {
+    if request.done.get() {
         return Ok(());
     }
     if let Some(transaction) = transaction.as_ref() {
@@ -450,11 +438,11 @@ fn handle_request_success(
         }
         // Step 5.6.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Remove request from transaction’s request list.
         let list = transaction.request_list.borrow().clone();
-        if list.contains(&request) {
+        if list.contains(&request_id) {
             transaction
                 .request_list
                 .borrow_mut()
-                .retain(|id| *id != request);
+                .retain(|id| *id != request_id);
         }
         // Step 6 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: If transaction’s state is inactive, then set transaction’s state to active.
         // Note: Runs here as part of firing the success event the request’s done flag update precedes.
@@ -462,37 +450,32 @@ fn handle_request_success(
             transaction.state.set(TransactionState::Active);
         }
     }
-    let value = request_result_to_js(request, result, ec)?;
+    let value = request_result_to_js(request_id, result, ec)?;
     // Step 5.6.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Set request’s done flag to true.
-    base.done.set(true);
+    request.done.set(true);
     // Step 5.6.4.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Set request’s result to result.
-    base.result.set(value, ec);
+    request.result.set(value, ec);
     // Step 5.6.4.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Set request’s error to undefined.
-    *base.error.borrow_mut() = None;
+    *request.error.borrow_mut() = None;
     // Step 7 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: Dispatch event at request with legacyOutputDidListenersThrowFlag.
     let outcome = dispatch_event_at_target_with_parents(
         ec,
-        &base.event_target,
+        &request.event_target,
         &parents,
         "success",
         false,
         false,
     )?;
+    log_return_from_handler(ec);
     if let Some(transaction) = transaction {
-        mark_pending_handler(
-            HandlerCompletion::RequestSuccess {
-                transaction: transaction.id,
-                threw: outcome.threw,
-            },
-            ec,
-        );
+        finish_request_success_handler(&transaction, outcome.threw, false, ec)?;
     }
     Ok(())
 }
 
 /// Converts a stored operation result to the JS value assigned to a request result; the cursor branch runs the remaining steps of <https://w3c.github.io/IndexedDB/#iterate-a-cursor>.
 fn request_result_to_js(
-    request: u64,
+    request_id: u64,
     result: IdbRequestResult,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
@@ -536,7 +519,7 @@ fn request_result_to_js(
         IdbRequestResult::Count(count) => Ok(ec.value_from_number(count as f64)),
         IdbRequestResult::Cursor(data) => {
             let existing =
-                with_idb_factory(ec, |factory, ec| Ok(factory.find_cursor(request, ec)))?;
+                with_idb_factory(ec, |factory, ec| Ok(factory.find_cursor(request_id, ec)))?;
             if let Some(cursor) = existing {
                 // Step 9.2 of <https://w3c.github.io/IndexedDB/#iterate-a-cursor>: If found record is not defined, then:
                 // Step 10 of <https://w3c.github.io/IndexedDB/#iterate-a-cursor>: Set cursor’s position to position.
@@ -572,19 +555,37 @@ fn request_result_to_js(
             let Some(data) = data else {
                 return Ok(ec.value_null());
             };
-            let (base, source, transaction) = with_idb_factory(ec, |factory, ec| {
-                let base = factory
-                    .find_request_base(request, ec)
-                    .ok_or_else(|| ec.new_type_error("missing cursor request"))?;
-                let source = base.source.borrow().clone();
-                let transaction = base.transaction_object(factory, ec).ok_or_else(|| {
-                    dom_exception_named_value("InvalidStateError", "missing transaction", ec)
+            let (request, source_idb, source_handle, transaction) =
+                with_idb_factory(ec, |factory, ec| {
+                    let request = factory
+                        .find_request(request_id, ec)
+                        .ok_or_else(|| ec.new_type_error("missing cursor request"))?;
+                    let transaction = request.transaction_object(factory, ec).ok_or_else(|| {
+                        dom_exception_named_value("InvalidStateError", "missing transaction", ec)
+                    })?;
+                    let source_object = request.source.get(ec);
+                    let (source_idb, source_handle) = match &source_object {
+                        Some(RequestSourceObject::ObjectStore(store)) => (
+                            IdbSource::ObjectStore {
+                                store: store.name().clone(),
+                            },
+                            CursorSourceObject::ObjectStore(store.clone()),
+                        ),
+                        Some(RequestSourceObject::Index(index)) => (
+                            IdbSource::Index {
+                                store: index.store.clone(),
+                                index: index.name.clone(),
+                            },
+                            CursorSourceObject::Index(index.clone()),
+                        ),
+                        Some(RequestSourceObject::Cursor(_)) | None => {
+                            return Err(
+                                ec.new_type_error("cursor request has no store or index source")
+                            );
+                        }
+                    };
+                    Ok((request, source_idb, source_handle, transaction))
                 })?;
-                Ok((base, source, transaction))
-            })?;
-            let source_idb = source.to_idb_source().unwrap_or(IdbSource::ObjectStore {
-                store: IdbName::from_rust_str(""),
-            });
             let key = Some(data.key.clone());
             let primary_key = Some(data.primary_key.clone());
             let value = match &data.value {
@@ -594,10 +595,10 @@ fn request_result_to_js(
             let has_value = data.value.is_some();
             let key_only = !has_value;
             let cursor = IdbCursor::new(
-                request,
                 transaction,
-                base,
+                request,
                 source_idb,
+                source_handle,
                 data.direction,
                 key,
                 primary_key,
@@ -671,117 +672,64 @@ fn finish_request_success_handler(
     Ok(())
 }
 
-/// Runs the captured post-event steps of <https://w3c.github.io/IndexedDB/#fire-a-success-event>, <https://w3c.github.io/IndexedDB/#fire-an-error-event>, <https://w3c.github.io/IndexedDB/#upgrade-a-database>, <https://w3c.github.io/IndexedDB/#fire-a-version-change-event>, <https://w3c.github.io/IndexedDB/#commit-a-transaction>, and <https://w3c.github.io/IndexedDB/#dom-idbfactory-open> after the task's microtask checkpoint has completed.
-pub(crate) fn finish_indexed_db_event_handler(ec: &mut dyn ExecutionContext<Types>) {
-    let completion = match with_existing_idb_factory(ec, |factory, _ec| {
-        let completion = factory.pending_handler_completion.borrow_mut().take();
-        Ok(completion)
-    }) {
-        Ok(Some(completion)) => completion,
-        Ok(None) | Err(_) => return,
-    };
-    let Some(completion) = completion else {
-        return;
-    };
-    let environment = trace_environment_id(ec);
-    log_trace(ec, "ReturnFromHandler", vec![environment]);
-    let result = match completion {
-        HandlerCompletion::RequestSuccess { transaction, threw } => {
-            with_idb_factory(ec, |factory, ec| {
-                let Some(transaction) = factory.find_transaction(transaction, ec) else {
-                    return Ok(());
-                };
-                finish_request_success_handler(&transaction, threw, false, ec)
-            })
-        }
-        HandlerCompletion::RequestError {
-            transaction,
-            error,
-            canceled,
-            threw,
-        } => with_idb_factory(ec, |factory, ec| {
-            let Some(transaction) = factory.find_transaction(transaction, ec) else {
-                return Ok(());
-            };
-            if transaction.state.get() == TransactionState::Active {
-                // Step 8.1 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: Set transaction’s state to inactive.
-                transaction.state.set(TransactionState::Inactive);
-                // Step 8.2 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If legacyOutputDidListenersThrowFlag is true, then run abort a transaction with transaction and a newly created "AbortError" DOMException and terminate these steps.
-                if threw {
-                    return transaction.abort_a_transaction(
-                        Some(IdbError::new(
-                            "AbortError",
-                            "an event handler threw an exception",
-                        )),
-                        ec,
-                    );
-                }
-                // Step 8.3 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If event’s canceled flag is false, then run abort a transaction using transaction and request’s error, and terminate these steps.
-                if !canceled {
-                    return transaction.abort_a_transaction(Some(error), ec);
-                }
-                // Step 8.4 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s request list is empty, then run commit a transaction with transaction.
-                if transaction.request_list.borrow().is_empty() {
-                    let info = realm_idb_info(ec)?;
-                    transaction.state.set(TransactionState::Committing);
-                    return send_indexeddb_request(
-                        ec,
-                        NetworkIndexedDbRequest::CommitTransaction {
-                            reply: info.reply,
-                            transaction: transaction.id,
-                        },
-                    );
-                }
-            }
-            Ok(())
-        }),
-        HandlerCompletion::UpgradeNeeded { transaction, threw } => {
-            with_idb_factory(ec, |factory, ec| {
-                let Some(transaction) = factory.find_transaction(transaction, ec) else {
-                    return Ok(());
-                };
-                finish_request_success_handler(&transaction, threw, true, ec)
-            })
-        }
-        HandlerCompletion::VersionChange {
-            open_request,
-            open_request_factory,
-            connection,
-        } => send_version_change_dispatched(ec, open_request, open_request_factory, connection),
-        HandlerCompletion::TransactionComplete { transaction } => (|| {
-            let info = realm_idb_info(ec)?;
-            send_indexeddb_request(
+/// Runs step 8 of <https://w3c.github.io/IndexedDB/#fire-an-error-event> after the event handler returns.
+fn finish_request_error_handler(
+    transaction: &IdbTransaction,
+    error: IdbError,
+    canceled: bool,
+    threw: bool,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    if transaction.state.get() == TransactionState::Active {
+        // Step 8.1 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: Set transaction’s state to inactive.
+        transaction.state.set(TransactionState::Inactive);
+        // Step 8.2 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If legacyOutputDidListenersThrowFlag is true, then run abort a transaction with transaction and a newly created "AbortError" DOMException and terminate these steps.
+        if threw {
+            return transaction.abort_a_transaction(
+                Some(IdbError::new(
+                    "AbortError",
+                    "an event handler threw an exception",
+                )),
                 ec,
-                NetworkIndexedDbRequest::TransactionCommitted {
+            );
+        }
+        // Step 8.3 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If event’s canceled flag is false, then run abort a transaction using transaction and request’s error, and terminate these steps.
+        if !canceled {
+            return transaction.abort_a_transaction(Some(error), ec);
+        }
+        // Step 8.4 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s request list is empty, then run commit a transaction with transaction.
+        if transaction.request_list.borrow().is_empty() {
+            let info = realm_idb_info(ec)?;
+            transaction.state.set(TransactionState::Committing);
+            return send_indexeddb_request(
+                ec,
+                NetworkIndexedDbRequest::CommitTransaction {
                     reply: info.reply,
-                    transaction,
+                    transaction: transaction.id,
                 },
-            )
-        })(),
-        HandlerCompletion::Other => Ok(()),
-    };
-    if let Err(error) = result {
-        ec.report_exception(error);
+            );
+        }
     }
+    Ok(())
 }
 
 /// Runs the queued error steps of step 5.6 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>.
 fn handle_request_error(
-    request: u64,
+    request_id: u64,
     error: IdbError,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let (base, transaction, parents) = with_idb_factory(ec, |factory, ec| {
-        let base = factory
-            .find_request_base(request, ec)
+    let (request, transaction, parents) = with_idb_factory(ec, |factory, ec| {
+        let request = factory
+            .find_request(request_id, ec)
             .ok_or_else(|| ec.new_type_error("missing request"))?;
-        let transaction = if base.transaction.get() == 0 {
+        let transaction = if request.transaction.get() == 0 {
             None
         } else {
-            base.transaction_object(factory, ec)
+            request.transaction_object(factory, ec)
         };
-        let parents = event_parents_for_request(factory, &base, ec);
-        Ok((base, transaction, parents))
+        let parents = event_parents_for_request(factory, &request, ec);
+        Ok((request, transaction, parents))
     })?;
     if let Some(transaction) = transaction.as_ref() {
         if transaction.state.get() == TransactionState::Finished {
@@ -791,67 +739,67 @@ fn handle_request_error(
         transaction
             .request_list
             .borrow_mut()
-            .retain(|id| *id != request);
+            .retain(|id| *id != request_id);
         // Step 6 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s state is inactive, then set transaction’s state to active.
         if transaction.state.get() == TransactionState::Inactive {
             transaction.state.set(TransactionState::Active);
         }
     }
     // Step 5.6.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Set request’s done flag to true.
-    base.done.set(true);
+    request.done.set(true);
     // Step 5.6.3.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Set request’s result to undefined.
     let undefined = ec.value_undefined();
-    base.result.set(undefined, ec);
+    request.result.set(undefined, ec);
     // Step 5.6.3.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Set request’s error to result.
-    *base.error.borrow_mut() = Some(error.clone());
+    *request.error.borrow_mut() = Some(error.clone());
     // Step 5.6.3.3 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Fire an error event at request.
     let outcome = dispatch_event_at_target_with_parents(
         ec,
-        &base.event_target,
+        &request.event_target,
         &parents,
         "error",
         true,
         true,
     )?;
+    log_return_from_handler(ec);
     if let Some(transaction) = transaction {
-        mark_pending_handler(
-            HandlerCompletion::RequestError {
-                transaction: transaction.id,
-                error,
-                canceled: outcome.canceled,
-                threw: outcome.threw,
-            },
-            ec,
-        );
+        finish_request_error_handler(&transaction, error, outcome.canceled, outcome.threw, ec)?;
     }
     Ok(())
 }
 
 /// Runs the queued request error steps of step 6 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>.
 fn handle_abort_request(
-    request: u64,
+    request_id: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let (base, parents) = with_idb_factory(ec, |factory, ec| {
-        let base = factory
-            .find_request_base(request, ec)
+    let (request, parents) = with_idb_factory(ec, |factory, ec| {
+        let request = factory
+            .find_request(request_id, ec)
             .ok_or_else(|| ec.new_type_error("missing request"))?;
-        let parents = event_parents_for_request(factory, &base, ec);
-        Ok((base, parents))
+        let parents = event_parents_for_request(factory, &request, ec);
+        Ok((request, parents))
     })?;
-    if base.done.get() {
+    if request.done.get() {
         return Ok(());
     }
     // Step 6.1 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s done flag to true.
-    base.done.set(true);
+    request.done.set(true);
     // Step 6.2 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s result to undefined.
     let undefined = ec.value_undefined();
-    base.result.set(undefined, ec);
+    request.result.set(undefined, ec);
     // Step 6.3 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s error to a newly created "AbortError" DOMException.
-    *base.error.borrow_mut() = Some(IdbError::new("AbortError", "the transaction was aborted"));
+    *request.error.borrow_mut() = Some(IdbError::new("AbortError", "the transaction was aborted"));
     // Step 6.4 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
-    dispatch_event_at_target_with_parents(ec, &base.event_target, &parents, "error", true, true)?;
-    mark_pending_handler(HandlerCompletion::Other, ec);
+    dispatch_event_at_target_with_parents(
+        ec,
+        &request.event_target,
+        &parents,
+        "error",
+        true,
+        true,
+    )?;
+    log_return_from_handler(ec);
     Ok(())
 }
 
@@ -929,20 +877,20 @@ fn handle_transaction_aborted(
     // Step 7.3 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: If transaction is an upgrade transaction, then:
     if transaction.mode == IdbTransactionMode::Versionchange {
         with_idb_factory(ec, |factory, ec| {
-            for request in factory.all_open_requests(ec) {
-                let base = request.request.base;
-                if base.transaction.get() == transaction_id {
+            for open_request in factory.all_open_requests(ec) {
+                let request = open_request.request.clone();
+                if request.transaction.get() == transaction_id {
                     // Step 7.3.1 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Let request be the open request associated with transaction.
                     // Step 7.3.2 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s transaction to null.
-                    base.transaction.set(0);
-                    base.transaction_object.set(None, ec);
+                    request.transaction.set(0);
+                    request.transaction_object.set(None, ec);
                     // Step 7.3.3 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s result to undefined.
                     let undefined = ec.value_undefined();
-                    base.result.set(undefined, ec);
+                    request.result.set(undefined, ec);
                     // Step 7.3.4 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s processed flag to false.
                     // Note: the processed flag lives in the network process; the open error task that follows leaves the request pending until it sets done true.
                     // Step 7.3.5 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s done flag to false.
-                    base.done.set(false);
+                    request.done.set(false);
                 }
             }
             factory.prune_transaction(transaction_id, ec);
@@ -953,7 +901,7 @@ fn handle_transaction_aborted(
         factory.prune_transaction(transaction_id, ec);
         Ok(())
     })?;
-    mark_pending_handler(HandlerCompletion::Other, ec);
+    log_return_from_handler(ec);
     Ok(())
 }
 
@@ -998,21 +946,25 @@ fn handle_transaction_complete(
     )?;
     // Step 2.5.4 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: If transaction is an upgrade transaction, then let request be the request associated with transaction and set request’s transaction to null.
     with_idb_factory(ec, |factory, ec| {
-        for request in factory.all_open_requests(ec) {
-            if request.request.base.transaction.get() == transaction_id {
-                request.request.base.transaction.set(0);
-                request.request.base.transaction_object.set(None, ec);
+        for open_request in factory.all_open_requests(ec) {
+            let request = open_request.request.clone();
+            if request.transaction.get() == transaction_id {
+                request.transaction.set(0);
+                request.transaction_object.set(None, ec);
             }
         }
         factory.prune_transaction(transaction_id, ec);
         Ok(())
     })?;
-    mark_pending_handler(
-        HandlerCompletion::TransactionComplete {
+    log_return_from_handler(ec);
+    let info = realm_idb_info(ec)?;
+    send_indexeddb_request(
+        ec,
+        NetworkIndexedDbRequest::TransactionCommitted {
+            reply: info.reply,
             transaction: transaction_id,
         },
-        ec,
-    );
+    )?;
     Ok(())
 }
 
@@ -1025,7 +977,7 @@ fn handle_close_event(
     if let Some(database) = database {
         // Step 4 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>: If the forced flag is true, then fire an event named close at connection.
         dispatch_event_at_target(ec, &database.event_target, "close", false, false, &[])?;
-        mark_pending_handler(HandlerCompletion::Other, ec);
+        log_return_from_handler(ec);
     }
     Ok(())
 }
@@ -1069,6 +1021,6 @@ fn handle_settle_databases(
             resolvers.reject(value, ec)?;
         }
     }
-    mark_pending_handler(HandlerCompletion::Other, ec);
+    log_return_from_handler(ec);
     Ok(())
 }

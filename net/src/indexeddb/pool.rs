@@ -304,25 +304,38 @@ fn execute_job(job: DatabaseJob) -> JobCompletion {
             cursor,
         } => {
             let savepoint = format!("idb_request_{}", request.local);
-            if let Err(error) = connection.execute_batch(&format!("SAVEPOINT {savepoint}")) {
-                log::error!("failed to create savepoint: {error}");
-            }
             let result =
-                operations::execute_operation(&connection, &source, &operation, cursor.as_deref());
-            match &result {
-                Ok(_) => {
-                    if let Err(error) = connection.execute_batch(&format!("RELEASE {savepoint}")) {
-                        log::error!("failed to release savepoint: {error}");
+                if let Err(error) = connection.execute_batch(&format!("SAVEPOINT {savepoint}")) {
+                    log::error!("failed to create savepoint: {error}");
+                    Err(IdbError::new(
+                        "UnknownError",
+                        "the request could not be started",
+                    ))
+                } else {
+                    let result = operations::execute_operation(
+                        &connection,
+                        &source,
+                        &operation,
+                        cursor.as_deref(),
+                    );
+                    match &result {
+                        Ok(_) => {
+                            if let Err(error) =
+                                connection.execute_batch(&format!("RELEASE {savepoint}"))
+                            {
+                                log::error!("failed to release savepoint: {error}");
+                            }
+                        }
+                        Err(_) => {
+                            if let Err(error) = connection.execute_batch(&format!(
+                                "ROLLBACK TO {savepoint}; RELEASE {savepoint}"
+                            )) {
+                                log::error!("failed to roll back savepoint: {error}");
+                            }
+                        }
                     }
-                }
-                Err(_) => {
-                    if let Err(error) = connection
-                        .execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"))
-                    {
-                        log::error!("failed to roll back savepoint: {error}");
-                    }
-                }
-            }
+                    result
+                };
             JobCompletion::RequestExecuted {
                 transaction,
                 request,

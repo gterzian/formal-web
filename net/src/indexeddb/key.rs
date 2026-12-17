@@ -600,10 +600,17 @@ pub(crate) fn inject_a_key_into_a_value_using_a_key_path(
 
 /// Serialize a key path for the `key_path` TEXT column.
 pub(crate) fn key_path_to_sql(key_path: &IdbKeyPath) -> Option<String> {
+    let serialize = |result: Result<String, serde_json::Error>| match result {
+        Ok(text) => Some(text),
+        Err(error) => {
+            log::error!("failed to serialize IndexedDB key path: {error}");
+            None
+        }
+    };
     match key_path {
         IdbKeyPath::Null => None,
-        IdbKeyPath::String(path) => serde_json::to_string(path).ok(),
-        IdbKeyPath::Array(parts) => serde_json::to_string(parts).ok(),
+        IdbKeyPath::String(path) => serialize(serde_json::to_string(path)),
+        IdbKeyPath::Array(parts) => serialize(serde_json::to_string(parts)),
     }
 }
 
@@ -614,12 +621,26 @@ pub(crate) fn key_path_from_sql(text: Option<String>) -> IdbKeyPath {
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::String(path)) => IdbKeyPath::String(path),
-        Ok(serde_json::Value::Array(items)) => IdbKeyPath::Array(
-            items
+        Ok(serde_json::Value::Array(items)) => {
+            let parts = items
                 .into_iter()
-                .filter_map(|item| item.as_str().map(ToOwned::to_owned))
-                .collect(),
-        ),
-        _ => IdbKeyPath::Null,
+                .filter_map(|item| match item.as_str() {
+                    Some(part) => Some(part.to_owned()),
+                    None => {
+                        log::error!("IndexedDB key path entry is not a string: {item}");
+                        None
+                    }
+                })
+                .collect();
+            IdbKeyPath::Array(parts)
+        }
+        Ok(other) => {
+            log::error!("IndexedDB key path is not a string or array: {other}");
+            IdbKeyPath::Null
+        }
+        Err(error) => {
+            log::error!("failed to parse IndexedDB key path: {error}");
+            IdbKeyPath::Null
+        }
     }
 }

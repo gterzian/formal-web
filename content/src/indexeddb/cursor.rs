@@ -16,7 +16,7 @@ use crate::indexeddb::key::{
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::with_idb_factory;
 use crate::indexeddb::request::{
-    IdbRequestBase, RequestSource, asynchronously_execute_request, request_value,
+    IdbRequest, RequestSourceObject, asynchronously_execute_request, request_value,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -26,6 +26,8 @@ use crate::webidl::dom_exception::dom_exception_named_value;
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
 
+/// The platform object an IDBCursor's source resolves to.
+#[gc_struct]
 pub(crate) enum CursorSourceObject {
     ObjectStore(IdbObjectStore),
     Index(IdbIndex),
@@ -38,8 +40,7 @@ pub(crate) struct IdbCursor {
     pub(crate) reflector: Option<JsObject>,
 
     /// The request used to open the cursor (<https://w3c.github.io/IndexedDB/#cursor-request>).
-    #[ignore_trace]
-    pub(crate) request: u64,
+    pub(crate) request: GcCell<IdbRequest>,
 
     /// <https://w3c.github.io/IndexedDB/#cursor-transaction>
     #[ignore_trace]
@@ -48,12 +49,12 @@ pub(crate) struct IdbCursor {
     /// The IDBTransaction script object this cursor belongs to.
     pub(crate) transaction_object: GcCell<IdbTransaction>,
 
-    /// The IDBRequest script object that opened this cursor (<https://w3c.github.io/IndexedDB/#cursor-request>).
-    pub(crate) request_base: GcCell<IdbRequestBase>,
-
-    /// <https://w3c.github.io/IndexedDB/#cursor-source-handle>
+    /// The source handle's object store and index names.
     #[ignore_trace]
     pub(crate) source: IdbSource,
+
+    /// <https://w3c.github.io/IndexedDB/#cursor-source-handle>
+    pub(crate) source_handle: GcCell<CursorSourceObject>,
 
     /// <https://w3c.github.io/IndexedDB/#cursor-direction>
     #[ignore_trace]
@@ -88,10 +89,10 @@ pub(crate) struct IdbCursor {
 impl IdbCursor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        request: u64,
         transaction: IdbTransaction,
-        request_base: IdbRequestBase,
+        request: IdbRequest,
         source: IdbSource,
+        source_handle: CursorSourceObject,
         direction: IdbCursorDirection,
         key: Option<IdbKey>,
         primary_key: Option<IdbKey>,
@@ -102,11 +103,11 @@ impl IdbCursor {
         let transaction_id = transaction.id;
         Self {
             reflector: None,
-            request,
             transaction: transaction_id,
             transaction_object: gc_cell_new(transaction, ec),
-            request_base: gc_cell_new(request_base, ec),
+            request: gc_cell_new(request, ec),
             source,
+            source_handle: gc_cell_new(source_handle, ec),
             direction,
             key: Rc::new(RefCell::new(key)),
             primary_key: Rc::new(RefCell::new(primary_key)),
@@ -140,24 +141,9 @@ impl IdbCursor {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-source>
-    pub(crate) fn source(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<Option<CursorSourceObject>, Types> {
+    pub(crate) fn source(&self, ec: &mut dyn ExecutionContext<Types>) -> CursorSourceObject {
         // The source getter steps are to return this’s source handle.
-        with_idb_factory(ec, |factory, ec| {
-            let transaction = self.transaction_object.get(ec);
-            match &self.source {
-                IdbSource::ObjectStore { store } => {
-                    let store = transaction.object_store_handle(store, factory, ec)?;
-                    Ok(Some(CursorSourceObject::ObjectStore(store)))
-                }
-                IdbSource::Index { store, index } => {
-                    let index = transaction.index_handle(store, index, factory, ec)?;
-                    Ok(index.map(CursorSourceObject::Index))
-                }
-            }
-        })
+        self.source_handle.get(ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-direction>
@@ -198,12 +184,9 @@ impl IdbCursor {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-request>
-    pub(crate) fn request(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<Option<IdbRequestBase>, Types> {
+    pub(crate) fn request(&self, ec: &mut dyn ExecutionContext<Types>) -> IdbRequest {
         // The request getter steps are to return this’s request.
-        Ok(Some(self.request_base.get(ec)))
+        self.request.get(ec)
     }
 
     /// Runs the transaction-active, read-only, source-deleted, got-value and key-only checks shared by the cursor methods.
@@ -293,11 +276,11 @@ impl IdbCursor {
             // Step 6: Set this’s got value flag to false.
             self.got_value.set(false);
             // Step 7: Let request be this’s request.
-            let base = self.request_base.get(ec);
+            let request = self.request.get(ec);
             // Step 8: Set request’s processed flag to false.
             // Note: the processed flag lives in the network process's pending request list; resending ExecuteRequest requeues the request as unprocessed.
             // Step 9: Set request’s done flag to false.
-            base.done.set(false);
+            request.done.set(false);
             // Step 10: Let operation be an algorithm to run iterate a cursor with the current Realm record, this, and count.
             let operation = IdbOperation::Continue {
                 count: Some(count),
@@ -308,9 +291,9 @@ impl IdbCursor {
             asynchronously_execute_request(
                 &transaction,
                 self.source.clone(),
-                RequestSource::None,
+                None,
                 operation,
-                Some(base),
+                Some(request),
                 ec,
             )?;
             Ok(())
@@ -365,11 +348,11 @@ impl IdbCursor {
             // Step 6: Set this’s got value flag to false.
             self.got_value.set(false);
             // Step 7: Let request be this’s request.
-            let base = self.request_base.get(ec);
+            let request = self.request.get(ec);
             // Step 8: Set request’s processed flag to false.
             // Note: the processed flag lives in the network process's pending request list; resending ExecuteRequest requeues the request as unprocessed.
             // Step 9: Set request’s done flag to false.
-            base.done.set(false);
+            request.done.set(false);
             // Step 10: Let operation be an algorithm to run iterate a cursor with the current Realm record, this, and key (if given).
             let operation = IdbOperation::Continue {
                 count: None,
@@ -380,9 +363,9 @@ impl IdbCursor {
             asynchronously_execute_request(
                 &transaction,
                 self.source.clone(),
-                RequestSource::None,
+                None,
                 operation,
-                Some(base),
+                Some(request),
                 ec,
             )?;
             Ok(())
@@ -517,11 +500,11 @@ impl IdbCursor {
             // Step 17: Set this’s got value flag to false.
             self.got_value.set(false);
             // Step 18: Let request be this’s request.
-            let base = self.request_base.get(ec);
+            let request = self.request.get(ec);
             // Step 19: Set request’s processed flag to false.
             // Note: the processed flag lives in the network process's pending request list; resending ExecuteRequest requeues the request as unprocessed.
             // Step 20: Set request’s done flag to false.
-            base.done.set(false);
+            request.done.set(false);
             // Step 21: Let operation be an algorithm to run iterate a cursor with the current Realm record, this, key, and primaryKey.
             let operation = IdbOperation::Continue {
                 count: None,
@@ -532,9 +515,9 @@ impl IdbCursor {
             asynchronously_execute_request(
                 &transaction,
                 self.source.clone(),
-                RequestSource::None,
+                None,
                 operation,
-                Some(base),
+                Some(request),
                 ec,
             )?;
             Ok(())
@@ -600,19 +583,19 @@ impl IdbCursor {
             }
             // Step 10: Let operation be an algorithm to run store a record into an object store with this’s effective object store, clone, this’s effective key, and false.
             let operation = IdbOperation::UpdateCursorRecord {
-                cursor_request: self.request,
+                cursor_request: self.request.get(ec).id,
                 value: serialized,
             };
             // Step 11: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
             let request = asynchronously_execute_request(
                 &transaction,
                 self.source.clone(),
-                RequestSource::None,
+                Some(RequestSourceObject::Cursor(self.clone())),
                 operation,
                 None,
                 ec,
             )?;
-            request_value(&request.base, ec)
+            request_value(&request, ec)
         })
     }
 
@@ -631,18 +614,18 @@ impl IdbCursor {
             let transaction = self.validate_access(factory, true, ec)?;
             // Step 7: Let operation be an algorithm to run delete records from an object store with this’s effective object store and this’s effective key.
             let operation = IdbOperation::DeleteCursorRecord {
-                cursor_request: self.request,
+                cursor_request: self.request.get(ec).id,
             };
             // Step 8: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
             let request = asynchronously_execute_request(
                 &transaction,
                 self.source.clone(),
-                RequestSource::None,
+                Some(RequestSourceObject::Cursor(self.clone())),
                 operation,
                 None,
                 ec,
             )?;
-            request_value(&request.base, ec)
+            request_value(&request, ec)
         })
     }
 }

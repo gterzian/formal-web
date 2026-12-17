@@ -52,10 +52,7 @@ use crate::html::{
     windowproxy::{WindowProxyBacking, same_content_process_backing},
     {MediaPipelineRegistry, NewDocumentRegistry, VideoPaintRegistry},
 };
-use crate::indexeddb::{
-    cleanup_indexed_db_transactions, finish_indexed_db_event_handler, handle_indexed_db_task,
-    queue_a_database_task,
-};
+use crate::indexeddb::{handle_indexed_db_task, queue_a_database_task};
 use crate::infra::strip_and_collapse_ascii_whitespace;
 use crate::js::Engine;
 use crate::js::downcast::{
@@ -5234,11 +5231,10 @@ impl ContentProcess {
         // Every command that is conceptually a task ends with a checkpoint;
         // commands that only queue a task run their checkpoint when that task
         // finishes.
-        if matches!(&result, Ok(true)) {
-            if let Err(error) = self.perform_microtask_checkpoint() {
-                error!("microtask checkpoint after a command failed: {error}");
-            }
-            self.finish_indexed_db_task_boundary();
+        if matches!(&result, Ok(true))
+            && let Err(error) = self.perform_microtask_checkpoint()
+        {
+            error!("microtask checkpoint after a command failed: {error}");
         }
 
         result
@@ -5358,7 +5354,6 @@ impl ContentProcess {
         // Note: Not implemented, as for step 2.5.
         // Step 2.8: "Perform a microtask checkpoint."
         self.perform_microtask_checkpoint()?;
-        self.finish_indexed_db_task_boundary();
         Ok(())
     }
 
@@ -5377,14 +5372,6 @@ impl ContentProcess {
                 ec.to_rust_string(error).unwrap_or_default()
             )
         })
-    }
-
-    fn finish_indexed_db_task_boundary(&mut self) {
-        for content_document in self.documents.values_mut() {
-            let ec = content_document.settings.ec();
-            cleanup_indexed_db_transactions(ec);
-            finish_indexed_db_event_handler(ec);
-        }
     }
 
     /// Applies the pixel dimensions the graphics process reported for a video

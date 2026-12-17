@@ -1,51 +1,13 @@
-use ipc_messages::indexeddb::IdbError;
 use js_engine::{Completion, ExecutionContext};
-use uuid::Uuid;
 
 use crate::dom::event::{Event, EventTarget};
 use crate::dom::{EventPathItem, dispatch_with_path};
 use crate::indexeddb::factory::IdbFactory;
-use crate::indexeddb::request::IdbRequestBase;
+use crate::indexeddb::request::IdbRequest;
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::indexeddb::version_change_event::IdbVersionChangeEvent;
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
-
-/// The post-event steps of an Indexed Database event, run after the
-/// microtask checkpoint that follows the event dispatch.
-#[derive(Debug, Clone)]
-pub(crate) enum HandlerCompletion {
-    /// Post-event steps 8.1-8.3 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>.
-    RequestSuccess { transaction: u64, threw: bool },
-
-    /// Post-event steps 8.1-8.4 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>.
-    RequestError {
-        transaction: u64,
-
-        error: IdbError,
-
-        canceled: bool,
-
-        threw: bool,
-    },
-
-    /// Post-event step 10.6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>.
-    UpgradeNeeded { transaction: u64, threw: bool },
-
-    /// Notification of step 10.3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> or step 7 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
-    VersionChange {
-        open_request: u64,
-
-        open_request_factory: Uuid,
-        connection: u64,
-    },
-
-    /// Continuation after step 2.5.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction> for the connection queue.
-    TransactionComplete { transaction: u64 },
-
-    /// An event with no post-event work.
-    Other,
-}
 
 /// The result of dispatching an Indexed Database event.
 #[derive(Debug, Clone, Copy)]
@@ -91,7 +53,7 @@ pub(crate) fn fire_a_version_change_event(
         .with_object_any(&object)
         .and_then(|data| data.downcast_ref::<IdbVersionChangeEvent>().cloned())
         .ok_or_else(|| ec.new_type_error("IdbVersionChangeEvent creation failed"))?;
-    let event = domain.event;
+    let event = domain.event.clone();
     // Step 6: Let legacyOutputDidListenersThrowFlag be false.
     // Step 7: Dispatch event at target with legacyOutputDidListenersThrowFlag.
     let path = event_path(target, parents);
@@ -174,17 +136,17 @@ pub(crate) fn event_parents_for_transaction(
 ) -> Vec<EventTarget> {
     factory
         .find_database(transaction.connection, ec)
-        .map(|database| vec![database.event_target])
+        .map(|database| vec![database.event_target.clone()])
         .unwrap_or_default()
 }
 
 /// Returns the `get the parent` chain of a request event (<https://w3c.github.io/IndexedDB/#request-construct>).
 pub(crate) fn event_parents_for_request(
     factory: &IdbFactory,
-    base: &IdbRequestBase,
+    request: &IdbRequest,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Vec<EventTarget> {
-    let transaction_id = base.transaction.get();
+    let transaction_id = request.transaction.get();
     if transaction_id == 0 {
         return Vec::new();
     }

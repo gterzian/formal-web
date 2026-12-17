@@ -5,9 +5,10 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::key_path::key_path_to_js_value;
 use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
+use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::with_idb_factory;
 use crate::indexeddb::request::{
-    RequestSource, RetrieveMultipleItemsSource, asynchronously_execute_request,
+    RequestSourceObject, RetrieveMultipleItemsSource, asynchronously_execute_request,
     create_a_request_to_retrieve_multiple_items, request_value,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
@@ -31,7 +32,10 @@ pub(crate) struct IdbIndex {
     /// The IDBTransaction script object this handle belongs to.
     pub(crate) transaction_object: GcCell<IdbTransaction>,
 
-    /// The associated object store handle's object store name (<https://w3c.github.io/IndexedDB/#index-handle-object-store-handle>).
+    /// <https://w3c.github.io/IndexedDB/#index-handle-object-store-handle>
+    pub(crate) object_store_handle: GcCell<IdbObjectStore>,
+
+    /// The associated object store handle's object store name.
     #[ignore_trace]
     pub(crate) store: IdbName,
 
@@ -59,6 +63,7 @@ impl IdbIndex {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         transaction: IdbTransaction,
+        object_store_handle: IdbObjectStore,
         store: IdbName,
         name: IdbName,
         key_path: IdbKeyPath,
@@ -71,6 +76,7 @@ impl IdbIndex {
             reflector: None,
             transaction: transaction_id,
             transaction_object: gc_cell_new(transaction, ec),
+            object_store_handle: gc_cell_new(object_store_handle, ec),
             store,
             name,
             key_path,
@@ -113,11 +119,7 @@ impl IdbIndex {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // The objectStore getter steps are to return this’s object store handle.
-        with_idb_factory(ec, |factory, ec| {
-            let transaction = self.transaction_object.get(ec);
-            let store = transaction.object_store_handle(&self.store, factory, ec)?;
-            store.object_value(ec)
-        })
+        self.object_store_handle.get(ec).object_value(ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-keypath>
@@ -416,12 +418,12 @@ impl IdbIndex {
             let request = asynchronously_execute_request(
                 &transaction,
                 source,
-                RequestSource::Index(self.store.clone(), self.name.clone()),
+                Some(RequestSourceObject::Index(self.clone())),
                 operation,
                 None,
                 ec,
             )?;
-            request_value(&request.base, ec)
+            request_value(&request, ec)
         })
     }
 }

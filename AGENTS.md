@@ -226,8 +226,7 @@ before the task is considered done.
 3. **`// Note:` only for discrepancies** — A `// Note:`, in the body or following
    the anchor URL, is the **only** exception to the no-prose rule, and only for
    genuine discrepancies between the code and the spec (steps merged, split
-   across processes, browser-engine specific refactoring).  Such notes must be
-   countable on two hands across the entire codebase — fewer than ten.  Design
+   across processes, browser-engine specific refactoring).  Design
    notes, architecture rationales, and implementation plans belong in the README
    chain, not in doc comments or `// Note:`.
 

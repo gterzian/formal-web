@@ -270,8 +270,10 @@ impl IdbTransaction {
         {
             return Ok(Some(found));
         }
+        let object_store_handle = self.object_store_handle(store_name, factory, ec)?;
         let index = IdbIndex::new(
             self.clone(),
+            object_store_handle,
             store_name.clone(),
             schema.name,
             schema.key_path,

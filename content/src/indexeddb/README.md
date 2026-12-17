@@ -27,12 +27,17 @@ success/error task.  Storage keys come from `content/src/storage/`.
   path validity, and key-path extraction/injection checks.  The net process
   still re-checks data-dependent failures inside a `SAVEPOINT` and returns them
   as request errors (or aborts an upgrade transaction).
-- Schedule the post-event steps from `HandlerCompletion`, not inside the event
-  dispatch: the transaction stays active through the microtask checkpoint (the
-  `finish_indexed_db_event_handler` call in the content event loop), then
-  deactivates, aborts, or commits.  When a transaction's complete event has
-  been dispatched, content sends `TransactionCommitted` to net so the parallel
-  side marks it committed and can release the next connection-queue request.
+- Fire an event and run the algorithm's post-dispatch steps synchronously
+  after the dispatch returns (e.g. `finish_request_success_handler` and
+  `finish_request_error_handler`).  Each event listener callback performs a
+  microtask checkpoint on return (HTML "clean up after running script" in
+  `dom/dispatch.rs`), and that checkpoint runs cleanup Indexed Database
+  transactions (HTML "perform a microtask checkpoint" step 5), so handler
+  microtasks still see the transaction active and transactions created by a
+  handler are deactivated before the next listener runs.  When a transaction's
+  complete event has been dispatched, content sends `TransactionCommitted` to
+  net so the parallel side marks it committed and can release the next
+  connection-queue request.
 - Names are `IdbName` (UTF-16 code units), never Rust `String`: DOMString
   conversion is lossy for lone surrogates, which the standard treats as
   distinct names.
@@ -49,3 +54,9 @@ success/error task.  Storage keys come from `content/src/storage/`.
 - Key-path evaluation is over the structured-serialized value, so a key path
   cannot see Blob/File type-specific properties (`size`, `type`, `name`,
   `lastModified`); content does not implement `Blob`/`File` yet.
+- `IDBGetAllOptions`'s `count` and `direction` members are ignored: only the
+  key-range query form and the separate `count` argument are implemented
+  (`create_a_request_to_retrieve_multiple_items`).
+- Key paths are stored as `IdbKeyPath::String`/`Array` of Rust `String`, so a
+  lone surrogate in a `keyPath` is not preserved (object store and index names
+  use `IdbName` UTF-16 code units).
