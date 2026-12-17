@@ -343,7 +343,7 @@ impl IdbObjectStore {
         })
     }
 
-    /// Builds the `store` field of the request's source (<https://w3c.github.io/IndexedDB/#dom-idbobjectstore-transaction>).
+    /// Builds the `store` field of the request's source (<https://w3c.github.io/IndexedDB/#request-source>).
     fn source_for_store(&self) -> IdbSource {
         IdbSource::ObjectStore {
             store: self.name.clone(),

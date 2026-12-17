@@ -160,6 +160,9 @@ struct TransactionState {
     /// Whether abort was initiated (<https://w3c.github.io/IndexedDB/#abort-a-transaction>).
     aborted: bool,
 
+    /// Whether content already ran steps 3-5 of <https://w3c.github.io/IndexedDB/#abort-a-transaction> before sending the abort message.
+    finalized_on_content: bool,
+
     /// The error passed to abort, if any, once the abort job is pending.
     abort_requested: Option<Option<IdbError>>,
 
@@ -534,6 +537,7 @@ impl IndexedDbManager {
                     commit_requested: false,
                     finished: false,
                     aborted: false,
+                    finalized_on_content: false,
                     abort_requested: None,
                     job_in_flight: false,
                     changes_written: false,
@@ -660,6 +664,9 @@ impl IndexedDbManager {
                 error,
             } => {
                 let id = IdbStateId::new(reply.factory, transaction);
+                if let Some(tx) = self.transactions.get_mut(&id) {
+                    tx.finalized_on_content = true;
+                }
                 self.request_abort(id, error);
             }
             Request::ForceCloseDatabaseConnection { .. } => {}
@@ -1135,7 +1142,7 @@ impl IndexedDbManager {
         }
     }
 
-    /// Continues the delete database algorithm steps 10 and 12 after the file deletion job completes.
+    /// Continues <https://w3c.github.io/IndexedDB/#delete-a-database> steps 10 and 12 after the file deletion job completes.
     fn complete_database_deleted(&mut self, id: IdbStateId, result: Result<(), IdbError>) {
         let Some(old_version) = self.open_requests.get(&id).and_then(|request| {
             (request.step == OpenStep::Deleting).then_some(request.old_version)
@@ -1219,6 +1226,7 @@ impl IndexedDbManager {
                 commit_requested: false,
                 finished: false,
                 aborted: false,
+                finalized_on_content: false,
                 abort_requested: None,
                 job_in_flight: false,
                 changes_written: false,
@@ -1403,6 +1411,7 @@ impl IndexedDbManager {
         }
     }
 
+    /// Drives <https://w3c.github.io/IndexedDB/#transaction-scheduling>, step 5.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>, and <https://w3c.github.io/IndexedDB/#commit-a-transaction> for transactions that can make progress.
     fn advance_transactions(&mut self) {
         let mut ids: Vec<IdbStateId> = self
             .transactions
@@ -1566,10 +1575,6 @@ impl IndexedDbManager {
         // Step 3: If request was not given, let request be a new request with source as source.
         // Step 4: Add request to the end of transaction’s request list.
         // Note: steps 1-4 ran in content in asynchronously_execute_request before the ExecuteRequest message.
-        if !self.transactions.contains_key(&transaction) {
-            return;
-        }
-        self.trace_event("ExecuteRequest", vec![trace_state_id(transaction)]);
         let Some(tx) = self.transactions.get_mut(&transaction) else {
             return;
         };
@@ -1578,6 +1583,10 @@ impl IndexedDbManager {
         if tx.abort_requested.is_some() || tx.aborted {
             return;
         }
+        self.trace_event("ExecuteRequest", vec![trace_state_id(transaction)]);
+        let Some(tx) = self.transactions.get_mut(&transaction) else {
+            return;
+        };
         // Step 5.1: Wait until request is the first item in transaction’s request list that is not processed.
         if tx.pending_requests.front().copied() == Some(request) {
             tx.pending_requests.pop_front();
@@ -1745,7 +1754,13 @@ impl IndexedDbManager {
                 // Note: Steps 1-2.2 ran in content and dispatch_commit.
                 // Step 2.3: Attempt to write any outstanding changes made by transaction to the database, considering transaction’s durability hint.
                 // Note: The database worker executed COMMIT.
-                self.trace_event("WriteOutstandingChanges", vec![trace_state_id(transaction)]);
+                let aborted = self
+                    .transactions
+                    .get(&transaction)
+                    .is_some_and(|tx| tx.aborted || tx.abort_requested.is_some());
+                if !aborted {
+                    self.trace_event("WriteOutstandingChanges", vec![trace_state_id(transaction)]);
+                }
                 let reply = self
                     .transactions
                     .get(&transaction)
@@ -1805,34 +1820,32 @@ impl IndexedDbManager {
         if tx.finished || tx.aborted {
             return;
         }
-        // Step 2: All the changes made to the database by the transaction are reverted. For upgrade transactions this includes changes to the set of object stores and indexes, as well as the change to the version. Any object stores and indexes which were created during the transaction are now considered deleted for the purposes of other algorithms.
-        // Note: The database worker rolls the transaction back when the abort job runs.
-        // Step 3: If transaction is an upgrade transaction, run the steps to abort an upgrade transaction with transaction.
-        // Step 4: Set transaction’s state to finished.
-        // Step 5: Set transaction’s error to error.
-        // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
-        // Step 6.1: Set request’s done flag to true.
-        // Step 6.2: Set request’s result to undefined.
-        // Step 6.3: Set request’s error to a newly created "AbortError" DOMException.
-        // Step 6.4: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
-        // Step 7: Queue a database task to run these steps:
-        // Step 7.1: If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s upgrade transaction to null.
-        // Step 7.2: Fire an event named abort at transaction with its bubbles attribute initialized to true.
-        // Step 7.3: If transaction is an upgrade transaction, then:
-        // Note: Steps 3, 6 and 7 complete in content in handle_transaction_aborted after the TransactionAborted task; step 2 runs in the database worker when the abort job runs.
+        // Note: The abort job rolls the transaction back (step 2); steps 3-5 run in content in handle_transaction_abort_finalize when content did not already run them, and steps 6-7 run as the queued tasks of send_abort_tasks.
         tx.aborted = true;
         tx.abort_requested = Some(error);
         tx.work_queue.clear();
         tx.pending_requests.clear();
     }
 
+    /// Queues the task of step 6 and the task of step 7 of <https://w3c.github.io/IndexedDB/#abort-a-transaction> on the transaction's event loop.
     fn send_abort_tasks(
         &mut self,
         id: IdbStateId,
         reply: &IdbReplyTarget,
         description: Option<IdbDatabaseDescription>,
         error: Option<IdbError>,
+        finalize: bool,
     ) {
+        if finalize {
+            self.send_task(
+                reply,
+                IdbTask::TransactionAbortFinalize {
+                    transaction: id.local,
+                    description,
+                    error,
+                },
+            );
+        }
         let requests = self
             .transactions
             .get(&id)
@@ -1852,8 +1865,6 @@ impl IndexedDbManager {
             reply,
             IdbTask::TransactionAborted {
                 transaction: id.local,
-                description,
-                error,
             },
         );
     }
@@ -1888,9 +1899,10 @@ impl IndexedDbManager {
             });
             return;
         }
+        let finalize = !tx.finalized_on_content;
         let reply = tx.reply.clone();
         tx.abort_requested = None;
-        self.send_abort_tasks(id, &reply, None, abort_requested);
+        self.send_abort_tasks(id, &reply, None, abort_requested, finalize);
         self.finish_transaction(id, false, false, None);
     }
 
@@ -1910,11 +1922,18 @@ impl IndexedDbManager {
         tx.job_in_flight = false;
         tx.sqlite = None;
         let abort_error = tx.abort_requested.take().flatten();
+        let finalize = !tx.finalized_on_content;
         let reply = tx.reply.clone();
         // Step 6 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
         // Step 7 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Queue a database task to run these steps:
         // Note: steps 6.1-6.4 run in content in handle_abort_request; steps 7.1-7.3 run in content in handle_transaction_aborted.
-        self.send_abort_tasks(transaction, &reply, description.clone(), abort_error);
+        self.send_abort_tasks(
+            transaction,
+            &reply,
+            description.clone(),
+            abort_error,
+            finalize,
+        );
         self.finish_transaction(transaction, false, false, description);
     }
 

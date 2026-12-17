@@ -30,6 +30,7 @@ pub(crate) fn convert_value_to_key(
     convert_value_to_key_inner(value, ec, 0)
 }
 
+/// <https://w3c.github.io/IndexedDB/#convert-a-value-to-a-key>
 fn convert_value_to_key_inner(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,

@@ -180,7 +180,15 @@ upgrade transaction commit, aborts a transaction, closes a connection during an
 upgrade (which must fail the open request with `AbortError`), and runs two
 `about:srcdoc` environments that open a shared database.  Content traces the
 script calls and `RunNextTask`/`ReturnFromHandler`, recording each environment
-by its document id; net traces the parallel steps and message processing.  The
+by its document id; net traces the parallel steps and message processing.
+Script-call events and net events are named after the Indexed Database
+algorithm or model action they run; `RunNextTask`, `ReturnFromHandler`,
+`ProcessParallelQueue`, `AutomaticallyCommitATransaction` and
+`CleanupATransaction` model the HTML event-loop task dispatch and the
+algorithm continuations around script.  A task that finalizes script state
+without firing an event (the abort finalize task and a skipped versionchange
+event) traces `RunNextTask` without `ReturnFromHandler`, matching the model's
+`NoDispatch` actions.  The
 content process's shared counter gives each factory's open requests, requests,
 promises and transactions distinct ids, and an upgrade transaction reuses its
 open request's id (which is also its connection id).  Every id in the recorded

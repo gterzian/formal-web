@@ -529,10 +529,13 @@ pub enum IdbTask {
     AbortRequest {
         request: u64,
     },
-    TransactionAborted {
+    TransactionAbortFinalize {
         transaction: u64,
         description: Option<IdbDatabaseDescription>,
         error: Option<IdbError>,
+    },
+    TransactionAborted {
+        transaction: u64,
     },
     TransactionComplete {
         transaction: u64,

@@ -135,11 +135,12 @@ pub(crate) fn handle_indexed_db_task(
         IdbTask::RequestSuccess { request, result } => handle_request_success(request, result, ec),
         IdbTask::RequestError { request, error } => handle_request_error(request, error, ec),
         IdbTask::AbortRequest { request } => handle_abort_request(request, ec),
-        IdbTask::TransactionAborted {
+        IdbTask::TransactionAbortFinalize {
             transaction,
             description,
             error,
-        } => handle_transaction_aborted(transaction, description, error, ec),
+        } => handle_transaction_abort_finalize(transaction, description, error, ec),
+        IdbTask::TransactionAborted { transaction } => handle_transaction_aborted(transaction, ec),
         IdbTask::TransactionComplete { transaction } => {
             handle_transaction_complete(transaction, ec)
         }
@@ -323,30 +324,49 @@ fn handle_version_change(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     let database = with_idb_factory(ec, |factory, ec| Ok(factory.find_database(connection, ec)))?;
-    if let Some(database) = database {
-        let closed = database.close_pending.get();
-        if !closed {
-            // Step 10.2 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and version.
-            // Step 6 of <https://w3c.github.io/IndexedDB/#delete-a-database>: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and null.
-            fire_a_version_change_event(
-                "versionchange",
-                &database.event_target,
-                &[],
-                old_version,
-                new_version,
-                ec,
-            )?;
-        }
+    if let Some(database) = database
+        && !database.close_pending.get()
+    {
+        // Step 10.2 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and version.
+        // Step 6 of <https://w3c.github.io/IndexedDB/#delete-a-database>: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and null.
+        fire_a_version_change_event(
+            "versionchange",
+            &database.event_target,
+            &[],
+            old_version,
+            new_version,
+            ec,
+        )?;
+        mark_pending_handler(
+            HandlerCompletion::VersionChange {
+                open_request,
+                open_request_factory,
+                connection,
+            },
+            ec,
+        );
+        return Ok(());
     }
-    mark_pending_handler(
-        HandlerCompletion::VersionChange {
+    // Note: the connection closed before the event was fired, so the event is skipped and the wait ends without a handler return.
+    send_version_change_dispatched(ec, open_request, open_request_factory, connection)
+}
+
+fn send_version_change_dispatched(
+    ec: &mut dyn ExecutionContext<Types>,
+    open_request: u64,
+    open_request_factory: Uuid,
+    connection: u64,
+) -> Completion<(), Types> {
+    let info = realm_idb_info(ec)?;
+    send_indexeddb_request(
+        ec,
+        NetworkIndexedDbRequest::VersionChangeDispatched {
+            reply: info.reply,
             open_request,
             open_request_factory,
             connection,
         },
-        ec,
-    );
-    Ok(())
+    )
 }
 
 /// Runs the queued blocked event of step 10.4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> or step 8 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
@@ -470,7 +490,7 @@ fn handle_request_success(
     Ok(())
 }
 
-/// Converts a stored operation result to the JS value assigned to a request result.
+/// Converts a stored operation result to the JS value assigned to a request result; the cursor branch runs the remaining steps of <https://w3c.github.io/IndexedDB/#iterate-a-cursor>.
 fn request_result_to_js(
     request: u64,
     result: IdbRequestResult,
@@ -606,6 +626,7 @@ fn request_result_to_js(
     }
 }
 
+/// Runs step 8 of <https://w3c.github.io/IndexedDB/#fire-a-success-event> and step 10.6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database> after the event handler returns.
 fn finish_request_success_handler(
     transaction: &IdbTransaction,
     threw: bool,
@@ -650,7 +671,7 @@ fn finish_request_success_handler(
     Ok(())
 }
 
-/// Run the captured post-event steps of an Indexed Database event after the task's microtask checkpoint has completed.
+/// Runs the captured post-event steps of <https://w3c.github.io/IndexedDB/#fire-a-success-event>, <https://w3c.github.io/IndexedDB/#fire-an-error-event>, <https://w3c.github.io/IndexedDB/#upgrade-a-database>, <https://w3c.github.io/IndexedDB/#fire-a-version-change-event>, <https://w3c.github.io/IndexedDB/#commit-a-transaction>, and <https://w3c.github.io/IndexedDB/#dom-idbfactory-open> after the task's microtask checkpoint has completed.
 pub(crate) fn finish_indexed_db_event_handler(ec: &mut dyn ExecutionContext<Types>) {
     let completion = match with_existing_idb_factory(ec, |factory, _ec| {
         let completion = factory.pending_handler_completion.borrow_mut().take();
@@ -726,18 +747,7 @@ pub(crate) fn finish_indexed_db_event_handler(ec: &mut dyn ExecutionContext<Type
             open_request,
             open_request_factory,
             connection,
-        } => (|| {
-            let info = realm_idb_info(ec)?;
-            send_indexeddb_request(
-                ec,
-                NetworkIndexedDbRequest::VersionChangeDispatched {
-                    reply: info.reply,
-                    open_request,
-                    open_request_factory,
-                    connection,
-                },
-            )
-        })(),
+        } => send_version_change_dispatched(ec, open_request, open_request_factory, connection),
         HandlerCompletion::TransactionComplete { transaction } => (|| {
             let info = realm_idb_info(ec)?;
             send_indexeddb_request(
@@ -845,8 +855,8 @@ fn handle_abort_request(
     Ok(())
 }
 
-/// Runs the queued steps of steps 4-7 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>.
-fn handle_transaction_aborted(
+/// Runs the steps of <https://w3c.github.io/IndexedDB/#abort-a-transaction> before its step 6 and step 7 tasks when the parallel side aborts a transaction.
+fn handle_transaction_abort_finalize(
     transaction_id: u64,
     description: Option<IdbDatabaseDescription>,
     error: Option<IdbError>,
@@ -862,6 +872,7 @@ fn handle_transaction_aborted(
     let Some(transaction) = transaction else {
         return Ok(());
     };
+    // Step 3 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: If transaction is an upgrade transaction, run the steps to abort an upgrade transaction with transaction.
     if let Some(description) = description {
         with_idb_factory(ec, |factory, ec| {
             if let Some(database) = factory.find_database(transaction.connection, ec) {
@@ -875,8 +886,24 @@ fn handle_transaction_aborted(
     // Step 5 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set transaction’s error to error.
     *transaction.error.borrow_mut() = error;
     transaction.request_list.borrow_mut().clear();
-    // Step 6 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
-    // Note: The network process queues one AbortRequest task per request before this task; handle_abort_request runs steps 6.1-6.4.
+    Ok(())
+}
+
+/// Runs the queued task of step 7 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>.
+fn handle_transaction_aborted(
+    transaction_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let transaction = with_idb_factory(ec, |factory, ec| {
+        Ok(factory.find_transaction(transaction_id, ec))
+    });
+    let transaction = match transaction {
+        Ok(transaction) => transaction,
+        Err(_) => return Ok(()),
+    };
+    let Some(transaction) = transaction else {
+        return Ok(());
+    };
     // Step 7 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Queue a database task to run these steps:
     // Step 7.1 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: If transaction is an upgrade transaction, then set transaction’s connection’s associated database’s upgrade transaction to null.
     if transaction.mode == IdbTransactionMode::Versionchange {

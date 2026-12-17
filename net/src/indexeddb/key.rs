@@ -508,6 +508,7 @@ pub(crate) fn extract_a_key_from_a_value_using_a_key_path(
     ExtractKeyPathResult::Key(key)
 }
 
+/// <https://w3c.github.io/IndexedDB/#inject-a-key-into-a-value-using-a-key-path>
 fn inject_at_path(
     record: &mut SerializedRecord,
     steps: &[&str],
