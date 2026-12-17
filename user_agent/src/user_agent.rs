@@ -1963,6 +1963,29 @@ impl UserAgentWorker {
             ContentEvent::FinalizeNavigation(finalized) => {
                 self.handle_finalize_cross_document_navigation(finalized);
             }
+            ContentEvent::ChildDocumentLoadCompleted {
+                parent_traversable_id,
+                child_traversable_id,
+            } => {
+                if let Ok(command_sender) =
+                    self.command_sender_for_traversable(parent_traversable_id)
+                {
+                    if let Err(error) = self.send_event_loop_command(
+                        &command_sender,
+                        ContentCommand::RunIframeLoadEventSteps {
+                            child_traversable_id,
+                        },
+                    ) {
+                        error!(
+                            "failed to forward iframe load event for {child_traversable_id}: {error}"
+                        );
+                    }
+                } else {
+                    error!(
+                        "iframe load notification for unknown parent traversable {parent_traversable_id}"
+                    );
+                }
+            }
             ContentEvent::IframeTraversableRemoved(removal) => {
                 self.handle_iframe_traversable_removed(
                     removal.parent_traversable_id,

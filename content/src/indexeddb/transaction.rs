@@ -15,7 +15,8 @@ use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
+    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_existing_idb_factory,
+    with_idb_factory,
 };
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
@@ -387,10 +388,11 @@ impl EventTargetAccess for IdbTransaction {
 
 /// <https://w3c.github.io/IndexedDB/#cleanup-indexed-database-transactions>
 pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContext<Types>) -> bool {
-    let transactions = match with_idb_factory(ec, |factory, ec| Ok(factory.all_transactions(ec))) {
-        Ok(transactions) => transactions,
-        Err(_) => return false,
-    };
+    let transactions =
+        match with_existing_idb_factory(ec, |factory, ec| Ok(factory.all_transactions(ec))) {
+            Ok(Some(transactions)) => transactions,
+            Ok(None) | Err(_) => return false,
+        };
     // Step 1: If there are no transactions with cleanup event loop matching the current event loop, return false.
     if !transactions
         .iter()
@@ -418,10 +420,11 @@ pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContex
 
 /// Attempts to commit each transaction that satisfies the automatic commit condition of <https://w3c.github.io/IndexedDB/#transaction-lifecycle>.
 pub(crate) fn automatically_commit_transactions(ec: &mut dyn ExecutionContext<Types>) {
-    let transactions = match with_idb_factory(ec, |factory, ec| Ok(factory.all_transactions(ec))) {
-        Ok(transactions) => transactions,
-        Err(_) => return,
-    };
+    let transactions =
+        match with_existing_idb_factory(ec, |factory, ec| Ok(factory.all_transactions(ec))) {
+            Ok(Some(transactions)) => transactions,
+            Ok(None) | Err(_) => return,
+        };
     for transaction in transactions {
         // The implementation must attempt to commit an inactive transaction when all requests placed against the transaction have completed and their returned results handled, no new requests have been placed against the transaction, and the transaction has not been aborted
         if transaction.state.get() == TransactionState::Inactive

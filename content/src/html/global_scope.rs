@@ -458,6 +458,11 @@ pub struct GlobalScope {
     #[ignore_trace]
     origin: Rc<RefCell<Option<Origin>>>,
 
+    /// Whether this document's opaque origin comes from a `file:` document or
+    /// one of its `about:srcdoc` children, which are assigned a storage key.
+    #[ignore_trace]
+    storage_key_file_source: Rc<Cell<bool>>,
+
     /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
     #[ignore_trace]
     active_sandboxing_flag_set: Rc<RefCell<SandboxingFlagSet>>,
@@ -523,6 +528,7 @@ impl GlobalScope {
 
             creation_url: Rc::new(RefCell::new(None)),
             origin: Rc::new(RefCell::new(None)),
+            storage_key_file_source: Rc::new(Cell::new(false)),
             active_sandboxing_flag_set: Rc::new(RefCell::new(SandboxingFlagSet::default())),
             #[cfg(all(boa_backend, feature = "wasm"))]
             wasm_state: Some(crate::wasm::WasmState::new(ec)),
@@ -1986,6 +1992,14 @@ impl GlobalScope {
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
     pub(crate) fn set_origin(&self, origin: Origin) {
         self.origin.borrow_mut().replace(origin);
+    }
+
+    pub(crate) fn set_storage_key_file_source(&self, value: bool) {
+        self.storage_key_file_source.set(value);
+    }
+
+    pub(crate) fn storage_key_file_source(&self) -> bool {
+        self.storage_key_file_source.get()
     }
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>

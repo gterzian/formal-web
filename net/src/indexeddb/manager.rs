@@ -746,13 +746,14 @@ impl IndexedDbManager {
 
     /// Applies the transaction scheduling constraints of <https://w3c.github.io/IndexedDB/#transaction-scheduling> for starting `transaction`.
     fn can_start(&self, transaction: &TransactionState) -> bool {
-        // Note: SQLite admits one writer per database, so a read-write or versionchange transaction also waits while another writer on the same database is starting or unfinished; the scheduling constraints alone permit disjoint-scope writers to start together.
+        // Note: SQLite admits one writer per database, so a read-write or versionchange transaction also waits while another writer on the same database is starting or started; the scheduling constraints alone permit disjoint-scope writers to start together.
         if transaction.mode != IdbTransactionMode::Readonly
             && self.transactions.values().any(|other| {
                 other.id != transaction.id
                     && other.database_key == transaction.database_key
                     && other.mode != IdbTransactionMode::Readonly
-                    && (other.starting || !other.finished)
+                    && (other.starting || other.started)
+                    && !other.finished
             })
         {
             return false;
@@ -1527,7 +1528,14 @@ impl IndexedDbManager {
             return;
         };
         let source = request_state.source.clone();
-        let cursor = request_state.cursor.clone();
+        let cursor = match &operation {
+            IdbOperation::DeleteCursorRecord { cursor_request }
+            | IdbOperation::UpdateCursorRecord { cursor_request, .. } => self
+                .requests
+                .get(&IdbStateId::new(request.factory, *cursor_request))
+                .and_then(|state| state.cursor.clone()),
+            _ => request_state.cursor.clone(),
+        };
         let Some(tx) = self.transactions.get_mut(&id) else {
             return;
         };

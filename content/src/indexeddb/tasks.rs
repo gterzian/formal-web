@@ -17,7 +17,7 @@ use crate::indexeddb::factory::IdbScriptObject;
 use crate::indexeddb::key::{convert_key_to_value, serialized_record_to_js_value};
 use crate::indexeddb::realm::{
     log_trace, realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id,
-    with_idb_factory,
+    with_existing_idb_factory, with_idb_factory,
 };
 use crate::indexeddb::request::database_value;
 use crate::indexeddb::transaction::{
@@ -652,12 +652,12 @@ fn finish_request_success_handler(
 
 /// Run the captured post-event steps of an Indexed Database event after the task's microtask checkpoint has completed.
 pub(crate) fn finish_indexed_db_event_handler(ec: &mut dyn ExecutionContext<Types>) {
-    let completion = match with_idb_factory(ec, |factory, _ec| {
+    let completion = match with_existing_idb_factory(ec, |factory, _ec| {
         let completion = factory.pending_handler_completion.borrow_mut().take();
         Ok(completion)
     }) {
-        Ok(completion) => completion,
-        Err(_) => return,
+        Ok(Some(completion)) => completion,
+        Ok(None) | Err(_) => return,
     };
     let Some(completion) = completion else {
         return;

@@ -417,6 +417,7 @@ fn create_a_new_child_navigable(
                     parent_traversable_id: Some(parent_navigable),
                     top_level_traversable_id,
                     frame_id: content_frame_id,
+                    storage_key_file_source: false,
                     document: new_document,
                     settings,
                     providers: None,
@@ -504,23 +505,6 @@ fn create_a_new_child_navigable(
     Ok(())
 }
 
-fn navigable_container_for_child_navigable(
-    process: &ContentProcess,
-    content_frame_id: FrameId,
-) -> Option<(DocumentId, NodeId)> {
-    process
-        .documents
-        .iter()
-        .find_map(|(parent_document_id, content_document)| {
-            content_document.navigable_container_states.iter().find_map(
-                |(iframe_node_id, container_state)| {
-                    (container_state.content_frame_id == content_frame_id)
-                        .then_some((*parent_document_id, *iframe_node_id))
-                },
-            )
-        })
-}
-
 /// <https://html.spec.whatwg.org/#iframe-load-event-steps>
 fn run_iframe_load_event_steps(
     process: &mut ContentProcess,
@@ -601,23 +585,39 @@ pub(crate) fn run_iframe_load_event_steps_for_traversable(
     // container's readiness is `interactive` (its list of scripts may still
     // run) the iframe load event steps are held back and fired by the
     // container's load completion (fire_deferred_iframe_load_events).
-    let Some(document_id) = process
-        .active_documents_by_traversable
-        .get(&traversable_id)
-        .copied()
-    else {
-        return Ok(());
-    };
-    let Some(content_frame_id) = process
+    let container = process
         .documents
-        .get(&document_id)
-        .map(|document| document.frame_id)
-    else {
-        return Ok(());
-    };
-    let Some((parent_document_id, iframe_node_id)) =
-        navigable_container_for_child_navigable(process, content_frame_id)
-    else {
+        .iter()
+        .find_map(|(&document_id, document)| {
+            document
+                .navigable_container_states
+                .iter()
+                .find_map(|(&node_id, state)| {
+                    (state.content_navigable == Some(traversable_id))
+                        .then_some((document_id, node_id))
+                })
+        });
+    let Some((parent_document_id, iframe_node_id)) = container else {
+        // A child document hosted in its own content process has no container
+        // in this process; its parent process runs the iframe load event steps
+        // when the user agent forwards this notification.
+        if let Some(document_id) = process
+            .active_documents_by_traversable
+            .get(&traversable_id)
+            .copied()
+            && let Some(parent_traversable_id) = process
+                .documents
+                .get(&document_id)
+                .and_then(|document| document.parent_traversable_id)
+        {
+            process
+                .event_sender
+                .send(ContentEvent::ChildDocumentLoadCompleted {
+                    parent_traversable_id,
+                    child_traversable_id: traversable_id,
+                })
+                .map_err(|error| format!("failed to report child document loaded: {error}"))?;
+        }
         return Ok(());
     };
 

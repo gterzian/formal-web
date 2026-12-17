@@ -166,7 +166,14 @@ anchor as a comment above its definition.
 ### IndexedDB scope
 
 `IndexedDB.tla` is the design document's model of the Indexed Database parallel
-and event-loop algorithms.  `IndexedDBTrace.tla` replays the recorded events
+and event-loop algorithms.  `IndexedDBLiveness.cfg` checks the transaction
+scheduling liveness property `LiveTransactionsStart` over `LivenessSpec`: a
+reduced action set (open/upgrade, transaction lifecycle, parallel-queue and task
+dispatch, without request or data branches) and minimal universes.  The
+`CanStart` constraints include the SQLite single-writer rule, so a read/write
+transaction waits only for another writer that has started; the old rule that
+waited for every unfinished writer makes two read/write transactions deadlock
+and fails `LiveTransactionsStart`.  `IndexedDBTrace.tla` replays the recorded events
 against it; `verification/indexeddb-trace-page.html` opens database `d1`,
 creates object store `s1` and adds one record during `upgradeneeded`, lets the
 upgrade transaction commit, aborts a transaction, closes a connection during an
@@ -344,6 +351,19 @@ action, and is deferred.
   trace consumer's config takes its universes from the recording and allows
   the navigations the recording contains.  Unbounded input is the trace
   consumer's job.
+
+- **A liveness check gets its own reduced action set and config.**  Liveness
+  explores the temporal property over the entire reachable state graph, so
+  attaching it to the full safety model (all actions and constant universes)
+  makes TLC run for minutes over hundreds of thousands of states even after
+  shrinking the constants.  Keep the full `Next`/`Spec` and invariants for
+  safety, and define a `*Next`/`*Spec` (for example `LivenessNext` /
+  `LivenessSpec` in `IndexedDB.tla`) whose actions are only those the liveness
+  property needs, with a separate liveness config.  Such a config may collapse
+  universes the property does not distinguish (one environment, storage key
+  and database for a per-transaction liveness property) and must keep the
+  state count small enough to finish in seconds; re-run the liveness config
+  when adding an action to its reduced next relation.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 

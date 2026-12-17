@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
-    IdbCursorDirection, IdbKey, IdbOperation, IdbSource, IdbTransactionMode,
+    IdbCursorDirection, IdbKey, IdbKeyPath, IdbOperation, IdbSource, IdbTransactionMode,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -10,7 +10,8 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key::{
-    compare_two_keys, convert_key_to_value, convert_value_to_key, js_value_to_serialized_record,
+    KeyPathExtraction, compare_two_keys, convert_key_to_value, convert_value_to_key,
+    extract_a_key_from_a_value_using_a_key_path, js_value_to_serialized_record,
 };
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::with_idb_factory;
@@ -560,9 +561,48 @@ impl IdbCursor {
             // Step 9: If this’s effective object store uses in-line keys, then:
             // Step 9.1: Let kpk be the result of extracting a key from a value using a key path with clone and the key path of this’s effective object store. Rethrow any exceptions.
             // Step 9.2: If kpk is failure, invalid, or not equal to this’s effective key, throw a "DataError" DOMException.
-            // Note: The key-path check runs against the stored record in the network database operation; a mismatch returns a DataError request error.
+            let store_name = match &self.source {
+                IdbSource::ObjectStore { store } => store,
+                IdbSource::Index { store, .. } => store,
+            };
+            let key_path = factory
+                .find_database(transaction.connection, ec)
+                .and_then(|database| database.find_store_schema(store_name))
+                .map(|schema| schema.key_path)
+                .unwrap_or(IdbKeyPath::Null);
+            if key_path != IdbKeyPath::Null {
+                let extracted =
+                    match extract_a_key_from_a_value_using_a_key_path(&key_path, &serialized) {
+                        KeyPathExtraction::Key(key) => key,
+                        KeyPathExtraction::Failure | KeyPathExtraction::Invalid => {
+                            return Err(dom_exception_named_value(
+                                "DataError",
+                                "the key path does not yield a key",
+                                ec,
+                            ));
+                        }
+                    };
+                let effective_key = self.primary_key.borrow().clone();
+                let Some(effective_key) = effective_key else {
+                    return Err(dom_exception_named_value(
+                        "DataError",
+                        "the cursor has no effective key",
+                        ec,
+                    ));
+                };
+                if compare_two_keys(&extracted, &effective_key) != std::cmp::Ordering::Equal {
+                    return Err(dom_exception_named_value(
+                        "DataError",
+                        "the key path yields a different key",
+                        ec,
+                    ));
+                }
+            }
             // Step 10: Let operation be an algorithm to run store a record into an object store with this’s effective object store, clone, this’s effective key, and false.
-            let operation = IdbOperation::UpdateCursorRecord { value: serialized };
+            let operation = IdbOperation::UpdateCursorRecord {
+                cursor_request: self.request,
+                value: serialized,
+            };
             // Step 11: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
             let request = asynchronously_execute_request(
                 &transaction,
@@ -590,7 +630,9 @@ impl IdbCursor {
             // Step 6: If this’s key only flag is true, throw an "InvalidStateError" DOMException.
             let transaction = self.validate_access(factory, true, ec)?;
             // Step 7: Let operation be an algorithm to run delete records from an object store with this’s effective object store and this’s effective key.
-            let operation = IdbOperation::DeleteCursorRecord;
+            let operation = IdbOperation::DeleteCursorRecord {
+                cursor_request: self.request,
+            };
             // Step 8: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
             let request = asynchronously_execute_request(
                 &transaction,

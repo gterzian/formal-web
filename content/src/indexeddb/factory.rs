@@ -11,7 +11,8 @@ use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::events::HandlerCompletion;
 use crate::indexeddb::key::{compare_two_keys, convert_value_to_key};
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id,
+    log_trace, realm_idb_info, realm_storage_key, send_indexeddb_request, trace_environment_id,
+    trace_state_id,
 };
 use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest, IdbRequestBase};
 use crate::indexeddb::transaction::IdbTransaction;
@@ -336,15 +337,15 @@ impl IdbFactory {
             return Err(ec.new_type_error("The version provided is 0"));
         }
         // Step 2: Let environment be this’s relevant settings object.
-        let info = realm_idb_info(ec)?;
         // Step 3: Let storageKey be the result of running obtain a storage key given environment. If failure is returned, then throw a "SecurityError" DOMException and abort these steps.
-        let Some(storage_key) = info.storage_key else {
+        let Some(storage_key) = realm_storage_key(ec)? else {
             return Err(dom_exception_named_value(
                 "SecurityError",
                 "the origin is opaque",
                 ec,
             ));
         };
+        let info = realm_idb_info(ec)?;
         // Step 4: Let request be a new open request.
         // Note: The spec's open request is split across processes: content creates the IDBOpenDBRequest script object with a captured id here; the network process creates the request-open-request parallel state under (factory_id, id) and queues the task that resumes this request on the event loop.
         let id = self.allocate_id();
@@ -386,15 +387,15 @@ impl IdbFactory {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<IdbOpenDBRequest, Types> {
         // Step 1: Let environment be this’s relevant settings object.
-        let info = realm_idb_info(ec)?;
         // Step 2: Let storageKey be the result of running obtain a storage key given environment. If failure is returned, then throw a "SecurityError" DOMException and abort these steps.
-        let Some(storage_key) = info.storage_key else {
+        let Some(storage_key) = realm_storage_key(ec)? else {
             return Err(dom_exception_named_value(
                 "SecurityError",
                 "the origin is opaque",
                 ec,
             ));
         };
+        let info = realm_idb_info(ec)?;
         // Step 3: Let request be a new open request.
         // Note: The spec's open request is split across processes: content creates the IDBOpenDBRequest script object with a captured id here; the network process creates the request-open-request parallel state under (factory_id, id) and queues the task that resumes this request on the event loop.
         let id = self.allocate_id();
@@ -429,13 +430,13 @@ impl IdbFactory {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Let environment be this’s relevant settings object.
-        let info = realm_idb_info(ec)?;
         // Step 2: Let storageKey be the result of running obtain a storage key given environment. If failure is returned, then return a promise rejected with a "SecurityError" DOMException.
-        let Some(storage_key) = info.storage_key else {
+        let Some(storage_key) = realm_storage_key(ec)? else {
             let error = dom_exception_named_value("SecurityError", "the origin is opaque", ec);
             let promise = rejected_promise(error, ec)?;
             return Ok(Types::value_from_object(promise));
         };
+        let info = realm_idb_info(ec)?;
         // Step 3: Let p be a new promise.
         let (promise_value, resolvers) = ec.new_promise_pending()?;
         // Step 4: Run these steps in parallel:

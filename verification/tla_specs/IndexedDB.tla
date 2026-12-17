@@ -78,8 +78,10 @@ parallelState == << openRequests, connectionQueues, databases, connections,
 scriptObjects == << idbOpenRequests, idbDatabases, idbTransactions,
                     idbRequests, promises >>
 communication == << parallelQueue, taskQueues, dispatchingTasks >>
-vars == << storageKeyOf, parallelState, scriptObjects, communication,
-           transactionCount >>
+vars == << storageKeyOf, openRequests, connectionQueues, databases,
+           connections, transactions, requests, idbOpenRequests, idbDatabases,
+           idbTransactions, idbRequests, promises, parallelQueue, taskQueues,
+           dispatchingTasks, transactionCount >>
 
 OpenRequestIds == 1..MaxOpenRequests
 ConnectionIds == OpenRequestIds
@@ -226,7 +228,8 @@ IDBFactoryDatabases(promise, env) ==
     /\ IsNext(promise, PromiseIds, IsUsed)
     /\ promises' = [promises EXCEPT ![promise] =
           [created |-> TRUE, type |-> "databases", env |-> env,
-           state |-> "pending", result |-> {}]]
+           state |-> "pending",
+           result |-> [outcome |-> "none", data |-> {}]]]
     /\ Send([type |-> "databases", id |-> promise, env |-> env])
     /\ UNCHANGED << parallelState, idbOpenRequests, idbDatabases,
                     idbTransactions, idbRequests, taskQueues, dispatchingTasks,
@@ -670,7 +673,7 @@ Init ==
     \*             pairs for "databases", or the reason of a rejected one
     /\ promises = [p \in PromiseIds |->
           [created |-> FALSE, type |-> "databases", env |-> AnyEnvironment,
-           state |-> "none", result |-> {}]]
+           state |-> "none", result |-> [outcome |-> "none", data |-> {}]]]
 
     \* Messages carry the values that the parallel steps need: type names the
     \* steps, id the open request, connection, transaction or request, and
@@ -919,10 +922,13 @@ SnapshotTheSetOfDatabases(message) ==
     IN
     /\ \/ QueueTask(message.env,
               [type |-> "settle_promise", id |-> message.id,
-               succeeded |-> TRUE, result |-> listed])
+               succeeded |-> TRUE,
+               result |-> [outcome |-> "databases", data |-> listed]])
        \/ QueueTask(message.env,
               [type |-> "settle_promise", id |-> message.id,
-               succeeded |-> FALSE, result |-> "UnknownError"])
+               succeeded |-> FALSE,
+               result |-> [outcome |-> "error",
+                           data |-> {}]])
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
                     transactions, requests >>
 
@@ -1196,13 +1202,24 @@ CloseADatabaseConnection(conn) ==
 
 \* https://w3c.github.io/IndexedDB/#transaction-scheduling
 CanStart(tx) ==
-    \A earlier \in TransactionIds :
+    /\ \A earlier \in TransactionIds :
         ( /\ earlier < tx /\ IsLive(earlier)
           /\ DatabaseOf(transactions[earlier].connection)
                 = DatabaseOf(transactions[tx].connection)
           /\ transactions[earlier].scope \cap transactions[tx].scope # {} )
         => /\ transactions[tx].mode = "readonly"
            /\ transactions[earlier].mode = "readonly"
+    \* SQLite admits one writer per database: a read/write transaction also
+    \* waits for another read/write transaction on the same database that has
+    \* already started.
+    /\ (transactions[tx].mode = "readonly"
+        \/ ~\E other \in TransactionIds :
+              /\ other # tx
+              /\ IsLive(other)
+              /\ transactions[other].started
+              /\ transactions[other].mode # "readonly"
+              /\ DatabaseOf(transactions[other].connection)
+                    = DatabaseOf(transactions[tx].connection))
 
 \* https://w3c.github.io/IndexedDB/#transaction-start
 \* "The implementation must queue a database task to start the transaction
@@ -1254,7 +1271,8 @@ ExecuteRequest(tx) ==
 \* transaction ... and terminate these steps." Step 2.5: "Queue a database
 \* task to run these steps", which FireCompleteEvent runs.
 WriteOutstandingChanges(tx) ==
-    /\ IsLive(tx) /\ transactions[tx].commitRequested
+    /\ IsLive(tx) /\ transactions[tx].started
+    /\ transactions[tx].commitRequested
     /\ ~transactions[tx].changesWritten
     /\ transactions[tx].pendingRequests = <<>>
     /\ \/ /\ transactions' = [transactions EXCEPT ![tx].changesWritten = TRUE]
@@ -1664,7 +1682,72 @@ Next ==
     /\ ScriptStep \/ ParallelStep \/ EventLoopStep
     /\ UNCHANGED storageKeyOf
 
-Spec == Init /\ [][Next]_vars
+FairParallelStep(action) ==
+    /\ action
+    /\ UNCHANGED << storageKeyOf, idbOpenRequests, idbDatabases,
+                    idbTransactions, idbRequests, promises, dispatchingTasks,
+                    transactionCount >>
+
+FairEventLoopTask(action) ==
+    /\ action
+    /\ UNCHANGED << storageKeyOf, parallelState, transactionCount >>
+
+FairUpgrade(action) ==
+    /\ action
+    /\ UNCHANGED << storageKeyOf, idbOpenRequests, idbDatabases,
+                    idbTransactions, idbRequests, promises, dispatchingTasks >>
+
+Fairness ==
+    /\ WF_vars(FairParallelStep(ProcessParallelQueue))
+    /\ \A open \in OpenRequestIds :
+          /\ WF_vars(FairParallelStep(OpenADatabaseConnection(open)))
+          /\ WF_vars(FairParallelStep(WaitForAllEventsToBeFired(open)))
+          /\ WF_vars(FairUpgrade(UpgradeADatabase(open)))
+          /\ WF_vars(FairParallelStep(WaitForUpgradeTransactionToFinish(open)))
+    /\ \A env \in Environments :
+          /\ WF_vars(FairEventLoopTask(RunNextTask(env)))
+          /\ WF_vars(FairEventLoopTask(ReturnFromHandler(env)))
+    /\ \A tx \in TransactionIds :
+          /\ WF_vars(FairParallelStep(StartATransaction(tx)))
+          /\ WF_vars(FairParallelStep(ExecuteRequest(tx)))
+          /\ WF_vars(FairParallelStep(WriteOutstandingChanges(tx)))
+          /\ WF_vars(CleanupATransaction(tx) /\ UNCHANGED storageKeyOf)
+          /\ WF_vars(AutomaticallyCommitATransaction(tx)
+                      /\ UNCHANGED storageKeyOf)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* Transaction scheduling reaches its liveness property over a reduced action
+\* set, keeping the reachable state graph small enough for temporal checking.
+LivenessNext ==
+    /\ \/ \E open \in OpenRequestIds, env \in Environments,
+             name \in DatabaseNames :
+              IDBFactoryOpen(open, env, name, 1)
+       \/ \E conn \in ConnectionIds, mode \in {"readonly", "readwrite"},
+             scope \in SUBSET StoreNames :
+              IDBDatabaseTransaction(conn, mode, scope)
+       \/ \E tx \in TransactionIds, store \in StoreNames :
+              IDBDatabaseCreateObjectStore(tx, store)
+       \/ \E tx \in TransactionIds :
+              IDBTransactionCommit(tx) \/ IDBTransactionAbort(tx)
+       \/ FairParallelStep(ProcessParallelQueue)
+       \/ \E open \in OpenRequestIds :
+              \/ FairParallelStep(OpenADatabaseConnection(open))
+              \/ FairParallelStep(WaitForAllEventsToBeFired(open))
+              \/ FairUpgrade(UpgradeADatabase(open))
+              \/ FairParallelStep(WaitForUpgradeTransactionToFinish(open))
+       \/ \E tx \in TransactionIds :
+              \/ FairParallelStep(StartATransaction(tx))
+              \/ FairParallelStep(WriteOutstandingChanges(tx))
+       \/ \E env \in Environments :
+              \/ FairEventLoopTask(RunNextTask(env))
+              \/ FairEventLoopTask(ReturnFromHandler(env))
+       \/ \E tx \in TransactionIds :
+              \/ CleanupATransaction(tx) /\ UNCHANGED storageKeyOf
+              \/ AutomaticallyCommitATransaction(tx) /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED storageKeyOf
+
+LivenessSpec == Init /\ [][LivenessNext]_vars /\ Fairness
 
 -----------------------------------------------------------------------------
 (* Properties.                                                             *)
@@ -1864,6 +1947,12 @@ NoStuckWork ==
               connectionQueues[dbId] # <<>> =>
                   openRequests[Head(connectionQueues[dbId])].step
                       = "awaitingClose"
+
+\* Every live transaction eventually starts, unless it is aborted first.
+LiveTransactionsStart ==
+    \A tx \in TransactionIds :
+        (IsLive(tx) /\ ~transactions[tx].started)
+            ~> (transactions[tx].started \/ transactions[tx].aborted)
 
 \* No step changes both sides.
 SidesStaySeparate ==

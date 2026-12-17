@@ -951,6 +951,8 @@ pub(crate) fn index_count(
 pub(crate) enum IndexCursorPosition<'a> {
     After(&'a IdbKey, &'a IdbKey),
 
+    KeyExclusive(&'a IdbKey),
+
     KeyInclusive(&'a IdbKey),
 
     PairInclusive(&'a IdbKey, &'a IdbKey),
@@ -992,6 +994,15 @@ pub(crate) fn index_cursor_next(
     }
     if let Some(position) = position {
         match position {
+            IndexCursorPosition::KeyExclusive(key) => {
+                let key_blob = encode_key(key);
+                if descending {
+                    sql.push_str(" AND ir.key < ?");
+                } else {
+                    sql.push_str(" AND ir.key > ?");
+                }
+                values.push(Box::new(key_blob));
+            }
             IndexCursorPosition::KeyInclusive(key) => {
                 let key_blob = encode_key(key);
                 if descending {
@@ -1028,7 +1039,11 @@ pub(crate) fn index_cursor_next(
         }
     }
     if descending {
-        sql.push_str(" ORDER BY ir.key DESC, ir.primary_key DESC");
+        if unique {
+            sql.push_str(" ORDER BY ir.key DESC, ir.primary_key");
+        } else {
+            sql.push_str(" ORDER BY ir.key DESC, ir.primary_key DESC");
+        }
     } else {
         sql.push_str(" ORDER BY ir.key, ir.primary_key");
     }
@@ -1127,12 +1142,16 @@ pub(crate) fn store_cursor_next(
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
         })
         .map_err(|error| format!("failed to query cursor: {error}"))?;
-    let mut last = None;
+    let mut skipped = 0u64;
     for row in rows {
         let (key, value) = row.map_err(|error| format!("failed to read cursor row: {error}"))?;
         if let (Some(key), Some(value)) = (decode_key(&key), decode_value(&value)) {
-            last = Some(RecordRow { key, value });
+            if skipped < skip {
+                skipped += 1;
+                continue;
+            }
+            return Ok(Some(RecordRow { key, value }));
         }
     }
-    Ok(last)
+    Ok(None)
 }

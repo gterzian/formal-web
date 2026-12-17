@@ -22,10 +22,9 @@ pub(crate) fn obtain_a_storage_key(global_scope: &GlobalScope) -> Option<String>
     if key.is_opaque()
         && !global_scope
             .creation_url()
-            .map(|url| {
-                url.scheme() == "file" || (url.scheme() == "about" && url.path() == "srcdoc")
-            })
+            .map(|url| url.scheme() == "file")
             .unwrap_or(false)
+        && !global_scope.storage_key_file_source()
     {
         // Note: A file: document and its about:srcdoc children are allowed to give an opaque origin a storage key so local verification pages can use IndexedDB; other opaque origins return failure.
         return None;

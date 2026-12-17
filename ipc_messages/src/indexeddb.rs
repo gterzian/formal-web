@@ -361,8 +361,11 @@ pub enum IdbOperation {
         key: Option<IdbKey>,
         primary_key: Option<IdbKey>,
     },
-    DeleteCursorRecord,
+    DeleteCursorRecord {
+        cursor_request: u64,
+    },
     UpdateCursorRecord {
+        cursor_request: u64,
         value: SerializedRecord,
     },
 }

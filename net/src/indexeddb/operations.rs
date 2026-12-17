@@ -212,7 +212,7 @@ pub(crate) fn execute_operation(
             outcome.result = IdbRequestResult::Cursor(data);
             outcome.cursor = Some(updated);
         }
-        IdbOperation::DeleteCursorRecord => {
+        IdbOperation::DeleteCursorRecord { .. } => {
             // Step 7 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-delete>: Let operation be an algorithm to run delete records from an object store with this’s effective object store and this’s effective key.
             let current = cursor
                 .and_then(|cursor| cursor.current.clone())
@@ -229,7 +229,7 @@ pub(crate) fn execute_operation(
             // Step 3 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store>: Return undefined.
             outcome.result = IdbRequestResult::Undefined;
         }
-        IdbOperation::UpdateCursorRecord { value } => {
+        IdbOperation::UpdateCursorRecord { value, .. } => {
             let current = cursor
                 .and_then(|cursor| cursor.current.clone())
                 .ok_or_else(|| IdbError::new("InvalidStateError", "cursor has no value"))?;
@@ -739,6 +739,10 @@ fn iterate_a_cursor(
             let index_id = store::load_index_id(connection, store_row.id, index)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "index not found"))?;
+            let unique = matches!(
+                cursor.direction,
+                IdbCursorDirection::NextUnique | IdbCursorDirection::PrevUnique
+            );
             let index_position = match &search {
                 Some(CursorSearch::KeyInclusive(key)) => {
                     Some(IndexCursorPosition::KeyInclusive(key))
@@ -746,9 +750,13 @@ fn iterate_a_cursor(
                 Some(CursorSearch::PairInclusive(key, primary)) => {
                     Some(IndexCursorPosition::PairInclusive(key, primary))
                 }
-                None => position
-                    .as_ref()
-                    .map(|(key, primary)| IndexCursorPosition::After(key, primary)),
+                None => position.as_ref().map(|(key, primary)| {
+                    if unique {
+                        IndexCursorPosition::KeyExclusive(key)
+                    } else {
+                        IndexCursorPosition::After(key, primary)
+                    }
+                }),
             };
             let row = store::index_cursor_next(
                 connection,

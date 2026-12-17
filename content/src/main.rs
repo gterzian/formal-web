@@ -81,8 +81,8 @@ use ipc_messages::content::Command::{
     ClickElement, CompleteDocumentFetch, ContentBootstrap, CreateBrowsingContextDocument,
     CreateLoadedDocument, DestroyDocument, DispatchEvent, EvaluateScript, FailDocumentFetch,
     ImageDecoded, IndexedDbTask, LoadEventDelayReleased, RunAnimationFrameCallbacks,
-    RunImageElementTask, RunImageEnvironmentUpdate, RunMediaElementTask, SetTraversableViewport,
-    SetViewport, Shutdown, UpdateTheRendering, VideoIntrinsicSize,
+    RunIframeLoadEventSteps, RunImageElementTask, RunImageEnvironmentUpdate, RunMediaElementTask,
+    SetTraversableViewport, SetViewport, Shutdown, UpdateTheRendering, VideoIntrinsicSize,
 };
 use ipc_messages::content::{
     BeforeUnloadCheckId, CanvasEmbedSite, CanvasId, ClipboardWriteRequested,
@@ -390,6 +390,9 @@ pub(crate) struct ContentDocument {
     parent_traversable_id: Option<NavigableId>,
     top_level_traversable_id: NavigableId,
     frame_id: FrameId,
+    /// Whether this document's opaque origin is a `file:` document or one of
+    /// its `about:srcdoc` children, which are assigned a storage key.
+    storage_key_file_source: bool,
     /// The user agent's render cycle this document last rendered for; its
     /// frames carry the number so graphics can drop a superseded cycle's.
     render_cycle: u64,
@@ -1275,6 +1278,7 @@ impl ContentProcess {
                     parent_traversable_id: None,
                     top_level_traversable_id: traversable_id,
                     frame_id: FrameId::default(),
+                    storage_key_file_source: false,
                     render_cycle: 0,
                     document,
                     settings,
@@ -1790,6 +1794,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 frame_id,
+                storage_key_file_source: false,
                 render_cycle: 0,
                 document,
                 settings,
@@ -1863,6 +1868,7 @@ impl ContentProcess {
             EnvironmentSettingsObject,
             Rc<PaintDirty>,
             Rc<DocumentProviders>,
+            bool,
         ),
         String,
     > {
@@ -1905,6 +1911,11 @@ impl ContentProcess {
             .get(&traversable_id)
             .copied()
             .and_then(|document_id| self.documents.get(&document_id));
+        let storage_key_file_source = creation_url.scheme() == "file"
+            || (creation_url.scheme() == "about"
+                && creation_url.path() == "srcdoc"
+                && !active_sandboxing_flag_set.forces_opaque_origin()
+                && parent_document.is_some_and(|parent| parent.storage_key_file_source));
         let inherited_base_url = is_creator_origin_url(final_url).then(|| {
             parent_document
                 .and_then(|document| {
@@ -2032,6 +2043,7 @@ impl ContentProcess {
                 global_scope.set_network_extension_sender(network_extension_sender);
                 global_scope.set_new_document_registry(new_document_registry);
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
+                global_scope.set_storage_key_file_source(storage_key_file_source);
                 Ok(())
             })
             .map_err(|error| {
@@ -2070,7 +2082,13 @@ impl ContentProcess {
             );
         }
 
-        Ok((document, settings, paint_dirty, providers))
+        Ok((
+            document,
+            settings,
+            paint_dirty,
+            providers,
+            storage_key_file_source,
+        ))
     }
 
     /// The step-10 branch of
@@ -2132,7 +2150,7 @@ impl ContentProcess {
         // `Self::initialise_the_document_object`; the user-agent-side steps (the browsing
         // context and the document's agent) ran in `UserAgent::initialise_the_document_object`
         // before this command was dispatched.
-        let (document, mut settings, paint_dirty, providers) = self
+        let (document, mut settings, paint_dirty, providers, storage_key_file_source) = self
             .initialise_the_document_object(
                 traversable_id,
                 document_id,
@@ -2208,6 +2226,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 frame_id,
+                storage_key_file_source,
                 render_cycle: 0,
                 document: Rc::clone(&document),
                 settings,
@@ -5893,6 +5912,12 @@ impl ContentProcess {
             }
             DestroyDocument { document_id } => {
                 self.destroy_document(document_id)?;
+                Ok(true)
+            }
+            RunIframeLoadEventSteps {
+                child_traversable_id,
+            } => {
+                run_iframe_load_event_steps_for_traversable(self, child_traversable_id)?;
                 Ok(true)
             }
             LoadEventDelayReleased { document_id } => {

@@ -1243,7 +1243,10 @@ fn cursor_continue(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    cursor.continue_(args.first(), ec)?;
+    let key = args
+        .first()
+        .filter(|value| !Types::value_is_undefined(value));
+    cursor.continue_(key, ec)?;
     Ok(ec.value_undefined())
 }
 
@@ -1266,9 +1269,10 @@ fn cursor_update(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let cursor = cursor_from_receiver(this, ec)?;
-    let undefined = ec.value_undefined();
-    let value = args.first().cloned().unwrap_or(undefined);
-    cursor.update(&value, ec)
+    let Some(value) = args.first() else {
+        return Err(ec.new_type_error("update requires a value argument"));
+    };
+    cursor.update(value, ec)
 }
 
 fn cursor_delete(

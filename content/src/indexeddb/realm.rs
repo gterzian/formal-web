@@ -18,9 +18,14 @@ pub(crate) struct RealmIdbInfo {
 
     /// The realm's agent event loop identifier.
     pub(crate) env: ipc_messages::content::EventLoopId,
+}
 
-    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
-    pub(crate) storage_key: Option<String>,
+pub(crate) fn realm_storage_key(
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Option<String>, Types> {
+    with_global_scope(ec, |global_scope, _ec| {
+        Ok(obtain_a_storage_key(global_scope))
+    })
 }
 
 pub(crate) fn realm_idb_info(
@@ -44,7 +49,6 @@ pub(crate) fn realm_idb_info(
                 document_id,
             },
             env,
-            storage_key: obtain_a_storage_key(global_scope),
         }))
     })?;
     outcome.ok_or_else(|| {
@@ -97,6 +101,18 @@ pub(crate) fn with_idb_factory<R>(
     with_global_scope(ec, |global_scope, ec| {
         let factory = global_scope.indexed_db(ec)?;
         f(&factory, ec)
+    })
+}
+
+pub(crate) fn with_existing_idb_factory<R>(
+    ec: &mut dyn ExecutionContext<Types>,
+    f: impl FnOnce(&IdbFactory, &mut dyn ExecutionContext<Types>) -> Completion<R, Types>,
+) -> Completion<Option<R>, Types> {
+    with_global_scope(ec, |global_scope, ec| {
+        let Some(factory) = global_scope.existing_indexed_db(ec) else {
+            return Ok(None);
+        };
+        Ok(Some(f(&factory, ec)?))
     })
 }
 
