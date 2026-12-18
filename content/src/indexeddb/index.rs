@@ -1,4 +1,10 @@
-use ipc_messages::indexeddb::{IdbCursorDirection, IdbKeyPath, IdbName, IdbOperation, IdbSource};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ipc_messages::indexeddb::{
+    IdbCursorDirection, IdbGetAllKind, IdbKeyPath, IdbName, IdbOperation, IdbSource,
+    IdbTransactionMode, Request as NetworkIndexedDbRequest,
+};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
@@ -6,10 +12,11 @@ use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::key_path::key_path_to_js_value;
 use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
 use crate::indexeddb::object_store::IdbObjectStore;
-use crate::indexeddb::realm::with_idb_factory;
+use crate::indexeddb::realm::{realm_idb_info, send_indexeddb_request, with_idb_factory};
 use crate::indexeddb::request::{
     RequestSourceObject, RetrieveMultipleItemsSource, asynchronously_execute_request,
-    create_a_request_to_retrieve_multiple_items, request_value,
+    create_a_request_to_retrieve_multiple_items,
+    create_a_request_to_retrieve_multiple_items_with_options, request_value,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -37,11 +44,15 @@ pub(crate) struct IdbIndex {
 
     /// The associated object store handle's object store name.
     #[ignore_trace]
-    pub(crate) store: IdbName,
+    pub(crate) store: Rc<RefCell<IdbName>>,
 
     /// <https://w3c.github.io/IndexedDB/#index-handle-name>
     #[ignore_trace]
-    pub(crate) name: IdbName,
+    pub(crate) name: Rc<RefCell<IdbName>>,
+
+    /// The index's name before this upgrade transaction, for aborts.
+    #[ignore_trace]
+    pub(crate) original_name: Option<IdbName>,
 
     /// <https://w3c.github.io/IndexedDB/#index-key-path>
     #[ignore_trace]
@@ -66,6 +77,7 @@ impl IdbIndex {
         object_store_handle: IdbObjectStore,
         store: IdbName,
         name: IdbName,
+        original_name: Option<IdbName>,
         key_path: IdbKeyPath,
         unique: bool,
         multi_entry: bool,
@@ -77,13 +89,22 @@ impl IdbIndex {
             transaction: transaction_id,
             transaction_object: gc_cell_new(transaction, ec),
             object_store_handle: gc_cell_new(object_store_handle, ec),
-            store,
-            name,
+            store: Rc::new(RefCell::new(store)),
+            name: Rc::new(RefCell::new(name)),
+            original_name,
             key_path,
             unique,
             multi_entry,
             key_path_cache: gc_cell_new(None, ec),
         }
+    }
+
+    pub(crate) fn name_value(&self) -> IdbName {
+        self.name.borrow().clone()
+    }
+
+    pub(crate) fn store_value(&self) -> IdbName {
+        self.store.borrow().clone()
     }
 
     pub(crate) fn create(
@@ -108,9 +129,116 @@ impl IdbIndex {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
-    pub(crate) fn name(&self) -> &IdbName {
+    pub(crate) fn name(&self) -> IdbName {
         // The name getter steps are to return this’s name.
-        &self.name
+        self.name_value()
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
+    pub(crate) fn set_name(
+        &self,
+        name: IdbName,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let info = realm_idb_info(ec)?;
+        with_idb_factory(ec, |factory, ec| {
+            // Step 2: Let transaction be this’s transaction.
+            let transaction = self.transaction_object.get(ec);
+            // Step 3: Let index be this’s index.
+            let old_name = self.name_value();
+            let store_name = self.store_value();
+            let database = factory
+                .find_database(transaction.connection, ec)
+                .ok_or_else(|| {
+                    dom_exception_named_value("InvalidStateError", "missing database", ec)
+                })?;
+            // Step 4: If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
+            if transaction.mode != IdbTransactionMode::Versionchange {
+                return Err(dom_exception_named_value(
+                    "InvalidStateError",
+                    "not an upgrade transaction",
+                    ec,
+                ));
+            }
+            // Step 5: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
+            if transaction.state.get() != TransactionState::Active {
+                return Err(dom_exception_named_value(
+                    "TransactionInactiveError",
+                    "the transaction is not active",
+                    ec,
+                ));
+            }
+            // Step 6: If index or index’s object store has been deleted, throw an "InvalidStateError" DOMException.
+            let description = database.description.borrow();
+            let store_schema = description
+                .stores
+                .iter()
+                .find(|candidate| candidate.name == store_name);
+            let deleted = store_schema.is_none_or(|store_schema| {
+                !store_schema
+                    .indexes
+                    .iter()
+                    .any(|candidate| candidate.name == old_name)
+            });
+            if deleted {
+                return Err(dom_exception_named_value(
+                    "InvalidStateError",
+                    "the index has been deleted",
+                    ec,
+                ));
+            }
+            // Step 7: If index’s name is equal to name, terminate these steps.
+            if old_name == name {
+                return Ok(());
+            }
+            // Step 8: If an index named name already exists in index’s object store, throw a "ConstraintError" DOMException.
+            let exists = store_schema.is_some_and(|store_schema| {
+                store_schema
+                    .indexes
+                    .iter()
+                    .any(|candidate| candidate.name == name)
+            });
+            if exists {
+                return Err(dom_exception_named_value(
+                    "ConstraintError",
+                    "an index with that name already exists",
+                    ec,
+                ));
+            }
+            // Step 9: Set index’s name to name.
+            drop(description);
+            *self.name.borrow_mut() = name.clone();
+            {
+                let mut description = database.description.borrow_mut();
+                if let Some(store_schema) = description
+                    .stores
+                    .iter_mut()
+                    .find(|candidate| candidate.name == store_name)
+                {
+                    if let Some(index_schema) = store_schema
+                        .indexes
+                        .iter_mut()
+                        .find(|candidate| candidate.name == old_name)
+                    {
+                        index_schema.name = name.clone();
+                    }
+                    store_schema
+                        .indexes
+                        .sort_by(|left, right| left.name.cmp(&right.name));
+                }
+            }
+            // Step 10: Set this’s name to name.
+            send_indexeddb_request(
+                ec,
+                NetworkIndexedDbRequest::RenameIndex {
+                    reply: info.reply,
+                    transaction: transaction.id,
+                    store: store_name,
+                    old_name,
+                    new_name: name,
+                },
+            )
+        })
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-objectstore>
@@ -155,18 +283,20 @@ impl IdbIndex {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<IdbTransaction, Types> {
         let transaction = self.transaction_object.get(ec);
+        let store_name = self.store_value();
+        let index_name = self.name_value();
         let deleted = match factory.find_database(transaction.connection, ec) {
             Some(database) => !database
                 .description
                 .borrow()
                 .stores
                 .iter()
-                .find(|candidate| candidate.name == self.store)
+                .find(|candidate| candidate.name == store_name)
                 .is_some_and(|store_schema| {
                     store_schema
                         .indexes
                         .iter()
-                        .any(|candidate| candidate.name == self.name)
+                        .any(|candidate| candidate.name == index_name)
                 }),
             None => true,
         };
@@ -207,8 +337,8 @@ impl IdbIndex {
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a referenced value from an index with the current Realm record, index, and range.
         let source = IdbSource::Index {
-            store: self.store.clone(),
-            index: self.name.clone(),
+            store: self.store_value(),
+            index: self.name_value(),
         };
         let operation = IdbOperation::Get {
             source: source.clone(),
@@ -239,8 +369,8 @@ impl IdbIndex {
         })?;
         // Step 6: Let operation be an algorithm to run retrieve a value from an index with index and range.
         let source = IdbSource::Index {
-            store: self.store.clone(),
-            index: self.name.clone(),
+            store: self.store_value(),
+            index: self.name_value(),
         };
         let operation = IdbOperation::Get {
             source: source.clone(),
@@ -285,6 +415,25 @@ impl IdbIndex {
         )
     }
 
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-getallrecords>
+    pub(crate) fn get_all_records(
+        &self,
+        query: Option<&JsValue>,
+        count: Option<u64>,
+        direction: IdbCursorDirection,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Return the result of creating a request to retrieve multiple items with the current Realm record, this, "record", and options. Rethrow any exceptions.
+        create_a_request_to_retrieve_multiple_items_with_options(
+            RetrieveMultipleItemsSource::Index(self),
+            IdbGetAllKind::Record,
+            query,
+            count,
+            direction,
+            ec,
+        )
+    }
+
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-count>
     pub(crate) fn count(
         &self,
@@ -305,8 +454,8 @@ impl IdbIndex {
             None => None,
         };
         let source = IdbSource::Index {
-            store: self.store.clone(),
-            index: self.name.clone(),
+            store: self.store_value(),
+            index: self.name_value(),
         };
         let operation = IdbOperation::Count {
             source: source.clone(),
@@ -345,8 +494,8 @@ impl IdbIndex {
         // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to false.
         // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
         let source = IdbSource::Index {
-            store: self.store.clone(),
-            index: self.name.clone(),
+            store: self.store_value(),
+            index: self.name_value(),
         };
         let operation = IdbOperation::OpenCursor {
             source: source.clone(),
@@ -388,8 +537,8 @@ impl IdbIndex {
         // Step 6: Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to true.
         // Step 7: Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
         let source = IdbSource::Index {
-            store: self.store.clone(),
-            index: self.name.clone(),
+            store: self.store_value(),
+            index: self.name_value(),
         };
         let operation = IdbOperation::OpenCursor {
             source: source.clone(),
@@ -412,8 +561,8 @@ impl IdbIndex {
         with_idb_factory(ec, |factory, ec| {
             let transaction = self.validate_access(factory, ec)?;
             let source = IdbSource::Index {
-                store: self.store.clone(),
-                index: self.name.clone(),
+                store: self.store_value(),
+                index: self.name_value(),
             };
             let request = asynchronously_execute_request(
                 &transaction,

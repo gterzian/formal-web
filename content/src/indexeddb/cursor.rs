@@ -11,7 +11,7 @@ use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key::{
     KeyPathExtraction, compare_two_keys, convert_key_to_value, convert_value_to_key,
-    extract_a_key_from_a_value_using_a_key_path, js_value_to_serialized_record,
+    extract_a_key_from_a_value_using_a_key_path,
 };
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::with_idb_factory;
@@ -540,7 +540,7 @@ impl IdbCursor {
             let transaction = self.validate_access(factory, true, ec)?;
             // Step 7: Let targetRealm be a user-agent defined Realm.
             // Step 8: Let clone be a clone of value in targetRealm during transaction. Rethrow any exceptions.
-            let serialized = js_value_to_serialized_record(value, ec)?;
+            let serialized = transaction.clone_a_value(value, ec)?;
             // Step 9: If this’s effective object store uses in-line keys, then:
             // Step 9.1: Let kpk be the result of extracting a key from a value using a key path with clone and the key path of this’s effective object store. Rethrow any exceptions.
             // Step 9.2: If kpk is failure, invalid, or not equal to this’s effective key, throw a "DataError" DOMException.

@@ -131,7 +131,8 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     };
     use crate::indexeddb::{
         IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange,
-        IdbObjectStore, IdbOpenDBRequest, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
+        IdbObjectStore, IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction,
+        IdbVersionChangeEvent,
     };
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
@@ -251,6 +252,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(IdbKeyRange);
     reg!(IdbCursor);
     reg!(IdbCursorWithValue);
+    reg!(IdbRecord);
 
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, UIEvent, Event>(engine);
@@ -496,7 +498,8 @@ fn setup_worker_realm(
     };
     use crate::indexeddb::{
         IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange,
-        IdbObjectStore, IdbOpenDBRequest, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
+        IdbObjectStore, IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction,
+        IdbVersionChangeEvent,
     };
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
@@ -623,6 +626,7 @@ fn setup_worker_realm(
     reg!(IdbKeyRange);
     reg!(IdbCursor);
     reg!(IdbCursorWithValue);
+    reg!(IdbRecord);
 
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, MessageEvent, Event>(engine);

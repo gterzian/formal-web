@@ -145,8 +145,7 @@ fn convert_value_to_key_inner(
     }
     if ec.is_array(value)? {
         // Step 3.11: Let len be ? ToLength( ? Get(input, "length")).
-        let length_value =
-            EcmascriptHost::get(ec, &object, "length").map_err(|_| invalid_key(ec))?;
+        let length_value = EcmascriptHost::get(ec, &object, "length")?;
         let length = Types::value_as_number(&length_value).unwrap_or(0.0);
         if !(0.0..=9_007_199_254_740_991.0).contains(&length) {
             return Err(invalid_key(ec));
@@ -165,8 +164,7 @@ fn convert_value_to_key_inner(
                 return Err(invalid_key(ec));
             }
             // Step 3.15.3: Let entry be ? Get(input, index).
-            let item = ExecutionContext::get(ec, object.clone(), property_key)
-                .map_err(|_| invalid_key(ec))?;
+            let item = ExecutionContext::get(ec, object.clone(), property_key)?;
             // Step 3.15.4: Let key be the result of converting a value to a key with arguments entry and seen.
             // Step 3.15.5: ReturnIfAbrupt(key).
             // Step 3.15.6: If key is "invalid value" or "invalid type" abort these steps and return "invalid value".
@@ -304,7 +302,7 @@ pub(crate) fn convert_key_to_value(
             // Step 3.11: Let len be value’s size.
             let length_key = ec.property_key_from_str("length");
             let length = ec.value_from_number(items.len() as f64);
-            ec.set(array.clone(), length_key, length, true)?;
+            ec.create_data_property(array.clone(), length_key, length)?;
             // Step 3.12: Let index be 0.
             // Step 3.13: While index is less than len:
             for (index, item) in items.iter().enumerate() {
@@ -312,7 +310,7 @@ pub(crate) fn convert_key_to_value(
                 let value = convert_key_to_value(item, ec)?;
                 // Step 3.13.2: Let status be CreateDataProperty(array, index, entry).
                 let property_key = ec.property_key_from_index(index as u32);
-                ec.set(array.clone(), property_key, value, true)?;
+                ec.create_data_property(array.clone(), property_key, value)?;
                 // Step 3.13.3: Assert: status is true.
                 // Step 3.13.4: Increase index by 1.
             }

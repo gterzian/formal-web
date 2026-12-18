@@ -256,6 +256,9 @@ pub enum IdbRequestResult {
     /// <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-object-store>
     ValueList(Vec<IdbValue>),
 
+    /// <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-object-store>
+    RecordList(Vec<IdbRecordValue>),
+
     /// <https://w3c.github.io/IndexedDB/#count-the-records-in-a-range>
     Count(u64),
 
@@ -271,6 +274,19 @@ pub struct IdbValue {
 
     /// The record's serialized value.
     pub value: Option<SerializedRecord>,
+}
+
+/// One record snapshot of a multiple-item retrieval result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdbRecordValue {
+    /// <https://w3c.github.io/IndexedDB/#dom-idbrecord-key>
+    pub key: IdbKey,
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbrecord-primarykey>
+    pub primary_key: IdbKey,
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbrecord-value>
+    pub value: SerializedRecord,
 }
 
 /// Model-local snapshot of the cursor state produced by a cursor operation (<https://w3c.github.io/IndexedDB/#iterate-a-cursor>).
@@ -315,6 +331,16 @@ pub enum IdbSource {
     Index { store: IdbName, index: IdbName },
 }
 
+/// What kind of item a multiple-item retrieval returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbGetAllKind {
+    Value,
+
+    Key,
+
+    Record,
+}
+
 /// The database operation performed by step 5.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IdbOperation {
@@ -338,7 +364,7 @@ pub enum IdbOperation {
         range: Option<IdbKeyRange>,
         count: Option<u64>,
         direction: IdbCursorDirection,
-        key_only: bool,
+        kind: IdbGetAllKind,
     },
     Delete {
         store: IdbName,
@@ -433,6 +459,19 @@ pub enum Request {
         transaction: u64,
         store: IdbName,
         index: IdbName,
+    },
+    RenameObjectStore {
+        reply: IdbReplyTarget,
+        transaction: u64,
+        old_name: IdbName,
+        new_name: IdbName,
+    },
+    RenameIndex {
+        reply: IdbReplyTarget,
+        transaction: u64,
+        store: IdbName,
+        old_name: IdbName,
+        new_name: IdbName,
     },
     ExecuteRequest {
         reply: IdbReplyTarget,

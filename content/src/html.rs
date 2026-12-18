@@ -547,9 +547,18 @@ pub(crate) fn create_a_new_realm(
     // window environment settings object) is performed by the same call, which
     // is why this function returns the settings object rather than a bare realm
     // execution context.
-    let new_document_registry = match parent_engine.as_mut() {
+    let creator_wiring = match parent_engine.as_mut() {
         Some(engine) => with_global_scope(&mut **engine, |global_scope, _ec| {
-            Ok(global_scope.new_document_registry())
+            Ok(Some((
+                global_scope.new_document_registry(),
+                global_scope.trace_sender(),
+                global_scope.worker_owner_inbox(),
+                global_scope.network_extension_sender(),
+                global_scope.event_loop_id(),
+                global_scope.content_command_sender(),
+                global_scope.indexed_db_next_id(),
+                global_scope.network_partition_event_loop_id(),
+            )))
         })
         .map_err(|error| {
             format!(
@@ -578,13 +587,41 @@ pub(crate) fn create_a_new_realm(
         .with_object_any(&global_object)
         .and_then(|data| data.downcast_ref::<Window>().cloned())
         .ok_or_else(|| String::from("realm global object is not a Window"))?;
-    // The new realm registers `window.open` documents in the creator's
-    // registry, which the content process drains.
-    if let Some(registry) = new_document_registry {
+    if let Some((
+        new_document_registry,
+        trace_sender,
+        worker_owner_inbox,
+        network_extension_sender,
+        event_loop_id,
+        content_command_sender,
+        indexed_db_next_id,
+        network_partition_event_loop_id,
+    )) = creator_wiring
+    {
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
-                global_scope.set_new_document_registry(registry);
+                if let Some(registry) = new_document_registry {
+                    global_scope.set_new_document_registry(registry);
+                }
+                global_scope.set_trace_sender(trace_sender);
+                if let Some(worker_owner_inbox) = worker_owner_inbox {
+                    global_scope.set_worker_owner_inbox(worker_owner_inbox);
+                }
+                if let Some(network_extension_sender) = network_extension_sender {
+                    global_scope.set_network_extension_sender(network_extension_sender);
+                }
+                if let Some(event_loop_id) = event_loop_id {
+                    global_scope.set_event_loop_id(event_loop_id);
+                }
+                if let Some(content_command_sender) = content_command_sender {
+                    global_scope.set_content_command_sender(content_command_sender);
+                }
+                global_scope.set_indexed_db_next_id(indexed_db_next_id);
+                if let Some(network_partition_event_loop_id) = network_partition_event_loop_id {
+                    global_scope
+                        .set_network_partition_event_loop_id(network_partition_event_loop_id);
+                }
                 Ok(())
             },
         )

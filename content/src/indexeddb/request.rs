@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
-    IdbCursorDirection, IdbError, IdbName, IdbOperation, IdbSource,
+    IdbCursorDirection, IdbError, IdbGetAllKind, IdbKeyRange, IdbName, IdbOperation, IdbSource,
     Request as NetworkIndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
@@ -279,28 +279,24 @@ pub(crate) enum RetrieveMultipleItemsSource<'a> {
     Index(&'a IdbIndex),
 }
 
-/// <https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items>
-pub(crate) fn create_a_request_to_retrieve_multiple_items(
+fn resolve_retrieve_multiple_items_source(
     source_handle: RetrieveMultipleItemsSource<'_>,
-    kind: &str,
-    query_or_options: Option<&JsValue>,
-    count: Option<u64>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsValue, Types> {
-    let (transaction, source) = with_idb_factory(ec, |factory, ec| {
+) -> Completion<(IdbTransaction, IdbSource, RequestSourceObject), Types> {
+    with_idb_factory(ec, |factory, ec| {
         // Step 1: Let source be an index or an object store from sourceHandle.
         let (transaction_id, source) = match &source_handle {
             RetrieveMultipleItemsSource::ObjectStore(store) => (
                 store.transaction,
                 IdbSource::ObjectStore {
-                    store: store.name.clone(),
+                    store: store.name_value(),
                 },
             ),
             RetrieveMultipleItemsSource::Index(index) => (
                 index.transaction,
                 IdbSource::Index {
-                    store: index.store.clone(),
-                    index: index.name.clone(),
+                    store: index.store_value(),
+                    index: index.name_value(),
                 },
             ),
         };
@@ -318,7 +314,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
                     .borrow()
                     .stores
                     .iter()
-                    .any(|candidate| candidate.name == store.name),
+                    .any(|candidate| candidate.name == store.name_value()),
                 None => true,
             },
             RetrieveMultipleItemsSource::Index(index) => match &database {
@@ -327,12 +323,12 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
                     .borrow()
                     .stores
                     .iter()
-                    .find(|candidate| candidate.name == index.store)
+                    .find(|candidate| candidate.name == index.store_value())
                     .is_some_and(|store_schema| {
                         !store_schema
                             .indexes
                             .iter()
-                            .any(|candidate| candidate.name == index.name)
+                            .any(|candidate| candidate.name == index.name_value())
                     }),
                 None => false,
             },
@@ -352,7 +348,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
                     .borrow()
                     .stores
                     .iter()
-                    .any(|candidate| candidate.name == index.store),
+                    .any(|candidate| candidate.name == index.store_value()),
                 None => true,
             };
             if store_deleted {
@@ -373,8 +369,61 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
                 ec,
             ));
         }
-        Ok((transaction, source))
-    })?;
+        let source_object = match &source_handle {
+            RetrieveMultipleItemsSource::ObjectStore(store) => {
+                RequestSourceObject::ObjectStore((*store).clone())
+            }
+            RetrieveMultipleItemsSource::Index(index) => {
+                RequestSourceObject::Index((*index).clone())
+            }
+        };
+        Ok((transaction, source, source_object))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_retrieve_multiple_items_request(
+    transaction: &IdbTransaction,
+    source: IdbSource,
+    source_object: RequestSourceObject,
+    kind: IdbGetAllKind,
+    range: Option<IdbKeyRange>,
+    count: Option<u64>,
+    direction: IdbCursorDirection,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    // Step 10: Let operation be an algorithm to run.
+    // Step 11: If source is an index, set operation to retrieve multiple items from an index with targetRealm, source, range, kind, direction, and count if given.
+    // Step 12: Else set operation to retrieve multiple items from an object store with targetRealm, source, range, kind, direction, and count if given.
+    let operation = IdbOperation::GetAll {
+        source: source.clone(),
+        range,
+        count,
+        direction,
+        kind,
+    };
+    // Step 13: Return the result (an IDBRequest) of running asynchronously execute a request with sourceHandle and operation.
+    let request = asynchronously_execute_request(
+        transaction,
+        source,
+        Some(source_object),
+        operation,
+        None,
+        ec,
+    )?;
+    request_value(&request, ec)
+}
+
+/// <https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items>
+pub(crate) fn create_a_request_to_retrieve_multiple_items(
+    source_handle: RetrieveMultipleItemsSource<'_>,
+    kind: &str,
+    query_or_options: Option<&JsValue>,
+    count: Option<u64>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let (transaction, source, source_object) =
+        resolve_retrieve_multiple_items_source(source_handle, ec)?;
     // Step 6: Let range be a key range.
     let mut range = None;
     // Step 7: Let direction be a cursor direction.
@@ -425,32 +474,47 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
                 .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?
         };
     }
-    // Step 10: Let operation be an algorithm to run.
-    // Step 11: If source is an index, set operation to retrieve multiple items from an index with targetRealm, source, range, kind, direction, and count if given.
-    // Step 12: Else set operation to retrieve multiple items from an object store with targetRealm, source, range, kind, direction, and count if given.
-    let operation = IdbOperation::GetAll {
-        source: source.clone(),
-        range: range.clone(),
-        count,
-        direction,
-        key_only: kind == "key",
+    let kind = match kind {
+        "key" => IdbGetAllKind::Key,
+        "record" => IdbGetAllKind::Record,
+        _ => IdbGetAllKind::Value,
     };
-    let source_object = match &source_handle {
-        RetrieveMultipleItemsSource::ObjectStore(store) => {
-            RequestSourceObject::ObjectStore((*store).clone())
-        }
-        RetrieveMultipleItemsSource::Index(index) => RequestSourceObject::Index((*index).clone()),
-    };
-    // Step 13: Return the result (an IDBRequest) of running asynchronously execute a request with sourceHandle and operation.
-    let request = asynchronously_execute_request(
+    create_retrieve_multiple_items_request(
         &transaction,
         source,
-        Some(source_object),
-        operation,
-        None,
+        source_object,
+        kind,
+        range,
+        count,
+        direction,
         ec,
-    )?;
-    request_value(&request, ec)
+    )
+}
+
+pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
+    source_handle: RetrieveMultipleItemsSource<'_>,
+    kind: IdbGetAllKind,
+    query: Option<&JsValue>,
+    count: Option<u64>,
+    direction: IdbCursorDirection,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let (transaction, source, source_object) =
+        resolve_retrieve_multiple_items_source(source_handle, ec)?;
+    let range = match query {
+        Some(value) => convert_a_value_to_a_key_range(value, false, ec)?,
+        None => None,
+    };
+    create_retrieve_multiple_items_request(
+        &transaction,
+        source,
+        source_object,
+        kind,
+        range,
+        count,
+        direction,
+        ec,
+    )
 }
 
 /// <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>

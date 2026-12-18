@@ -1,6 +1,9 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use ipc_messages::indexeddb::{
-    IdbCursorDirection, IdbIndexSchema, IdbKeyPath, IdbName, IdbOperation, IdbSource,
-    IdbTransactionMode, Request as NetworkIndexedDbRequest,
+    IdbCursorDirection, IdbGetAllKind, IdbIndexSchema, IdbKeyPath, IdbName, IdbOperation,
+    IdbSource, IdbTransactionMode, Request as NetworkIndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -9,7 +12,7 @@ use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key::{
     KeyPathExtraction, check_that_a_key_could_be_injected_into_a_value, convert_value_to_key,
-    extract_a_key_from_a_value_using_a_key_path, is_valid_key_path, js_value_to_serialized_record,
+    extract_a_key_from_a_value_using_a_key_path, is_valid_key_path,
 };
 use crate::indexeddb::key_path::{key_path_to_js_value, parse_key_path_option};
 use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
@@ -19,7 +22,8 @@ use crate::indexeddb::realm::{
 };
 use crate::indexeddb::request::{
     IdbRequest, RequestSourceObject, RetrieveMultipleItemsSource, asynchronously_execute_request,
-    create_a_request_to_retrieve_multiple_items, request_value, transaction_value,
+    create_a_request_to_retrieve_multiple_items,
+    create_a_request_to_retrieve_multiple_items_with_options, request_value, transaction_value,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -44,7 +48,11 @@ pub(crate) struct IdbObjectStore {
 
     /// <https://w3c.github.io/IndexedDB/#object-store-handle-name>
     #[ignore_trace]
-    pub(crate) name: IdbName,
+    pub(crate) name: Rc<RefCell<IdbName>>,
+
+    /// The store's name before this upgrade transaction, for aborts.
+    #[ignore_trace]
+    pub(crate) original_name: Option<IdbName>,
 
     /// <https://w3c.github.io/IndexedDB/#object-store-key-path>
     #[ignore_trace]
@@ -62,6 +70,7 @@ impl IdbObjectStore {
     pub(crate) fn new(
         transaction: IdbTransaction,
         name: IdbName,
+        original_name: Option<IdbName>,
         key_path: IdbKeyPath,
         auto_increment: bool,
         ec: &mut dyn ExecutionContext<Types>,
@@ -71,11 +80,16 @@ impl IdbObjectStore {
             reflector: None,
             transaction: transaction_id,
             transaction_object: gc_cell_new(transaction, ec),
-            name,
+            name: Rc::new(RefCell::new(name)),
+            original_name,
             key_path,
             auto_increment,
             key_path_cache: gc_cell_new(None, ec),
         }
+    }
+
+    pub(crate) fn name_value(&self) -> IdbName {
+        self.name.borrow().clone()
     }
 
     pub(crate) fn create(
@@ -100,9 +114,114 @@ impl IdbObjectStore {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-name>
-    pub(crate) fn name(&self) -> &IdbName {
+    pub(crate) fn name(&self) -> IdbName {
         // The name getter steps are to return this’s name.
-        &self.name
+        self.name_value()
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-name>
+    pub(crate) fn set_name(
+        &self,
+        name: IdbName,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let info = realm_idb_info(ec)?;
+        with_idb_factory(ec, |factory, ec| {
+            // Step 2: Let transaction be this’s transaction.
+            let transaction = self.transaction_object.get(ec);
+            // Step 3: Let store be this’s object store.
+            let old_name = self.name_value();
+            let database = factory
+                .find_database(transaction.connection, ec)
+                .ok_or_else(|| {
+                    dom_exception_named_value("InvalidStateError", "missing database", ec)
+                })?;
+            // Step 4: If store has been deleted, throw an "InvalidStateError" DOMException.
+            let deleted = !database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == old_name);
+            if deleted {
+                return Err(dom_exception_named_value(
+                    "InvalidStateError",
+                    "the object store has been deleted",
+                    ec,
+                ));
+            }
+            // Step 5: If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
+            if transaction.mode != IdbTransactionMode::Versionchange {
+                return Err(dom_exception_named_value(
+                    "InvalidStateError",
+                    "not an upgrade transaction",
+                    ec,
+                ));
+            }
+            // Step 6: If transaction’s state is not active, throw a "TransactionInactiveError" DOMException.
+            if transaction.state.get() != TransactionState::Active {
+                return Err(dom_exception_named_value(
+                    "TransactionInactiveError",
+                    "the transaction is not active",
+                    ec,
+                ));
+            }
+            // Step 7: If store’s name is equal to name, terminate these steps.
+            if old_name == name {
+                return Ok(());
+            }
+            // Step 8: If an object store named name already exists in store’s database, throw a "ConstraintError" DOMException.
+            let exists = database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == name);
+            if exists {
+                return Err(dom_exception_named_value(
+                    "ConstraintError",
+                    "an object store with that name already exists",
+                    ec,
+                ));
+            }
+            // Step 9: Set store’s name to name.
+            *self.name.borrow_mut() = name.clone();
+            {
+                let mut description = database.description.borrow_mut();
+                if let Some(store_schema) = description
+                    .stores
+                    .iter_mut()
+                    .find(|candidate| candidate.name == old_name)
+                {
+                    store_schema.name = name.clone();
+                }
+                description
+                    .stores
+                    .sort_by(|left, right| left.name.cmp(&right.name));
+            }
+            {
+                let mut scope = transaction.scope.borrow_mut();
+                if let Some(entry) = scope.iter_mut().find(|entry| **entry == old_name) {
+                    *entry = name.clone();
+                }
+                scope.sort();
+            }
+            for index in transaction.indexes.get(ec) {
+                if *index.store.borrow() == old_name {
+                    *index.store.borrow_mut() = name.clone();
+                }
+            }
+            // Step 10: Set this’s name to name.
+            send_indexeddb_request(
+                ec,
+                NetworkIndexedDbRequest::RenameObjectStore {
+                    reply: info.reply,
+                    transaction: transaction.id,
+                    old_name,
+                    new_name: name,
+                },
+            )
+        })
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-keypath>
@@ -135,7 +254,7 @@ impl IdbObjectStore {
                 .borrow()
                 .stores
                 .iter()
-                .find(|candidate| candidate.name == self.name)
+                .find(|candidate| candidate.name == self.name_value())
                 .map(|candidate| {
                     candidate
                         .indexes
@@ -180,7 +299,7 @@ impl IdbObjectStore {
                 .borrow()
                 .stores
                 .iter()
-                .any(|candidate| candidate.name == self.name),
+                .any(|candidate| candidate.name == self.name_value()),
             None => true,
         };
         if deleted {
@@ -274,7 +393,7 @@ impl IdbObjectStore {
             };
             // Step 9: Let targetRealm be a user-agent defined Realm.
             // Step 10: Let clone be a clone of value in targetRealm during transaction. Rethrow any exceptions.
-            let serialized = js_value_to_serialized_record(value, ec)?;
+            let serialized = transaction.clone_a_value(value, ec)?;
             // Step 11: If store uses in-line keys, then:
             if uses_inline_keys {
                 // Step 11.1: Let kpk be the result of extracting a key from a value using a key path with clone and store’s key path. Rethrow any exceptions.
@@ -319,15 +438,16 @@ impl IdbObjectStore {
                 }
             }
             // Step 12: Let operation be an algorithm to run store a record into an object store with store, clone, key, and no-overwrite flag.
+            let store_name = self.name_value();
             let operation = if no_overwrite {
                 IdbOperation::Add {
-                    store: self.name.clone(),
+                    store: store_name.clone(),
                     value: serialized,
                     key: explicit_key,
                 }
             } else {
                 IdbOperation::Put {
-                    store: self.name.clone(),
+                    store: store_name.clone(),
                     value: serialized,
                     key: explicit_key,
                 }
@@ -335,9 +455,7 @@ impl IdbObjectStore {
             // Step 13: Return the result (an IDBRequest) of running asynchronously execute a request with handle and operation.
             let req = asynchronously_execute_request(
                 &transaction,
-                IdbSource::ObjectStore {
-                    store: self.name.clone(),
-                },
+                IdbSource::ObjectStore { store: store_name },
                 Some(RequestSourceObject::ObjectStore(self.clone())),
                 operation,
                 None,
@@ -350,7 +468,7 @@ impl IdbObjectStore {
     /// Builds the `store` field of the request's source (<https://w3c.github.io/IndexedDB/#request-source>).
     fn source_for_store(&self) -> IdbSource {
         IdbSource::ObjectStore {
-            store: self.name.clone(),
+            store: self.name_value(),
         }
     }
 
@@ -396,7 +514,7 @@ impl IdbObjectStore {
         })?;
         // Step 7: Let operation be an algorithm to run delete records from an object store with store and range.
         let operation = IdbOperation::Delete {
-            store: self.name.clone(),
+            store: self.name_value(),
             key: range,
         };
         // Step 8: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
@@ -416,7 +534,7 @@ impl IdbObjectStore {
         })?;
         // Step 6: Let operation be an algorithm to run clear an object store with store.
         let operation = IdbOperation::Clear {
-            store: self.name.clone(),
+            store: self.name_value(),
         };
         // Step 7: Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
         self.add_request_operation(self.source_for_store(), operation, ec)
@@ -510,6 +628,25 @@ impl IdbObjectStore {
             "key",
             query_or_options,
             count,
+            ec,
+        )
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallrecords>
+    pub(crate) fn get_all_records(
+        &self,
+        query: Option<&JsValue>,
+        count: Option<u64>,
+        direction: IdbCursorDirection,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Return the result of creating a request to retrieve multiple items with the current Realm record, this, "record", and options. Rethrow any exceptions.
+        create_a_request_to_retrieve_multiple_items_with_options(
+            RetrieveMultipleItemsSource::ObjectStore(self),
+            IdbGetAllKind::Record,
+            query,
+            count,
+            direction,
             ec,
         )
     }
@@ -646,13 +783,14 @@ impl IdbObjectStore {
                 ));
             }
             // Step 4: If store has been deleted, throw an "InvalidStateError" DOMException.
+            let store_name = self.name_value();
             let deleted = match factory.find_database(transaction.connection, ec) {
                 Some(database) => !database
                     .description
                     .borrow()
                     .stores
                     .iter()
-                    .any(|candidate| candidate.name == self.name),
+                    .any(|candidate| candidate.name == store_name),
                 None => true,
             };
             if deleted {
@@ -681,7 +819,7 @@ impl IdbObjectStore {
                 description
                     .stores
                     .iter()
-                    .find(|candidate| candidate.name == self.name)
+                    .find(|candidate| candidate.name == store_name)
                     .is_some_and(|store_schema| {
                         store_schema.indexes.iter().any(|index| index.name == name)
                     })
@@ -717,7 +855,7 @@ impl IdbObjectStore {
                 match description
                     .stores
                     .iter_mut()
-                    .find(|candidate| candidate.name == self.name)
+                    .find(|candidate| candidate.name == store_name)
                 {
                     Some(store_schema) => {
                         // Step 11: Let index be a new index in store. Set index’s name to name, key path to keyPath, unique flag to unique, and multiEntry flag to multiEntry.
@@ -748,8 +886,9 @@ impl IdbObjectStore {
             let index = IdbIndex::new(
                 transaction.clone(),
                 self.clone(),
-                self.name.clone(),
+                store_name.clone(),
                 name.clone(),
+                None,
                 key_path.clone(),
                 unique,
                 multi_entry,
@@ -763,7 +902,7 @@ impl IdbObjectStore {
                 "IDBObjectStoreCreateIndex",
                 vec![
                     transaction_trace_id,
-                    self.name.to_rust_string(),
+                    store_name.to_rust_string(),
                     name.to_rust_string(),
                 ],
             );
@@ -772,7 +911,7 @@ impl IdbObjectStore {
                 NetworkIndexedDbRequest::CreateIndex {
                     reply: info.reply,
                     transaction: self.transaction,
-                    store: self.name.clone(),
+                    store: store_name,
                     name,
                     key_path,
                     unique,
@@ -803,13 +942,14 @@ impl IdbObjectStore {
                 ));
             }
             // Step 4: If store has been deleted, throw an "InvalidStateError" DOMException.
+            let store_name = self.name_value();
             let deleted = match factory.find_database(transaction.connection, ec) {
                 Some(database) => !database
                     .description
                     .borrow()
                     .stores
                     .iter()
-                    .any(|candidate| candidate.name == self.name),
+                    .any(|candidate| candidate.name == store_name),
                 None => true,
             };
             if deleted {
@@ -844,7 +984,7 @@ impl IdbObjectStore {
                 match description
                     .stores
                     .iter_mut()
-                    .find(|candidate| candidate.name == self.name)
+                    .find(|candidate| candidate.name == store_name)
                 {
                     Some(store_schema) => {
                         let before = store_schema.indexes.len();
@@ -879,14 +1019,14 @@ impl IdbObjectStore {
             transaction
                 .indexes
                 .borrow_mut(ec)
-                .retain(|index| !(index.store == self.name && index.name == name));
+                .retain(|index| !(index.store_value() == store_name && index.name_value() == name));
             let transaction_trace_id = trace_state_id(ec, self.transaction);
             log_trace(
                 ec,
                 "IDBObjectStoreDeleteIndex",
                 vec![
                     transaction_trace_id,
-                    self.name.to_rust_string(),
+                    store_name.to_rust_string(),
                     name.to_rust_string(),
                 ],
             );
@@ -895,7 +1035,7 @@ impl IdbObjectStore {
                 NetworkIndexedDbRequest::DeleteIndex {
                     reply: info.reply,
                     transaction: self.transaction,
-                    store: self.name.clone(),
+                    store: store_name,
                     index: name,
                 },
             )
@@ -913,13 +1053,14 @@ impl IdbObjectStore {
             // Step 2: Let store be this’s object store.
             let transaction = self.transaction_object.get(ec);
             // Step 3: If store has been deleted, throw an "InvalidStateError" DOMException.
+            let store_name = self.name_value();
             let deleted = match factory.find_database(transaction.connection, ec) {
                 Some(database) => !database
                     .description
                     .borrow()
                     .stores
                     .iter()
-                    .any(|candidate| candidate.name == self.name),
+                    .any(|candidate| candidate.name == store_name),
                 None => true,
             };
             if deleted {
@@ -939,7 +1080,7 @@ impl IdbObjectStore {
             }
             // Step 5: Let index be the index named name in this’s index set if one exists, or throw a "NotFoundError" DOMException otherwise.
             let index = transaction
-                .index_handle(&self.name, &index_name, factory, ec)?
+                .index_handle(&store_name, &index_name, factory, ec)?
                 .ok_or_else(|| {
                     dom_exception_named_value("NotFoundError", "the index was not found", ec)
                 })?;

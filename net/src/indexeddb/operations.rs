@@ -1,6 +1,7 @@
 use ipc_messages::indexeddb::{
-    IdbCursorData, IdbCursorDirection, IdbError, IdbIndexSchema, IdbKey, IdbKeyPath, IdbKeyRange,
-    IdbName, IdbObjectStoreSchema, IdbOperation, IdbRequestResult, IdbSource, IdbValue,
+    IdbCursorData, IdbCursorDirection, IdbError, IdbGetAllKind, IdbIndexSchema, IdbKey, IdbKeyPath,
+    IdbKeyRange, IdbName, IdbObjectStoreSchema, IdbOperation, IdbRecordValue, IdbRequestResult,
+    IdbSource, IdbValue,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use rusqlite::Connection;
@@ -79,6 +80,20 @@ pub(crate) enum SchemaChange {
 
         index: IdbName,
     },
+
+    RenameObjectStore {
+        old_name: IdbName,
+
+        new_name: IdbName,
+    },
+
+    RenameIndex {
+        store: IdbName,
+
+        old_name: IdbName,
+
+        new_name: IdbName,
+    },
 }
 
 /// Runs the database operation of step 5.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request> against one SQLite connection.
@@ -144,7 +159,7 @@ pub(crate) fn execute_operation(
             range,
             count,
             direction,
-            key_only,
+            kind,
         } => {
             outcome.result = match source {
                 IdbSource::ObjectStore { store } => retrieve_multiple_items_from_an_object_store(
@@ -153,7 +168,7 @@ pub(crate) fn execute_operation(
                     range.as_ref(),
                     *count,
                     *direction,
-                    *key_only,
+                    *kind,
                 )?,
                 IdbSource::Index { store, index } => retrieve_multiple_items_from_an_index(
                     connection,
@@ -162,7 +177,7 @@ pub(crate) fn execute_operation(
                     range.as_ref(),
                     *count,
                     *direction,
-                    *key_only,
+                    *kind,
                 )?,
             };
         }
@@ -344,6 +359,42 @@ pub(crate) fn apply_schema_change(
                 store_schema
                     .indexes
                     .retain(|index| index.name != *index_name);
+            }
+        }
+        SchemaChange::RenameObjectStore { old_name, new_name } => {
+            store::rename_object_store(connection, old_name, new_name)?;
+            if let Some(store_schema) = description
+                .stores
+                .iter_mut()
+                .find(|schema| schema.name == *old_name)
+            {
+                store_schema.name = new_name.clone();
+            }
+            description
+                .stores
+                .sort_by(|left, right| left.name.cmp(&right.name));
+        }
+        SchemaChange::RenameIndex {
+            store: store_name,
+            old_name,
+            new_name,
+        } => {
+            store::rename_index(connection, store_name, old_name, new_name)?;
+            if let Some(store_schema) = description
+                .stores
+                .iter_mut()
+                .find(|schema| schema.name == *store_name)
+            {
+                if let Some(index_schema) = store_schema
+                    .indexes
+                    .iter_mut()
+                    .find(|index| index.name == *old_name)
+                {
+                    index_schema.name = new_name.clone();
+                }
+                store_schema
+                    .indexes
+                    .sort_by(|left, right| left.name.cmp(&right.name));
             }
         }
     }
@@ -528,7 +579,7 @@ fn retrieve_multiple_items_from_an_object_store(
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
     direction: IdbCursorDirection,
-    key_only: bool,
+    kind: IdbGetAllKind,
 ) -> Result<IdbRequestResult, IdbError> {
     let store_row = store::load_store_row(connection, store)
         .map_err(internal_error)?
@@ -553,12 +604,11 @@ fn retrieve_multiple_items_from_an_object_store(
     // Step 6.10: Append recordSnapshot to list.
     // Step 7: Return list.
     // Note: key/value conversion and deserialization run in content; this returns the keys or serialized records.
-    if key_only {
-        Ok(IdbRequestResult::KeyList(
+    match kind {
+        IdbGetAllKind::Key => Ok(IdbRequestResult::KeyList(
             records.into_iter().map(|record| record.key).collect(),
-        ))
-    } else {
-        Ok(IdbRequestResult::ValueList(
+        )),
+        IdbGetAllKind::Value => Ok(IdbRequestResult::ValueList(
             records
                 .into_iter()
                 .map(|record| IdbValue {
@@ -566,7 +616,17 @@ fn retrieve_multiple_items_from_an_object_store(
                     value: Some(record.value),
                 })
                 .collect(),
-        ))
+        )),
+        IdbGetAllKind::Record => Ok(IdbRequestResult::RecordList(
+            records
+                .into_iter()
+                .map(|record| IdbRecordValue {
+                    primary_key: record.key.clone(),
+                    key: record.key,
+                    value: record.value,
+                })
+                .collect(),
+        )),
     }
 }
 
@@ -578,7 +638,7 @@ fn retrieve_multiple_items_from_an_index(
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
     direction: IdbCursorDirection,
-    key_only: bool,
+    kind: IdbGetAllKind,
 ) -> Result<IdbRequestResult, IdbError> {
     let store_row = store::load_store_row(connection, store)
         .map_err(internal_error)?
@@ -608,19 +668,27 @@ fn retrieve_multiple_items_from_an_index(
     // Step 5.11: Append recordSnapshot to list.
     // Step 6: Return list.
     // Note: key/value conversion and deserialization run in content; this returns the keys or serialized records.
-    if key_only {
-        Ok(IdbRequestResult::KeyList(
+    match kind {
+        IdbGetAllKind::Key => Ok(IdbRequestResult::KeyList(
             rows.into_iter().map(|row| row.primary_key).collect(),
-        ))
-    } else {
-        Ok(IdbRequestResult::ValueList(
+        )),
+        IdbGetAllKind::Value => Ok(IdbRequestResult::ValueList(
             rows.into_iter()
                 .map(|row| IdbValue {
                     key: row.primary_key,
                     value: Some(row.value),
                 })
                 .collect(),
-        ))
+        )),
+        IdbGetAllKind::Record => Ok(IdbRequestResult::RecordList(
+            rows.into_iter()
+                .map(|row| IdbRecordValue {
+                    key: row.key,
+                    primary_key: row.primary_key,
+                    value: row.value,
+                })
+                .collect(),
+        )),
     }
 }
 

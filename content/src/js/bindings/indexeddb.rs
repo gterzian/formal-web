@@ -2,7 +2,7 @@
 //!
 //! <https://w3c.github.io/IndexedDB/>
 
-use ipc_messages::indexeddb::IdbName;
+use ipc_messages::indexeddb::{IdbCursorDirection, IdbName};
 use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::html::{
@@ -14,6 +14,7 @@ use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key_range::IdbKeyRange;
 use crate::indexeddb::object_store::IdbObjectStore;
+use crate::indexeddb::record::IdbRecord;
 use crate::indexeddb::request::{
     IdbOpenDBRequest, IdbRequest, RequestSourceObject, database_value, request_value,
     transaction_value,
@@ -163,6 +164,29 @@ fn optional_get_all_count(
         .filter(|count| *count != 0))
 }
 
+fn get_all_records_options(
+    value: Option<&JsValue>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(Option<JsValue>, Option<u64>, IdbCursorDirection), Types> {
+    let dict = convert_dictionary(value, ec)?;
+    let query = dictionary_get(&dict, "query", ec)?;
+    let count = match dictionary_get(&dict, "count", ec)? {
+        Some(value) => {
+            Some(u64::from(enforce_range_unsigned_long(&value, ec)?)).filter(|count| *count != 0)
+        }
+        None => None,
+    };
+    let direction = match dictionary_get(&dict, "direction", ec)? {
+        Some(value) => {
+            let direction_string = ec.to_rust_string(value)?;
+            IdbCursorDirection::parse(&direction_string)
+                .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?
+        }
+        None => IdbCursorDirection::Next,
+    };
+    Ok((query, count, direction))
+}
+
 macro_rules! define_handler_attrs {
     ($def:ident, $(($attr:ident, $event:ident)),+ $(,)?) => {
         $(
@@ -205,6 +229,24 @@ macro_rules! attribute {
             id: $id,
             getter: $getter,
             setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+    };
+}
+
+macro_rules! writable_attribute {
+    ($def:ident, $id:literal, $getter:ident, $setter:ident) => {
+        $def.add_attribute(AttributeDef {
+            id: $id,
+            getter: $getter,
+            setter: Some($setter),
             static_: false,
             unforgeable: false,
             promise_type: false,
@@ -476,6 +518,43 @@ fn get_ready_state(
     })
 }
 
+impl WebIdlInterface<Types> for IdbRecord {
+    const NAME: &'static str = "IDBRecord";
+
+    fn define_members(def: &mut InterfaceDefinition<Types>) {
+        attribute!(def, "key", get_record_key);
+        attribute!(def, "primaryKey", get_record_primary_key);
+        attribute!(def, "value", get_record_value);
+    }
+}
+
+fn get_record_key(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let record = downcast_from::<IdbRecord>(this, ec, "receiver is not an IDBRecord")?;
+    record.key(ec)
+}
+
+fn get_record_primary_key(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let record = downcast_from::<IdbRecord>(this, ec, "receiver is not an IDBRecord")?;
+    record.primary_key(ec)
+}
+
+fn get_record_value(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let record = downcast_from::<IdbRecord>(this, ec, "receiver is not an IDBRecord")?;
+    Ok(record.value(ec))
+}
+
 impl WebIdlInterface<Types> for IdbVersionChangeEvent {
     const NAME: &'static str = "IDBVersionChangeEvent";
 
@@ -638,7 +717,7 @@ impl WebIdlInterface<Types> for IdbObjectStore {
     const NAME: &'static str = "IDBObjectStore";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
-        attribute!(def, "name", get_object_store_name);
+        writable_attribute!(def, "name", get_object_store_name, set_object_store_name);
         attribute!(def, "keyPath", get_object_store_key_path);
         attribute!(def, "indexNames", get_object_store_index_names);
         attribute!(def, "transaction", get_object_store_transaction);
@@ -651,6 +730,7 @@ impl WebIdlInterface<Types> for IdbObjectStore {
         operation!(def, "getKey", 1, object_store_get_key);
         operation!(def, "getAll", 1, object_store_get_all);
         operation!(def, "getAllKeys", 1, object_store_get_all_keys);
+        operation!(def, "getAllRecords", 0, object_store_get_all_records);
         operation!(def, "count", 1, object_store_count);
         operation!(def, "openCursor", 1, object_store_open_cursor);
         operation!(def, "openKeyCursor", 1, object_store_open_key_cursor);
@@ -666,7 +746,20 @@ fn get_object_store_name(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    Ok(ec.value_from_string(ec.js_string_from_utf16(&store.name().0)))
+    let name = store.name();
+    Ok(ec.value_from_string(ec.js_string_from_utf16(&name.0)))
+}
+
+fn set_object_store_name(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
+    let undefined = ec.value_undefined();
+    let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
+    store.set_name(name, ec)?;
+    Ok(ec.value_undefined())
 }
 
 fn get_object_store_key_path(
@@ -792,6 +885,16 @@ fn object_store_get_all_keys(
     store.get_all_keys(args.first(), count, ec)
 }
 
+fn object_store_get_all_records(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
+    let (query, count, direction) = get_all_records_options(args.first(), ec)?;
+    store.get_all_records(query.as_ref(), count, direction, ec)
+}
+
 fn object_store_count(
     this: &JsValue,
     args: &[JsValue],
@@ -872,7 +975,7 @@ impl WebIdlInterface<Types> for IdbIndex {
     const NAME: &'static str = "IDBIndex";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
-        attribute!(def, "name", get_index_name);
+        writable_attribute!(def, "name", get_index_name, set_index_name);
         attribute!(def, "objectStore", get_index_object_store);
         attribute!(def, "keyPath", get_index_key_path);
         attribute!(def, "multiEntry", get_index_multi_entry);
@@ -881,6 +984,7 @@ impl WebIdlInterface<Types> for IdbIndex {
         operation!(def, "getKey", 1, index_get_key);
         operation!(def, "getAll", 1, index_get_all);
         operation!(def, "getAllKeys", 1, index_get_all_keys);
+        operation!(def, "getAllRecords", 0, index_get_all_records);
         operation!(def, "count", 1, index_count);
         operation!(def, "openCursor", 1, index_open_cursor);
         operation!(def, "openKeyCursor", 1, index_open_key_cursor);
@@ -893,7 +997,20 @@ fn get_index_name(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    Ok(ec.value_from_string(ec.js_string_from_utf16(&index.name().0)))
+    let name = index.name();
+    Ok(ec.value_from_string(ec.js_string_from_utf16(&name.0)))
+}
+
+fn set_index_name(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
+    let undefined = ec.value_undefined();
+    let name = js_value_to_idb_name(args.first().cloned().unwrap_or(undefined), ec)?;
+    index.set_name(name, ec)?;
+    Ok(ec.value_undefined())
 }
 
 fn get_index_object_store(
@@ -974,6 +1091,16 @@ fn index_get_all_keys(
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
     let count = optional_get_all_count(args.get(1), ec)?;
     index.get_all_keys(args.first(), count, ec)
+}
+
+fn index_get_all_records(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
+    let (query, count, direction) = get_all_records_options(args.first(), ec)?;
+    index.get_all_records(query.as_ref(), count, direction, ec)
 }
 
 fn index_count(
@@ -1398,9 +1525,11 @@ fn key_range_bound(
     args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    let undefined = ec.value_undefined();
-    let lower = args.first().cloned().unwrap_or_else(|| undefined.clone());
-    let upper = args.get(1).cloned().unwrap_or(undefined);
+    if args.len() < 2 {
+        return Err(ec.new_type_error("bound() requires lower and upper arguments"));
+    }
+    let lower = args[0].clone();
+    let upper = args[1].clone();
     let lower_open = args.get(2).is_some_and(|value| ec.to_boolean(value));
     let upper_open = args.get(3).is_some_and(|value| ec.to_boolean(value));
     let range = IdbKeyRange::bound(&lower, &upper, lower_open, upper_open, ec)?;

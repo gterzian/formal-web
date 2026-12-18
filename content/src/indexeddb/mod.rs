@@ -11,6 +11,7 @@ pub(crate) mod key_range;
 pub(crate) mod name_list;
 pub(crate) mod object_store;
 pub(crate) mod realm;
+pub(crate) mod record;
 pub(crate) mod request;
 pub(crate) mod tasks;
 pub(crate) mod transaction;
@@ -22,6 +23,7 @@ pub(crate) use factory::IdbFactory;
 pub(crate) use index::IdbIndex;
 pub(crate) use key_range::IdbKeyRange;
 pub(crate) use object_store::IdbObjectStore;
+pub(crate) use record::IdbRecord;
 pub(crate) use request::{IdbOpenDBRequest, IdbRequest};
 pub(crate) use tasks::{
     cleanup_indexed_db_transactions, handle_indexed_db_task, queue_a_database_task,

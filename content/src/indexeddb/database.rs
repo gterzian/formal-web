@@ -344,6 +344,7 @@ impl IdbDatabase {
             let store = IdbObjectStore::new(
                 transaction.clone(),
                 name.clone(),
+                None,
                 key_path.clone(),
                 auto_increment,
                 ec,
@@ -419,11 +420,11 @@ impl IdbDatabase {
             transaction
                 .object_stores
                 .borrow_mut(ec)
-                .retain(|store| store.name != name);
+                .retain(|store| store.name_value() != name);
             transaction
                 .indexes
                 .borrow_mut(ec)
-                .retain(|index| index.store != name);
+                .retain(|index| index.store_value() != name);
             let transaction_trace_id = trace_state_id(ec, tx_id);
             log_trace(
                 ec,

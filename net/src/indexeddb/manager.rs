@@ -446,6 +446,18 @@ impl IndexedDbManager {
                 "delete_index {}",
                 trace_state_id(IdbStateId::new(reply.factory, *transaction))
             ),
+            Request::RenameObjectStore {
+                reply, transaction, ..
+            } => format!(
+                "rename_object_store {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::RenameIndex {
+                reply, transaction, ..
+            } => format!(
+                "rename_index {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
             Request::ExecuteRequest {
                 reply,
                 request,
@@ -720,6 +732,35 @@ impl IndexedDbManager {
                     SchemaChange::DeleteIndex { store, index },
                 );
             }
+            Request::RenameObjectStore {
+                reply,
+                transaction,
+                old_name,
+                new_name,
+            } => {
+                let transaction_id = IdbStateId::new(reply.factory, transaction);
+                self.queue_schema_change(
+                    transaction_id,
+                    SchemaChange::RenameObjectStore { old_name, new_name },
+                );
+            }
+            Request::RenameIndex {
+                reply,
+                transaction,
+                store,
+                old_name,
+                new_name,
+            } => {
+                let transaction_id = IdbStateId::new(reply.factory, transaction);
+                self.queue_schema_change(
+                    transaction_id,
+                    SchemaChange::RenameIndex {
+                        store,
+                        old_name,
+                        new_name,
+                    },
+                );
+            }
             Request::ExecuteRequest {
                 reply,
                 request,
@@ -753,9 +794,8 @@ impl IndexedDbManager {
                         if !tx.pending_requests.contains(&request_id) {
                             tx.pending_requests.push_back(request_id);
                         }
-                        if !tx.request_list.contains(&request_id) {
-                            tx.request_list.push(request_id);
-                        }
+                        tx.request_list.retain(|existing| *existing != request_id);
+                        tx.request_list.push(request_id);
                         tx.work_queue
                             .push_back(TransactionWork::Request(request_id));
                     }
@@ -772,9 +812,8 @@ impl IndexedDbManager {
                             reply,
                             cursor: None,
                         });
-                    if let Some(tx) = self.transactions.get_mut(&transaction_id)
-                        && !tx.request_list.contains(&request_id)
-                    {
+                    if let Some(tx) = self.transactions.get_mut(&transaction_id) {
+                        tx.request_list.retain(|existing| *existing != request_id);
                         tx.request_list.push(request_id);
                     }
                 } else {
@@ -1620,19 +1659,7 @@ impl IndexedDbManager {
                 }
                 continue;
             }
-            let order = tx.order;
-            if tx.commit_requested
-                && !tx.changes_written
-                && tx.pending_requests.is_empty()
-                && !same_database.iter().any(|other_id| {
-                    self.transactions.get(other_id).is_some_and(|other| {
-                        other.id != id
-                            && !other.finished
-                            && other.order < order
-                            && (other.commit_requested || other.changes_written)
-                    })
-                })
-            {
+            if tx.commit_requested && !tx.changes_written && tx.pending_requests.is_empty() {
                 self.dispatch_commit(id);
             }
         }
@@ -1879,7 +1906,16 @@ impl IndexedDbManager {
                         SchemaChange::DeleteObjectStore { name } => {
                             tx.scope.retain(|store| store != &name);
                         }
-                        SchemaChange::CreateIndex { .. } | SchemaChange::DeleteIndex { .. } => {}
+                        SchemaChange::RenameObjectStore { old_name, new_name } => {
+                            if let Some(name) = tx.scope.iter_mut().find(|name| **name == old_name)
+                            {
+                                *name = new_name;
+                            }
+                            tx.scope.sort();
+                        }
+                        SchemaChange::CreateIndex { .. }
+                        | SchemaChange::DeleteIndex { .. }
+                        | SchemaChange::RenameIndex { .. } => {}
                     }
                 }
             }

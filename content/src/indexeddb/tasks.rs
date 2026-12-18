@@ -19,6 +19,7 @@ use crate::indexeddb::realm::{
     log_trace, realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id,
     with_idb_factory,
 };
+use crate::indexeddb::record::IdbRecord;
 use crate::indexeddb::request::{RequestSourceObject, database_value};
 use crate::indexeddb::transaction::{
     IdbTransaction, TransactionState, automatically_commit_transactions,
@@ -493,11 +494,11 @@ fn request_result_to_js(
             let array = ec.create_empty_array();
             let length_key = ec.property_key_from_str("length");
             let length_value = ec.value_from_number(keys.len() as f64);
-            ec.set(array.clone(), length_key, length_value, true)?;
+            ec.create_data_property(array.clone(), length_key, length_value)?;
             for (index, key) in keys.iter().enumerate() {
                 let value = convert_key_to_value(key, ec)?;
                 let property_key = ec.property_key_from_index(index as u32);
-                ec.set(array.clone(), property_key, value, true)?;
+                ec.create_data_property(array.clone(), property_key, value)?;
             }
             Ok(Types::value_from_object(array))
         }
@@ -505,14 +506,26 @@ fn request_result_to_js(
             let array = ec.create_empty_array();
             let length_key = ec.property_key_from_str("length");
             let length_value = ec.value_from_number(values.len() as f64);
-            ec.set(array.clone(), length_key, length_value, true)?;
+            ec.create_data_property(array.clone(), length_key, length_value)?;
             for (index, item) in values.iter().enumerate() {
                 let value = match &item.value {
                     Some(record) => serialized_record_to_js_value(record, ec)?,
                     None => ec.value_undefined(),
                 };
                 let property_key = ec.property_key_from_index(index as u32);
-                ec.set(array.clone(), property_key, value, true)?;
+                ec.create_data_property(array.clone(), property_key, value)?;
+            }
+            Ok(Types::value_from_object(array))
+        }
+        IdbRequestResult::RecordList(records) => {
+            let array = ec.create_empty_array();
+            let length_key = ec.property_key_from_str("length");
+            let length_value = ec.value_from_number(records.len() as f64);
+            ec.create_data_property(array.clone(), length_key, length_value)?;
+            for (index, record) in records.into_iter().enumerate() {
+                let value = IdbRecord::create(record, ec)?;
+                let property_key = ec.property_key_from_index(index as u32);
+                ec.create_data_property(array.clone(), property_key, value)?;
             }
             Ok(Types::value_from_object(array))
         }
@@ -567,14 +580,14 @@ fn request_result_to_js(
                     let (source_idb, source_handle) = match &source_object {
                         Some(RequestSourceObject::ObjectStore(store)) => (
                             IdbSource::ObjectStore {
-                                store: store.name().clone(),
+                                store: store.name_value(),
                             },
                             CursorSourceObject::ObjectStore(store.clone()),
                         ),
                         Some(RequestSourceObject::Index(index)) => (
                             IdbSource::Index {
-                                store: index.store.clone(),
-                                index: index.name.clone(),
+                                store: index.store_value(),
+                                index: index.name_value(),
                             },
                             CursorSourceObject::Index(index.clone()),
                         ),
@@ -822,12 +835,7 @@ fn handle_transaction_abort_finalize(
     };
     // Step 3 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: If transaction is an upgrade transaction, run the steps to abort an upgrade transaction with transaction.
     if let Some(description) = description {
-        with_idb_factory(ec, |factory, ec| {
-            if let Some(database) = factory.find_database(transaction.connection, ec) {
-                database.description.borrow_mut().clone_from(&description);
-            }
-            Ok(())
-        })?;
+        transaction.abort_upgrade_transaction(&description, ec)?;
     }
     // Step 4 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set transaction’s state to finished.
     transaction.state.set(TransactionState::Finished);
@@ -1001,7 +1009,7 @@ fn handle_settle_databases(
             let array = ec.create_empty_array();
             let length_key = ec.property_key_from_str("length");
             let length_value = ec.value_from_number(databases.len() as f64);
-            ec.set(array.clone(), length_key, length_value, true)?;
+            ec.create_data_property(array.clone(), length_key, length_value)?;
             for (index, (name, version)) in databases.iter().enumerate() {
                 let info = ec.create_plain_object(None);
                 let name_key = ec.property_key_from_str("name");
@@ -1011,7 +1019,7 @@ fn handle_settle_databases(
                 let version_value = ec.value_from_number(*version as f64);
                 ec.set(info.clone(), version_key, version_value, true)?;
                 let key = ec.property_key_from_index(index as u32);
-                ec.set(array.clone(), key, Types::value_from_object(info), true)?;
+                ec.create_data_property(array.clone(), key, Types::value_from_object(info))?;
             }
             resolvers.resolve(Types::value_from_object(array), ec)?;
         }

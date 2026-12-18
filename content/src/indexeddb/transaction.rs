@@ -5,6 +5,7 @@ use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbError, IdbName, IdbTransactionDurability, IdbTransactionMode,
     Request as NetworkIndexedDbRequest,
 };
+use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
@@ -12,6 +13,7 @@ use crate::dom::event::{EventTarget, EventTargetAccess};
 use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::index::IdbIndex;
+use crate::indexeddb::key::js_value_to_serialized_record;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
@@ -218,7 +220,7 @@ impl IdbTransaction {
             .object_stores
             .get(ec)
             .into_iter()
-            .find(|store| &store.name == store_name)
+            .find(|store| store.name_value() == *store_name)
         {
             return Ok(found);
         }
@@ -228,9 +230,21 @@ impl IdbTransaction {
         let schema = database.find_store_schema(store_name).ok_or_else(|| {
             dom_exception_named_value("NotFoundError", "the object store was not found", ec)
         })?;
+        let original_name = self
+            .old_description
+            .borrow()
+            .as_ref()
+            .and_then(|description| {
+                description
+                    .stores
+                    .iter()
+                    .find(|candidate| candidate.name == schema.name)
+                    .map(|_| schema.name.clone())
+            });
         let store = IdbObjectStore::new(
             self.clone(),
             schema.name,
+            original_name,
             schema.key_path,
             schema.auto_increment,
             ec,
@@ -262,20 +276,37 @@ impl IdbTransaction {
         else {
             return Ok(None);
         };
-        if let Some(found) = self
-            .indexes
-            .get(ec)
-            .into_iter()
-            .find(|index| &index.store == store_name && &index.name == index_name)
+        if let Some(found) =
+            self.indexes.get(ec).into_iter().find(|index| {
+                index.store_value() == *store_name && index.name_value() == *index_name
+            })
         {
             return Ok(Some(found));
         }
+        let original_name = self
+            .old_description
+            .borrow()
+            .as_ref()
+            .and_then(|description| {
+                description
+                    .stores
+                    .iter()
+                    .find(|candidate| candidate.name == *store_name)
+                    .and_then(|store_schema| {
+                        store_schema
+                            .indexes
+                            .iter()
+                            .find(|candidate| candidate.name == schema.name)
+                    })
+                    .map(|_| schema.name.clone())
+            });
         let object_store_handle = self.object_store_handle(store_name, factory, ec)?;
         let index = IdbIndex::new(
             self.clone(),
             object_store_handle,
             store_name.clone(),
             schema.name,
+            original_name,
             schema.key_path,
             schema.unique,
             schema.multi_entry,
@@ -300,6 +331,27 @@ impl IdbTransaction {
         let transaction_trace_id = trace_state_id(ec, self.id);
         log_trace(ec, "IDBTransactionCommit", vec![transaction_trace_id]);
         self.commit_a_transaction(ec)
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#clone-value>
+    pub(crate) fn clone_a_value(
+        &self,
+        value: &JsValue,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<SerializedRecord, Types> {
+        // Step 1: Assert: transaction’s state is active.
+        // Step 2: Set transaction’s state to inactive.
+        self.state.set(TransactionState::Inactive);
+        // Step 3: Let serialized be ? StructuredSerializeForStorage(value).
+        let serialized_result = js_value_to_serialized_record(value, ec);
+        // Step 4: Let clone be ? StructuredDeserialize(serialized, targetRealm).
+        // Note: the clone is kept in serialized form; network-side key path extraction and storage read the serialized record directly.
+        // Step 5: Set transaction’s state to active.
+        // Note: the state is restored even when serialization throws, so a caller that catches the exception keeps an active transaction.
+        self.state.set(TransactionState::Active);
+        let serialized = serialized_result?;
+        // Step 6: Return clone.
+        Ok(serialized)
     }
 
     /// <https://w3c.github.io/IndexedDB/#commit-a-transaction>
@@ -340,6 +392,35 @@ impl IdbTransaction {
         self.abort_a_transaction(None, ec)
     }
 
+    pub(crate) fn abort_upgrade_transaction(
+        &self,
+        old_description: &IdbDatabaseDescription,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        with_idb_factory(ec, |factory, ec| {
+            if let Some(database) = factory.find_database(self.connection, ec) {
+                *database.description.borrow_mut() = old_description.clone();
+            }
+            Ok(())
+        })?;
+        *self.scope.borrow_mut() = old_description
+            .stores
+            .iter()
+            .map(|store| store.name.clone())
+            .collect();
+        for store in self.object_stores.get(ec) {
+            if let Some(original_name) = &store.original_name {
+                *store.name.borrow_mut() = original_name.clone();
+            }
+        }
+        for index in self.indexes.get(ec) {
+            if let Some(original_name) = &index.original_name {
+                *index.name.borrow_mut() = original_name.clone();
+            }
+        }
+        Ok(())
+    }
+
     /// <https://w3c.github.io/IndexedDB/#abort-a-transaction>
     pub(crate) fn abort_a_transaction(
         &self,
@@ -354,13 +435,7 @@ impl IdbTransaction {
         // Note: Step 2 runs in the network process when it receives the abort message.
         // Step 3: If transaction is an upgrade transaction, run the steps to abort an upgrade transaction with transaction.
         if let Some(old_description) = self.old_description.borrow().clone() {
-            with_idb_factory(ec, |factory, ec| {
-                if let Some(database) = factory.find_database(self.connection, ec) {
-                    *database.description.borrow_mut() = old_description;
-                    database.upgrade_transaction.set(None);
-                }
-                Ok(())
-            })?;
+            self.abort_upgrade_transaction(&old_description, ec)?;
         }
         // Step 4: Set transaction’s state to finished.
         self.state.set(TransactionState::Finished);

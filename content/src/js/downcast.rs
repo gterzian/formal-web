@@ -14,7 +14,7 @@ use crate::html::{
 };
 use crate::indexeddb::{
     IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange, IdbObjectStore,
-    IdbOpenDBRequest, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
+    IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction, IdbVersionChangeEvent,
 };
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -235,6 +235,9 @@ fn with_platform_reflector_slot_mut<R>(
     }
     if let Some(range) = data.downcast_mut::<IdbKeyRange>() {
         return Some(f(&mut range.reflector));
+    }
+    if let Some(record) = data.downcast_mut::<IdbRecord>() {
+        return Some(f(&mut record.reflector));
     }
     if let Some(cursor) = data.downcast_mut::<IdbCursor>() {
         return Some(f(&mut cursor.reflector));

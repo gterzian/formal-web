@@ -383,6 +383,50 @@ pub(crate) fn load_store_row(
         .map_err(|error| format!("failed to read object store: {error}"))
 }
 
+pub(crate) fn rename_object_store(
+    connection: &Connection,
+    old_name: &IdbName,
+    new_name: &IdbName,
+) -> Result<(), String> {
+    if old_name == new_name {
+        return Ok(());
+    }
+    let changed = connection
+        .execute(
+            "UPDATE object_store SET name = ?1 WHERE name = ?2",
+            params![name_blob(new_name), name_blob(old_name)],
+        )
+        .map_err(|error| format!("failed to rename object store: {error}"))?;
+    if changed == 0 {
+        return Err(String::from("object store not found"));
+    }
+    Ok(())
+}
+
+pub(crate) fn rename_index(
+    connection: &Connection,
+    store: &IdbName,
+    old_name: &IdbName,
+    new_name: &IdbName,
+) -> Result<(), String> {
+    if old_name == new_name {
+        return Ok(());
+    }
+    let Some(store_row) = load_store_row(connection, store)? else {
+        return Err(String::from("object store not found"));
+    };
+    let changed = connection
+        .execute(
+            "UPDATE idb_index SET name = ?1 WHERE object_store_id = ?2 AND name = ?3",
+            params![name_blob(new_name), store_row.id, name_blob(old_name)],
+        )
+        .map_err(|error| format!("failed to rename index: {error}"))?;
+    if changed == 0 {
+        return Err(String::from("index not found"));
+    }
+    Ok(())
+}
+
 pub(crate) fn create_object_store(
     connection: &Connection,
     name: &IdbName,
