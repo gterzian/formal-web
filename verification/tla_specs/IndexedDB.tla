@@ -333,6 +333,35 @@ IDBObjectStoreDeleteIndex(tx, store, index) ==
               [type |-> "delete_index", id |-> tx, store |-> store,
                index |-> index])
 
+\* https://w3c.github.io/IndexedDB/#dom-idbobjectstore-name
+IDBObjectStoreRename(tx, oldName, newName) ==
+    /\ IsActiveUpgradeTransaction(tx)
+    /\ oldName # newName
+    /\ LET handle == idbDatabases[idbTransactions[tx].connection] IN
+       /\ oldName \in handle.stores /\ newName \notin handle.stores
+       /\ UpdateStoreAndIndexSets(tx,
+              (handle.stores \ {oldName}) \cup {newName},
+              { index \in handle.indexes : index[1] # oldName }
+                  \cup { <<newName, index[2]>> :
+                            index \in { candidate \in handle.indexes :
+                                        candidate[1] = oldName } },
+              [type |-> "rename_object_store", id |-> tx,
+               store |-> oldName, newStore |-> newName])
+
+\* https://w3c.github.io/IndexedDB/#dom-idbindex-name
+IDBIndexRename(tx, store, oldName, newName) ==
+    /\ IsActiveUpgradeTransaction(tx)
+    /\ oldName # newName
+    /\ LET handle == idbDatabases[idbTransactions[tx].connection] IN
+       /\ store \in handle.stores
+       /\ <<store, oldName>> \in handle.indexes
+       /\ <<store, newName>> \notin handle.indexes
+       /\ UpdateStoreAndIndexSets(tx, handle.stores,
+              (handle.indexes \ {<<store, oldName>>})
+                  \cup {<<store, newName>>},
+              [type |-> "rename_index", id |-> tx, store |-> store,
+               index |-> oldName, newIndex |-> newName])
+
 \* https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request
 \* The steps on the event loop.
 \* Step 3: "If request was not given, let request be a new request ..."
@@ -510,6 +539,10 @@ ScriptStep ==
                 \/ \E index \in IndexNames :
                       \/ IDBObjectStoreCreateIndex(tx, store, index)
                       \/ IDBObjectStoreDeleteIndex(tx, store, index)
+                \/ \E newStore \in StoreNames :
+                      IDBObjectStoreRename(tx, store, newStore)
+                \/ \E index \in IndexNames, newIndex \in IndexNames :
+                      IDBIndexRename(tx, store, index, newIndex)
     \/ \E req \in RequestIds, tx \in TransactionIds :
           AsynchronouslyExecuteRequest(req, tx)
     \/ \E req \in RequestIds : AsynchronouslyExecuteRequestAgain(req)
@@ -816,12 +849,22 @@ UpdateParallelStoreAndIndexSets(message) ==
                     database.stores \cup {message.store}
               [] message.type = "delete_object_store" ->
                     database.stores \ {message.store}
+              [] message.type = "rename_object_store" ->
+                    (database.stores \ {message.store}) \cup {message.newStore}
               [] OTHER -> database.stores
         indexes ==
             CASE message.type = "create_index" ->
                     database.indexes \cup {<<message.store, message.index>>}
               [] message.type = "delete_index" ->
                     database.indexes \ {<<message.store, message.index>>}
+              [] message.type = "rename_object_store" ->
+                    { index \in database.indexes : index[1] # message.store }
+                        \cup { <<message.newStore, index[2]>> :
+                               index \in { candidate \in database.indexes :
+                                           candidate[1] = message.store } }
+              [] message.type = "rename_index" ->
+                    (database.indexes \ {<<message.store, message.index>>})
+                        \cup {<<message.store, message.newIndex>>}
               [] OTHER -> { index \in database.indexes : index[1] \in stores }
         \* 0 marks the build, and one pending 0 stands for every index still
         \* being built, which keeps the request list bounded.
@@ -940,7 +983,8 @@ ProcessParallelQueue ==
                 AddToConnectionQueue(message)
          [] message.type = "create_transaction" -> CreateTransaction(message)
          [] message.type \in {"create_object_store", "delete_object_store",
-                              "create_index", "delete_index"} ->
+                              "create_index", "delete_index",
+                              "rename_object_store", "rename_index"} ->
                 UpdateParallelStoreAndIndexSets(message)
          [] message.type = "execute_request" -> AddToParallelRequestList(message)
          [] message.type = "commit" -> BeginCommitATransaction(message)
@@ -1470,8 +1514,7 @@ AbortTransactionSteps(env, task) ==
 FireCompleteEvent(env, task) ==
     LET tx == task.id IN
     /\ BecomeEventLoopState([WithoutHead(env) EXCEPT
-          !.idbTransactions[tx].state = "finished",
-          !.parallelQueue = Append(@, Message("transaction_committed", tx))])
+          !.idbTransactions[tx].state = "finished"])
     /\ DispatchEvent(env, task)
     /\ UNCHANGED << idbOpenRequests, idbRequests, promises >>
 
@@ -1622,7 +1665,8 @@ ReturnFromErrorHandler(env, task) ==
 \* associated with transaction and set request's transaction to null."
 ReturnFromCompleteHandler(env, task) ==
     LET tx == task.id IN
-    /\ BecomeEventLoopState(EventLoopState)
+    /\ BecomeEventLoopState([EventLoopState EXCEPT
+          !.parallelQueue = Append(@, Message("transaction_committed", tx))])
     /\ idbOpenRequests' = [open \in OpenRequestIds |->
           IF idbOpenRequests[open].transaction = tx
           THEN [idbOpenRequests[open] EXCEPT !.transaction = 0]
@@ -1869,11 +1913,17 @@ CommitIsSent ==
           /\ ~transactions[tx].commitRequested )
         => InParallelQueue("commit", tx)
 
+IsDispatchingCompleteEvent(tx) ==
+    \E env \in Environments :
+        dispatchingTasks[env].type = "complete_event" /\
+        dispatchingTasks[env].id = tx
+
 FinishIsSent ==
     \A tx \in TransactionIds :
         (TransactionState(tx) = "finished" /\ IsLive(tx)) =>
             \/ InParallelQueue("abort", tx)
             \/ InParallelQueue("transaction_committed", tx)
+            \/ IsDispatchingCompleteEvent(tx)
 
 ParallelAbortReachesScript ==
     \A tx \in TransactionIds :

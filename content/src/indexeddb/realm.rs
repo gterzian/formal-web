@@ -1,6 +1,6 @@
 use std::panic::Location;
 
-use ipc_messages::indexeddb::{IdbReplyTarget, Request as NetworkIndexedDbRequest};
+use ipc_messages::indexeddb::{IdbReplyTarget, IndexedDbRequest};
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::{Completion, ExecutionContext};
 use verification::TLATracer;
@@ -118,7 +118,7 @@ pub(crate) fn with_existing_idb_factory<R>(
 
 pub(crate) fn send_indexeddb_request(
     ec: &mut dyn ExecutionContext<Types>,
-    request: NetworkIndexedDbRequest,
+    request: IndexedDbRequest,
 ) -> Completion<(), Types> {
     let sender = with_global_scope(ec, |global_scope, _ec| {
         Ok(global_scope.network_extension_sender())

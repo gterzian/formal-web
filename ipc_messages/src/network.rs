@@ -63,7 +63,7 @@ pub enum Request {
     },
     /// An Indexed Database request: every database operation runs in the
     /// network process.
-    IndexedDb(crate::indexeddb::Request),
+    IndexedDb(crate::indexeddb::IndexedDbRequest),
     Shutdown,
 }
 

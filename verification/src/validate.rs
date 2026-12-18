@@ -1122,6 +1122,8 @@ fn translate_indexeddb_trace_ids(trace_events: &[TraceEvent]) -> Vec<TraceEvent>
                 | "IDBDatabaseDeleteObjectStore"
                 | "IDBObjectStoreCreateIndex"
                 | "IDBObjectStoreDeleteIndex"
+                | "IDBObjectStoreRename"
+                | "IDBIndexRename"
                 | "IDBTransactionCommit"
                 | "IDBTransactionAbort"
                 | "AutomaticallyCommitATransaction"
@@ -1197,7 +1199,10 @@ fn render_indexeddb_trace_event(event: &TraceEvent) -> String {
         "IDBDatabaseTransaction" => &[0, 1],
         "IDBDatabaseClose" => &[0],
         "IDBDatabaseCreateObjectStore" | "IDBDatabaseDeleteObjectStore" => &[0],
-        "IDBObjectStoreCreateIndex" | "IDBObjectStoreDeleteIndex" => &[0],
+        "IDBObjectStoreCreateIndex"
+        | "IDBObjectStoreDeleteIndex"
+        | "IDBObjectStoreRename"
+        | "IDBIndexRename" => &[0],
         "IDBTransactionCommit" | "IDBTransactionAbort" => &[0],
         "AsynchronouslyExecuteRequest" => &[0, 1],
         "AsynchronouslyExecuteRequestAgain" => &[0],

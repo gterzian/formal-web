@@ -1,7 +1,7 @@
 use ipc_messages::content::DocumentId;
 use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbError, IdbName, IdbRequestResult, IdbSource, IdbTask,
-    IdbTransactionDurability, IdbTransactionMode, Request as NetworkIndexedDbRequest,
+    IdbTransactionDurability, IdbTransactionMode, IndexedDbRequest,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use uuid::Uuid;
@@ -349,7 +349,7 @@ fn send_version_change_dispatched(
     let info = realm_idb_info(ec)?;
     send_indexeddb_request(
         ec,
-        NetworkIndexedDbRequest::VersionChangeDispatched {
+        IndexedDbRequest::VersionChangeDispatched {
             reply: info.reply,
             open_request,
             open_request_factory,
@@ -675,7 +675,7 @@ fn finish_request_success_handler(
             transaction.state.set(TransactionState::Committing);
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::CommitTransaction {
+                IndexedDbRequest::CommitTransaction {
                     reply: info.reply,
                     transaction: transaction.id,
                 },
@@ -716,7 +716,7 @@ fn finish_request_error_handler(
             transaction.state.set(TransactionState::Committing);
             return send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::CommitTransaction {
+                IndexedDbRequest::CommitTransaction {
                     reply: info.reply,
                     transaction: transaction.id,
                 },
@@ -968,7 +968,7 @@ fn handle_transaction_complete(
     let info = realm_idb_info(ec)?;
     send_indexeddb_request(
         ec,
-        NetworkIndexedDbRequest::TransactionCommitted {
+        IndexedDbRequest::TransactionCommitted {
             reply: info.reply,
             transaction: transaction_id,
         },

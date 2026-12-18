@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbError, IdbName, IdbTransactionDurability, IdbTransactionMode,
-    Request as NetworkIndexedDbRequest,
+    IndexedDbRequest,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use js_engine::gc::{GcCell, gc_cell_new};
@@ -366,7 +366,7 @@ impl IdbTransaction {
         // Note: Steps 2.1-2.5 run in the network process's IndexedDbManager; content sends the commit message that begins step 2. The queued task of step 2.5 runs in content as handle_transaction_complete.
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::CommitTransaction {
+            IndexedDbRequest::CommitTransaction {
                 reply: info.reply,
                 transaction: self.id,
             },
@@ -448,7 +448,7 @@ impl IdbTransaction {
         let info = realm_idb_info(ec)?;
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::AbortTransaction {
+            IndexedDbRequest::AbortTransaction {
                 reply: info.reply,
                 transaction: self.id,
                 error,
@@ -524,7 +524,7 @@ pub(crate) fn automatically_commit_transactions(ec: &mut dyn ExecutionContext<Ty
             transaction.state.set(TransactionState::Committing);
             if let Err(error) = send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::CommitTransaction {
+                IndexedDbRequest::CommitTransaction {
                     reply: info.reply,
                     transaction: transaction.id,
                 },

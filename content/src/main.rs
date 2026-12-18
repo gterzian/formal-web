@@ -93,7 +93,7 @@ use ipc_messages::content::{
     ViewportSnapshot, WebviewId, WindowTimerKey, WorkerId, WorkerOwner,
 };
 use ipc_messages::graphics::{DecodedImage, GraphicsCommand, ImageFormat};
-use ipc_messages::indexeddb::{IdbTask, Request as NetworkIndexedDbRequest};
+use ipc_messages::indexeddb::{IdbTask, IndexedDbRequest};
 use ipc_messages::media::{
     VideoEmbedData, VideoObjectFit, VideoObjectPosition, VideoObjectPositionComponent, VideoPaintId,
 };
@@ -2499,7 +2499,7 @@ impl ContentProcess {
                     };
                     for connection in connection_ids {
                         if let Err(error) = sender.send(NetworkRequest::IndexedDb(
-                            NetworkIndexedDbRequest::ForceCloseDatabaseConnection {
+                            IndexedDbRequest::ForceCloseDatabaseConnection {
                                 factory: factory.factory_id,
                                 connection,
                             },

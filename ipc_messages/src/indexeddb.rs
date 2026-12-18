@@ -399,7 +399,7 @@ pub enum IdbOperation {
 
 /// Messages from the content process to the network process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Request {
+pub enum IndexedDbRequest {
     Open {
         reply: IdbReplyTarget,
         open_request: u64,

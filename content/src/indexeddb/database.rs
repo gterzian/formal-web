@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbKeyPath, IdbName, IdbObjectStoreSchema, IdbTransactionDurability,
-    IdbTransactionMode, Request as NetworkIndexedDbRequest,
+    IdbTransactionMode, IndexedDbRequest,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
@@ -210,7 +210,7 @@ impl IdbDatabase {
             );
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::CreateTransaction {
+                IndexedDbRequest::CreateTransaction {
                     reply: info.reply,
                     transaction: tx_id,
                     connection: self.connection,
@@ -225,32 +225,28 @@ impl IdbDatabase {
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-close>
     pub(crate) fn close(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+        let connection_trace_id = trace_state_id(ec, self.connection);
+        log_trace(ec, "IDBDatabaseClose", vec![connection_trace_id]);
         // Step 1: Run close a database connection with this connection.
-        self.close_a_database_connection(false, ec)
+        self.close_a_database_connection(ec)
     }
 
     /// <https://w3c.github.io/IndexedDB/#close-a-database-connection>
     fn close_a_database_connection(
         &self,
-        forced: bool,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let info = realm_idb_info(ec)?;
         // Step 1: Set connection’s close pending flag to true.
-        let was_close_pending = self.close_pending.get();
         self.close_pending.set(true);
-        if !forced && !was_close_pending {
-            let connection_trace_id = trace_state_id(ec, self.connection);
-            log_trace(ec, "IDBDatabaseClose", vec![connection_trace_id]);
-        }
         // Step 2: If the forced flag is true, then for each transaction created using connection run abort a transaction with transaction and a newly created "AbortError" DOMException.
-        // Note: The forced flag is only passed by the user agent; script close() passes false.
+        // Note: The forced flag is set by the network process when the document owning the connection is destroyed.
         // Step 3: Wait for all transactions created using connection to complete.
         // Step 4: If the forced flag is true, then fire an event named close at connection.
         // Note: Steps 2-4 run in the network process, which owns the connection state.
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::CloseDatabase {
+            IndexedDbRequest::CloseDatabase {
                 reply: info.reply,
                 connection: self.connection,
             },
@@ -359,7 +355,7 @@ impl IdbDatabase {
             );
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::CreateObjectStore {
+                IndexedDbRequest::CreateObjectStore {
                     reply: info.reply,
                     transaction: tx_id,
                     name,
@@ -433,7 +429,7 @@ impl IdbDatabase {
             );
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::DeleteObjectStore {
+                IndexedDbRequest::DeleteObjectStore {
                     reply: info.reply,
                     transaction: tx_id,
                     name,

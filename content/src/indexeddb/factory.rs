@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ipc_messages::indexeddb::{IdbKey, IdbName, Request as NetworkIndexedDbRequest};
+use ipc_messages::indexeddb::{IdbKey, IdbName, IndexedDbRequest};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
 use uuid::Uuid;
@@ -362,7 +362,7 @@ impl IdbFactory {
         );
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::Open {
+            IndexedDbRequest::Open {
                 reply: info.reply,
                 open_request: id,
                 env: info.env,
@@ -407,7 +407,7 @@ impl IdbFactory {
         );
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::DeleteDatabase {
+            IndexedDbRequest::DeleteDatabase {
                 reply: info.reply,
                 open_request: id,
                 env: info.env,
@@ -450,7 +450,7 @@ impl IdbFactory {
         );
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::Databases {
+            IndexedDbRequest::Databases {
                 reply: info.reply,
                 promise: id,
                 env: info.env,

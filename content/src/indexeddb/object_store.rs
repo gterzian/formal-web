@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
     IdbCursorDirection, IdbGetAllKind, IdbIndexSchema, IdbKeyPath, IdbName, IdbOperation,
-    IdbSource, IdbTransactionMode, Request as NetworkIndexedDbRequest,
+    IdbSource, IdbTransactionMode, IndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -211,10 +211,20 @@ impl IdbObjectStore {
                     *index.store.borrow_mut() = name.clone();
                 }
             }
+            let transaction_trace_id = trace_state_id(ec, transaction.id);
+            log_trace(
+                ec,
+                "IDBObjectStoreRename",
+                vec![
+                    transaction_trace_id,
+                    old_name.to_rust_string(),
+                    name.to_rust_string(),
+                ],
+            );
             // Step 10: Set this’s name to name.
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::RenameObjectStore {
+                IndexedDbRequest::RenameObjectStore {
                     reply: info.reply,
                     transaction: transaction.id,
                     old_name,
@@ -908,7 +918,7 @@ impl IdbObjectStore {
             );
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::CreateIndex {
+                IndexedDbRequest::CreateIndex {
                     reply: info.reply,
                     transaction: self.transaction,
                     store: store_name,
@@ -1032,7 +1042,7 @@ impl IdbObjectStore {
             );
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::DeleteIndex {
+                IndexedDbRequest::DeleteIndex {
                     reply: info.reply,
                     transaction: self.transaction,
                     store: store_name,

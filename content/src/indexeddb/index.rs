@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
     IdbCursorDirection, IdbGetAllKind, IdbKeyPath, IdbName, IdbOperation, IdbSource,
-    IdbTransactionMode, Request as NetworkIndexedDbRequest,
+    IdbTransactionMode, IndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -12,7 +12,9 @@ use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::key_path::key_path_to_js_value;
 use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
 use crate::indexeddb::object_store::IdbObjectStore;
-use crate::indexeddb::realm::{realm_idb_info, send_indexeddb_request, with_idb_factory};
+use crate::indexeddb::realm::{
+    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
+};
 use crate::indexeddb::request::{
     RequestSourceObject, RetrieveMultipleItemsSource, asynchronously_execute_request,
     create_a_request_to_retrieve_multiple_items,
@@ -227,10 +229,21 @@ impl IdbIndex {
                         .sort_by(|left, right| left.name.cmp(&right.name));
                 }
             }
+            let transaction_trace_id = trace_state_id(ec, transaction.id);
+            log_trace(
+                ec,
+                "IDBIndexRename",
+                vec![
+                    transaction_trace_id,
+                    store_name.to_rust_string(),
+                    old_name.to_rust_string(),
+                    name.to_rust_string(),
+                ],
+            );
             // Step 10: Set this’s name to name.
             send_indexeddb_request(
                 ec,
-                NetworkIndexedDbRequest::RenameIndex {
+                IndexedDbRequest::RenameIndex {
                     reply: info.reply,
                     transaction: transaction.id,
                     store: store_name,

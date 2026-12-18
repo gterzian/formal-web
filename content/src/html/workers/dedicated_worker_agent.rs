@@ -10,7 +10,7 @@ use ipc_messages::content::{
     FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse, PortId,
     PortTaskKind, WorkerId, WorkerOwner, WorkerRequest,
 };
-use ipc_messages::indexeddb::Request as NetworkIndexedDbRequest;
+use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
 use log::error;
 use url::Url;
@@ -420,7 +420,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     if let Err(error) = state
         .network_extension_sender
         .send(NetworkRequest::IndexedDb(
-            NetworkIndexedDbRequest::ForceCloseEventLoop {
+            IndexedDbRequest::ForceCloseEventLoop {
                 env: worker_event_loop_id,
             },
         ))

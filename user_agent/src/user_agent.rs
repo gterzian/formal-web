@@ -19,7 +19,7 @@ use ipc_messages::content::{
     UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner, iframe_target_name,
 };
 use ipc_messages::graphics::GraphicsCommand;
-use ipc_messages::indexeddb::Request as NetworkIndexedDbRequest;
+use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::origin::{Origin, determine_the_origin};
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
@@ -3781,7 +3781,7 @@ impl UserAgentWorker {
         });
         for exited_event_loop_id in exited_event_loop_ids {
             if let Err(error) = self.net_connection.sender().send(NetworkRequest::IndexedDb(
-                NetworkIndexedDbRequest::ForceCloseEventLoop {
+                IndexedDbRequest::ForceCloseEventLoop {
                     env: exited_event_loop_id,
                 },
             )) {

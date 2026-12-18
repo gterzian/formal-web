@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
     IdbCursorDirection, IdbError, IdbGetAllKind, IdbKeyRange, IdbName, IdbOperation, IdbSource,
-    Request as NetworkIndexedDbRequest,
+    IndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -562,7 +562,7 @@ pub(crate) fn asynchronously_execute_request(
         }
         send_indexeddb_request(
             ec,
-            NetworkIndexedDbRequest::ExecuteRequest {
+            IndexedDbRequest::ExecuteRequest {
                 reply: info.reply,
                 request: request_id,
                 transaction: transaction.id,

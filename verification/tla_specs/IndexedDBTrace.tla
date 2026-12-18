@@ -188,9 +188,63 @@ ProcessParallelQueueTrace ==
     /\ Advance
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+HeadMessage ==
+    IF parallelQueue = <<>> THEN [type |-> ""] ELSE Head(parallelQueue)
+
+ParallelHandlerTrace(types) ==
+    /\ trace_index \in 1..TraceLength
+    /\ HeadMessage.type \in types
+    /\ Base!ProcessParallelQueue
+    /\ Advance
+    /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
+
+AddToConnectionQueueTrace ==
+    /\ CurrentEvent = "AddToConnectionQueue"
+    /\ ParallelHandlerTrace({"open", "delete"})
+
+CreateTransactionTrace ==
+    /\ CurrentEvent = "CreateTransaction"
+    /\ ParallelHandlerTrace({"create_transaction"})
+
+UpdateParallelStoreAndIndexSetsTrace ==
+    /\ CurrentEvent = "UpdateParallelStoreAndIndexSets"
+    /\ ParallelHandlerTrace({"create_object_store", "delete_object_store",
+                             "create_index", "delete_index",
+                             "rename_object_store", "rename_index"})
+
+AddToParallelRequestListTrace ==
+    /\ CurrentEvent = "AddToParallelRequestList"
+    /\ ParallelHandlerTrace({"execute_request"})
+
+BeginCommitATransactionTrace ==
+    /\ CurrentEvent = "BeginCommitATransaction"
+    /\ ParallelHandlerTrace({"commit"})
+
+AbortATransactionTrace ==
+    /\ CurrentEvent = "AbortATransaction"
+    /\ ParallelHandlerTrace({"abort"})
+
+RecordTransactionCommittedTrace ==
+    /\ CurrentEvent = "RecordTransactionCommitted"
+    /\ ParallelHandlerTrace({"transaction_committed"})
+
+SetClosePendingFlagTrace ==
+    /\ CurrentEvent = "SetClosePendingFlag"
+    /\ ParallelHandlerTrace({"close"})
+
+RecordDispatchedVersionChangeEventTrace ==
+    /\ CurrentEvent = "RecordDispatchedVersionChangeEvent"
+    /\ ParallelHandlerTrace({"versionchange_dispatched"})
+
+SnapshotTheSetOfDatabasesTrace ==
+    /\ CurrentEvent = "SnapshotTheSetOfDatabases"
+    /\ ParallelHandlerTrace({"databases"})
 
 OpenADatabaseConnectionTrace ==
     /\ trace_index \in 1..TraceLength
@@ -344,6 +398,24 @@ IDBObjectStoreDeleteIndexTrace ==
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
 
+IDBObjectStoreRenameTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBObjectStoreRename"
+    /\ Len(CurrentArgs) = 3
+    /\ Base!IDBObjectStoreRename(TxOf(EventArg(1)), EventArg(2), EventArg(3))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
+IDBIndexRenameTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "IDBIndexRename"
+    /\ Len(CurrentArgs) = 4
+    /\ Base!IDBIndexRename(TxOf(EventArg(1)), EventArg(2), EventArg(3), EventArg(4))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+
 IDBTransactionAbortTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "IDBTransactionAbort"
@@ -438,12 +510,24 @@ Next ==
     \/ IDBDatabaseDeleteObjectStoreTrace
     \/ IDBObjectStoreCreateIndexTrace
     \/ IDBObjectStoreDeleteIndexTrace
+    \/ IDBObjectStoreRenameTrace
+    \/ IDBIndexRenameTrace
     \/ IDBTransactionCommitTrace
     \/ IDBTransactionAbortTrace
     \/ AsynchronouslyExecuteRequestTrace
     \/ AsynchronouslyExecuteRequestAgainTrace
     \/ ExecuteRequestTrace
     \/ ProcessParallelQueueTrace
+    \/ AddToConnectionQueueTrace
+    \/ CreateTransactionTrace
+    \/ UpdateParallelStoreAndIndexSetsTrace
+    \/ AddToParallelRequestListTrace
+    \/ BeginCommitATransactionTrace
+    \/ AbortATransactionTrace
+    \/ RecordTransactionCommittedTrace
+    \/ SetClosePendingFlagTrace
+    \/ RecordDispatchedVersionChangeEventTrace
+    \/ SnapshotTheSetOfDatabasesTrace
     \/ OpenADatabaseConnectionTrace
     \/ DeleteADatabaseTrace
     \/ WaitForAllEventsToBeFiredTrace
