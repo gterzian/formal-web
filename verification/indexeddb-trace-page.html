@@ -23,7 +23,7 @@ request.onsuccess = () => {
       indexedDB.databases().then(() => {
         const deletion = indexedDB.deleteDatabase("d1");
         deletion.onsuccess = () => {
-          runCloseDuringUpgrade();
+          runEmptyTransactionOrder(runCloseDuringUpgrade);
         };
         deletion.onerror = () => {
           window.idbTraceError = deletion.error && deletion.error.name;
@@ -36,6 +36,37 @@ request.onsuccess = () => {
   };
   aborted.abort();
 };
+
+function runEmptyTransactionOrder(next) {
+  const open = indexedDB.open("d1", 1);
+  open.onupgradeneeded = () => {
+    open.result.createObjectStore("s1");
+  };
+  open.onsuccess = () => {
+    const db = open.result;
+    const tx1 = db.transaction("s1", "readwrite");
+    const rq1 = tx1.objectStore("s1").put({ key: 1 }, 1);
+    rq1.onsuccess = () => {
+      let tx2Completed = false;
+      const tx2 = db.transaction("s1", "readonly");
+      tx2.oncomplete = () => {
+        tx2Completed = true;
+      };
+      const tx3 = db.transaction("s1", "readonly");
+      tx3.oncomplete = () => {
+        if (!tx2Completed) {
+          window.idbTraceError = "tx3 completed before tx2";
+        }
+        db.close();
+        next();
+      };
+    };
+  };
+  open.onerror = () => {
+    window.idbTraceError = open.error && open.error.name;
+    next();
+  };
+}
 
 function runCloseDuringUpgrade() {
   const closeRequest = indexedDB.open("d2", 1);

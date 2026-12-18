@@ -978,6 +978,16 @@ impl IndexedDbManager {
         true
     }
 
+    /// Whether the transaction can write its changes without overtaking an earlier live transaction on the same database.
+    fn can_commit(&self, transaction: &TransactionState, same_database: &[IdbStateId]) -> bool {
+        !same_database.iter().any(|other_id| {
+            let Some(other) = self.transactions.get(other_id) else {
+                return false;
+            };
+            other.id != transaction.id && !other.finished && other.order < transaction.order
+        })
+    }
+
     fn drive(&mut self) {
         self.advance_connection_queues();
         self.close_a_database_connection();
@@ -1670,7 +1680,11 @@ impl IndexedDbManager {
                 }
                 continue;
             }
-            if tx.commit_requested && !tx.changes_written && tx.pending_requests.is_empty() {
+            if tx.commit_requested
+                && !tx.changes_written
+                && tx.pending_requests.is_empty()
+                && self.can_commit(tx, &same_database)
+            {
                 self.dispatch_commit(id);
             }
         }

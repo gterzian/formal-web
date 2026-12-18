@@ -176,9 +176,14 @@ waited for every unfinished writer makes two read/write transactions deadlock
 and fails `LiveTransactionsStart`.  `IndexedDBTrace.tla` replays the recorded events
 against it; `verification/indexeddb-trace-page.html` opens database `d1`,
 creates object store `s1` and adds one record during `upgradeneeded`, lets the
-upgrade transaction commit, aborts a transaction, closes a connection during an
+upgrade transaction commit, aborts a transaction, opens a database and runs a
+read/write transaction followed by two empty read-only transactions (whose
+`complete` events must stay in creation order), closes a connection during an
 upgrade (which must fail the open request with `AbortError`), and runs two
-`about:srcdoc` environments that open a shared database.  Content traces the
+`about:srcdoc` environments that open a shared database.  `IndexedDB.tla`'s
+`WriteOutstandingChanges` requires `CanCommit(tx)`, so an event where a later
+transaction commits before an earlier live transaction on the same database
+has finished fails trace validation.  Content traces the
 script calls and `RunNextTask`/`ReturnFromHandler`, recording each environment
 by its document id; net traces the parallel steps and message processing.
 Script-call events and net events are named after the Indexed Database

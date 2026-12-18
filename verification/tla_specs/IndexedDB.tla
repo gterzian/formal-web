@@ -1314,11 +1314,21 @@ ExecuteRequest(tx) ==
 \* occurs while writing the changes to the database, then run abort a
 \* transaction ... and terminate these steps." Step 2.5: "Queue a database
 \* task to run these steps", which FireCompleteEvent runs.
+\* Commits on one database finish in creation order: no later transaction
+\* writes its changes while an earlier transaction on it is live.
+CanCommit(tx) ==
+    /\ \A earlier \in TransactionIds :
+        ( /\ earlier < tx /\ IsLive(earlier)
+          /\ DatabaseOf(transactions[earlier].connection)
+                = DatabaseOf(transactions[tx].connection) )
+        => FALSE
+
 WriteOutstandingChanges(tx) ==
     /\ IsLive(tx) /\ transactions[tx].started
     /\ transactions[tx].commitRequested
     /\ ~transactions[tx].changesWritten
     /\ transactions[tx].pendingRequests = <<>>
+    /\ CanCommit(tx)
     /\ \/ /\ transactions' = [transactions EXCEPT ![tx].changesWritten = TRUE]
           /\ QueueTask(EnvironmentOf(tx), Task("complete_event", tx, TRUE))
           /\ UNCHANGED << databases, connections, requests >>
