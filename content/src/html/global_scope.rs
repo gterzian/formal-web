@@ -699,6 +699,10 @@ impl GlobalScope {
         *self.document_id.borrow()
     }
 
+    pub(crate) fn set_document_id(&self, document_id: DocumentId) {
+        self.document_id.borrow_mut().replace(document_id);
+    }
+
     pub(crate) fn event_sender(&self) -> Option<IpcSender<ContentEvent>> {
         self.event_sender.borrow().clone()
     }

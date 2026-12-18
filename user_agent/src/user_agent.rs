@@ -3764,16 +3764,29 @@ impl UserAgentWorker {
         // `DedicatedWorkerAgent::host_agent_id`) are dropped with it, so
         // their event loops are no longer port-task destinations.
         let host_agent_id = entry.id;
+        let mut exited_event_loop_ids = vec![event_loop_id];
+        for (worker_event_loop_id, agent) in &self.state.agents {
+            if matches!(
+                agent,
+                Agent::DedicatedWorker(worker) if worker.host_agent_id == host_agent_id
+            ) {
+                exited_event_loop_ids.push(*worker_event_loop_id);
+            }
+        }
         self.state.agents.retain(|_, agent| {
             !matches!(
                 agent,
                 Agent::DedicatedWorker(worker) if worker.host_agent_id == host_agent_id
             )
         });
-        if let Err(error) = self.net_connection.sender().send(NetworkRequest::IndexedDb(
-            NetworkIndexedDbRequest::ForceCloseEventLoop { env: event_loop_id },
-        )) {
-            error!("failed to send IndexedDB force-close for exited content process: {error}");
+        for exited_event_loop_id in exited_event_loop_ids {
+            if let Err(error) = self.net_connection.sender().send(NetworkRequest::IndexedDb(
+                NetworkIndexedDbRequest::ForceCloseEventLoop {
+                    env: exited_event_loop_id,
+                },
+            )) {
+                error!("failed to send IndexedDB force-close for exited content process: {error}");
+            }
         }
         Some(entry)
     }

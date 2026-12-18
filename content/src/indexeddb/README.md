@@ -47,10 +47,6 @@ success/error task.  Storage keys come from `content/src/storage/`.
 
 ## Stubs and remaining work
 
-- Dedicated worker realms register the IDB interfaces and expose `indexedDB`,
-  but have no `DocumentId`/content command sender wired into `RealmIdbInfo`, so
-  operations throw `UnknownError`.  Workers need their own net reply channel and
-  worker event-loop task dispatch.
 - Key-path evaluation is over the structured-serialized value, so a key path
   cannot see Blob/File type-specific properties (`size`, `type`, `name`,
   `lastModified`); content does not implement `Blob`/`File` yet.
