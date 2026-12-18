@@ -7,7 +7,9 @@
 //! <https://w3c.github.io/IndexedDB/#evaluate-a-key-path-on-a-value>
 
 use ipc_messages::indexeddb::{IdbIndexSchema, IdbKey, IdbKeyPath};
-use ipc_messages::safe_passing_of_structured_data::{PrimitiveValue, SerializedRecord};
+use ipc_messages::safe_passing_of_structured_data::{
+    PrimitiveValue, SerializedRecord, SerializedRecordGraph,
+};
 
 /// <https://w3c.github.io/IndexedDB/#compare-two-keys>
 pub(crate) fn compare_keys(first: &IdbKey, second: &IdbKey) -> std::cmp::Ordering {
@@ -182,9 +184,12 @@ fn encode_key_into(key: &IdbKey, out: &mut Vec<u8>) {
 }
 
 /// Decode a key previously encoded with [`encode_key`].
-pub(crate) fn decode_key(bytes: &[u8]) -> Option<IdbKey> {
+pub(crate) fn decode_key(bytes: &[u8]) -> Result<IdbKey, String> {
     let mut position = 0usize;
-    decode_key_at(bytes, &mut position, false)
+    decode_key_at(bytes, &mut position, false).ok_or_else(|| {
+        log::error!("failed to decode IndexedDB key");
+        String::from("NotReadableError: the stored key could not be read")
+    })
 }
 
 fn decode_number_body(bytes: &[u8], position: &mut usize) -> Option<f64> {
@@ -260,10 +265,19 @@ fn decode_key_at(bytes: &[u8], position: &mut usize, in_array: bool) -> Option<I
     }
 }
 
-/// Convert a serialized JavaScript value to an IDB key, as the "convert a
-/// value to a key" algorithm does.  Returns `None` when the value is not a
-/// valid key.
-pub(crate) fn serialized_record_to_key(record: &SerializedRecord) -> Option<IdbKey> {
+fn record_identity(record: &SerializedRecord) -> usize {
+    std::ptr::from_ref(record) as usize
+}
+
+fn serialized_record_to_key_in_graph<'a, 'r>(
+    graph: &SerializedRecordGraph<'a>,
+    record: &'r SerializedRecord,
+    active: &mut Vec<usize>,
+) -> Option<IdbKey>
+where
+    'a: 'r,
+{
+    let record = graph.resolve(record)?;
     match record {
         SerializedRecord::Primitive(PrimitiveValue::Number(value)) => {
             if !value.is_nan() {
@@ -275,14 +289,6 @@ pub(crate) fn serialized_record_to_key(record: &SerializedRecord) -> Option<IdbK
         SerializedRecord::Primitive(PrimitiveValue::String(units)) => {
             Some(IdbKey::String(units.clone()))
         }
-        SerializedRecord::Number(value) => {
-            if !value.is_nan() {
-                Some(IdbKey::Number(*value))
-            } else {
-                None
-            }
-        }
-        SerializedRecord::String(units) => Some(IdbKey::String(units.clone())),
         SerializedRecord::Date(value) => {
             if !value.is_nan() {
                 Some(IdbKey::Date(*value))
@@ -302,7 +308,8 @@ pub(crate) fn serialized_record_to_key(record: &SerializedRecord) -> Option<IdbK
             byte_length,
             ..
         } => {
-            let SerializedRecord::ArrayBuffer { data, .. } = buffer_serialized.as_ref() else {
+            let SerializedRecord::ArrayBuffer { data, .. } = graph.resolve(buffer_serialized)?
+            else {
                 return None;
             };
             if constructor == "DataView" || constructor.ends_with("Array") {
@@ -316,19 +323,83 @@ pub(crate) fn serialized_record_to_key(record: &SerializedRecord) -> Option<IdbK
         SerializedRecord::Array {
             length, properties, ..
         } => {
-            let mut items = Vec::with_capacity(*length as usize);
-            for index in 0..*length {
-                let key: Vec<u16> = index.to_string().encode_utf16().collect();
-                let property = properties
-                    .iter()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, value)| value)?;
-                items.push(serialized_record_to_key(property)?);
+            let identity = record_identity(record);
+            if active.contains(&identity) {
+                return None;
             }
-            Some(IdbKey::Array(items))
+            active.push(identity);
+            let outcome = (|| {
+                let mut items = Vec::with_capacity(*length as usize);
+                for index in 0..*length {
+                    let key: Vec<u16> = index.to_string().encode_utf16().collect();
+                    let property = properties
+                        .iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, value)| value)?;
+                    items.push(serialized_record_to_key_in_graph(graph, property, active)?);
+                }
+                Some(IdbKey::Array(items))
+            })();
+            active.pop();
+            outcome
         }
         _ => None,
     }
+}
+
+fn serialized_record_to_multientry_key<'a, 'r>(
+    graph: &SerializedRecordGraph<'a>,
+    record: &'r SerializedRecord,
+    active: &mut Vec<usize>,
+) -> Option<IdbKey>
+where
+    'a: 'r,
+{
+    let record = graph.resolve(record)?;
+    // Step 1: If input is an Array exotic object, then:
+    if let SerializedRecord::Array {
+        length, properties, ..
+    } = record
+    {
+        let identity = record_identity(record);
+        if active.contains(&identity) {
+            return None;
+        }
+        active.push(identity);
+        // Step 1.2: Let seen be a new set containing only input.
+        // Step 1.3: Let keys be a new empty list.
+        let mut keys = Vec::new();
+        // Step 1.4: Let index be 0.
+        // Step 1.5: While index is less than len:
+        for index in 0..*length {
+            // Step 1.5.1: Let entry be Get(input, index).
+            let property_name: Vec<u16> = index.to_string().encode_utf16().collect();
+            let Some(entry) = properties
+                .iter()
+                .find(|(name, _)| *name == property_name)
+                .map(|(_, value)| value)
+            else {
+                // Step 1.5.3: Increase index by 1.
+                continue;
+            };
+            // Step 1.5.2: If entry is not an abrupt completion, then:
+            // Step 1.5.2.1: Let key be the result of converting a value to a key with arguments entry and seen.
+            let key = serialized_record_to_key_in_graph(graph, entry, active);
+            // Step 1.5.2.2: If key is not "invalid value" or "invalid type" or an abrupt completion, and there is no item in keys equal to key, then append key to keys.
+            if let Some(key) = key
+                && keys
+                    .iter()
+                    .all(|existing| compare_keys(existing, &key) != std::cmp::Ordering::Equal)
+            {
+                keys.push(key);
+            }
+        }
+        active.pop();
+        // Step 1.6: Return a new array key with value set to keys.
+        return Some(IdbKey::Array(keys));
+    }
+    // Step 2: Otherwise, return the result of converting a value to a key with argument input.
+    serialized_record_to_key_in_graph(graph, record, active)
 }
 
 fn lookup_property(record: &SerializedRecord, name: &str) -> Option<SerializedRecord> {
@@ -346,6 +417,7 @@ fn lookup_property(record: &SerializedRecord, name: &str) -> Option<SerializedRe
 
 /// <https://w3c.github.io/IndexedDB/#evaluate-a-key-path-on-a-value>
 fn evaluate_a_key_path_on_a_value(
+    graph: &SerializedRecordGraph<'_>,
     key_path: &IdbKeyPath,
     record: &SerializedRecord,
 ) -> Option<SerializedRecord> {
@@ -357,7 +429,8 @@ fn evaluate_a_key_path_on_a_value(
         // Step 1.3: For each item of keyPath:
         for (index, part) in parts.iter().enumerate() {
             // Step 1.3.1: Let key be the result of recursively evaluating a key path on a value with item and value.
-            let value = evaluate_a_key_path_on_a_value(&IdbKeyPath::String(part.clone()), record)?;
+            let value =
+                evaluate_a_key_path_on_a_value(graph, &IdbKeyPath::String(part.clone()), record)?;
             // Step 1.3.2: Assert: key is not an abrupt completion.
             // Step 1.3.4: Let p be ! ToString(i).
             let property: Vec<u16> = index.to_string().encode_utf16().collect();
@@ -384,17 +457,15 @@ fn evaluate_a_key_path_on_a_value(
     let mut current = record.clone();
     // Step 4: For each identifier of identifiers, jump to the appropriate step below:
     for identifier in identifiers {
-        if matches!(current, SerializedRecord::BackReference(_)) {
-            return None;
-        }
+        let resolved = graph.resolve(&current)?;
         // Step 4.1: If Type(value) is not Object, return failure.
         // Step 4.2: Let hop be ! HasOwnProperty(value, identifier).
         // Step 4.3: If hop is false, return failure.
         // Step 4.4: Let value be ! Get(value, identifier).
         // Step 4.5: If value is undefined, return failure.
         // Note: Blob and File type-specific properties are not available on a serialized record.
-        let value = if identifier == "length" && !matches!(current, SerializedRecord::Object(_)) {
-            let length = match &current {
+        let value = if identifier == "length" && !matches!(resolved, SerializedRecord::Object(_)) {
+            let length = match resolved {
                 SerializedRecord::Primitive(PrimitiveValue::String(units)) => units.len() as f64,
                 SerializedRecord::Array { length, .. } => *length as f64,
                 SerializedRecord::ArrayBuffer {
@@ -402,9 +473,9 @@ fn evaluate_a_key_path_on_a_value(
                 } => data.len().min(*byte_length as usize) as f64,
                 _ => return None,
             };
-            SerializedRecord::Number(length)
+            SerializedRecord::Primitive(PrimitiveValue::Number(length))
         } else {
-            let value = lookup_property(&current, identifier)?;
+            let value = lookup_property(resolved, identifier)?;
             if matches!(
                 value,
                 SerializedRecord::Primitive(PrimitiveValue::Undefined)
@@ -452,7 +523,11 @@ pub(crate) fn index_keys_for_record(
     index: &IdbIndexSchema,
     value: &SerializedRecord,
 ) -> Vec<IdbKey> {
-    let key = match extract_a_key_from_a_value_using_a_key_path(&index.key_path, value) {
+    let key = match extract_a_key_from_a_value_using_a_key_path(
+        &index.key_path,
+        value,
+        index.multi_entry,
+    ) {
         ExtractKeyPathResult::Key(key) => key,
         _ => return Vec::new(),
     };
@@ -460,18 +535,7 @@ pub(crate) fn index_keys_for_record(
         return vec![key];
     }
     match key {
-        IdbKey::Array(items) => {
-            let mut keys = Vec::new();
-            for item in items {
-                if keys
-                    .iter()
-                    .all(|existing| compare_keys(existing, &item) != std::cmp::Ordering::Equal)
-                {
-                    keys.push(item);
-                }
-            }
-            keys
-        }
+        IdbKey::Array(items) => items,
         other => vec![other],
     }
 }
@@ -490,16 +554,22 @@ pub(crate) enum ExtractKeyPathResult {
 pub(crate) fn extract_a_key_from_a_value_using_a_key_path(
     key_path: &IdbKeyPath,
     value: &SerializedRecord,
+    multi_entry: bool,
 ) -> ExtractKeyPathResult {
+    let graph = SerializedRecordGraph::new(value);
     // Step 1: Let r be the result of evaluating a key path on a value with value and keyPath. Rethrow any exceptions.
-    let evaluated = evaluate_a_key_path_on_a_value(key_path, value);
+    let evaluated = evaluate_a_key_path_on_a_value(&graph, key_path, value);
     // Step 2: If r is failure, return failure.
     let Some(evaluated) = evaluated else {
         return ExtractKeyPathResult::Failure;
     };
     // Step 3: Let key be the result of converting a value to a key with r if the multiEntry flag is false, and the result of converting a value to a multiEntry key with r otherwise. Rethrow any exceptions.
-    // Note: the multiEntry conversion is applied by index_keys_for_record after this extraction; this path always uses the false branch.
-    let key = serialized_record_to_key(&evaluated);
+    let mut active = Vec::new();
+    let key = if multi_entry {
+        serialized_record_to_multientry_key(&graph, &evaluated, &mut active)
+    } else {
+        serialized_record_to_key_in_graph(&graph, &evaluated, &mut active)
+    };
     // Step 4: If key is "invalid value" or "invalid type", return invalid.
     let Some(key) = key else {
         return ExtractKeyPathResult::Invalid;

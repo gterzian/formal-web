@@ -154,6 +154,15 @@ fn optional_enforce_range_unsigned_long(
     }
 }
 
+fn optional_get_all_count(
+    value: Option<&JsValue>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Option<u64>, Types> {
+    Ok(optional_enforce_range_unsigned_long(value, ec)?
+        .map(u64::from)
+        .filter(|count| *count != 0))
+}
+
 macro_rules! define_handler_attrs {
     ($def:ident, $(($attr:ident, $event:ident)),+ $(,)?) => {
         $(
@@ -769,7 +778,7 @@ fn object_store_get_all(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
+    let count = optional_get_all_count(args.get(1), ec)?;
     store.get_all(args.first(), count, ec)
 }
 
@@ -779,7 +788,7 @@ fn object_store_get_all_keys(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
+    let count = optional_get_all_count(args.get(1), ec)?;
     store.get_all_keys(args.first(), count, ec)
 }
 
@@ -953,7 +962,7 @@ fn index_get_all(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
+    let count = optional_get_all_count(args.get(1), ec)?;
     index.get_all(args.first(), count, ec)
 }
 
@@ -963,7 +972,7 @@ fn index_get_all_keys(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let index = downcast_from::<IdbIndex>(this, ec, "receiver is not an IDBIndex")?;
-    let count = optional_enforce_range_unsigned_long(args.get(1), ec)?.map(u64::from);
+    let count = optional_get_all_count(args.get(1), ec)?;
     index.get_all_keys(args.first(), count, ec)
 }
 

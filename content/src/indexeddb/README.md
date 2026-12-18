@@ -54,9 +54,6 @@ success/error task.  Storage keys come from `content/src/storage/`.
 - Key-path evaluation is over the structured-serialized value, so a key path
   cannot see Blob/File type-specific properties (`size`, `type`, `name`,
   `lastModified`); content does not implement `Blob`/`File` yet.
-- `IDBGetAllOptions`'s `count` and `direction` members are ignored: only the
-  key-range query form and the separate `count` argument are implemented
-  (`create_a_request_to_retrieve_multiple_items`).
 - Key paths are stored as `IdbKeyPath::String`/`Array` of Rust `String`, so a
   lone surrogate in a `keyPath` is not preserved (object store and index names
   use `IdbName` UTF-16 code units).

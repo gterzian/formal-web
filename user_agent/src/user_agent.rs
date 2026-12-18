@@ -19,6 +19,8 @@ use ipc_messages::content::{
     UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner, iframe_target_name,
 };
 use ipc_messages::graphics::GraphicsCommand;
+use ipc_messages::indexeddb::Request as NetworkIndexedDbRequest;
+use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::origin::{Origin, determine_the_origin};
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use ipc_messages::sandboxing::SandboxingFlagSet;
@@ -3768,6 +3770,11 @@ impl UserAgentWorker {
                 Agent::DedicatedWorker(worker) if worker.host_agent_id == host_agent_id
             )
         });
+        if let Err(error) = self.net_connection.sender().send(NetworkRequest::IndexedDb(
+            NetworkIndexedDbRequest::ForceCloseEventLoop { env: event_loop_id },
+        )) {
+            error!("failed to send IndexedDB force-close for exited content process: {error}");
+        }
         Some(entry)
     }
 

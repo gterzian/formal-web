@@ -101,7 +101,7 @@ pub(crate) enum JobCompletion {
     DatabaseDescribed {
         open_request: IdbStateId,
 
-        description: Option<IdbDatabaseDescription>,
+        result: Result<Option<IdbDatabaseDescription>, IdbError>,
     },
 
     DatabasesListed {
@@ -135,7 +135,7 @@ pub(crate) enum JobCompletion {
 
         request: IdbStateId,
 
-        connection: Box<Connection>,
+        connection: Option<Box<Connection>>,
 
         result: Box<Result<OperationOutcome, IdbError>>,
     },
@@ -143,7 +143,7 @@ pub(crate) enum JobCompletion {
     SchemaChanged {
         transaction: IdbStateId,
 
-        connection: Box<Connection>,
+        connection: Option<Box<Connection>>,
 
         result: Result<(), IdbError>,
     },
@@ -231,16 +231,81 @@ impl Drop for DbThreadPool {
 }
 
 fn execute_job(job: DatabaseJob) -> JobCompletion {
+    let fallback = panic_completion(&job);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_job_inner(job))) {
+        Ok(completion) => completion,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| String::from("unknown panic"));
+            log::error!("IndexedDB database worker job panicked: {message}");
+            fallback
+        }
+    }
+}
+
+fn panic_completion(job: &DatabaseJob) -> JobCompletion {
+    let error = || IdbError::new("UnknownError", "the database worker panicked");
+    match job {
+        DatabaseJob::DescribeDatabase { open_request, .. } => JobCompletion::DatabaseDescribed {
+            open_request: *open_request,
+            result: Err(error()),
+        },
+        DatabaseJob::ListDatabases { reply, promise, .. } => JobCompletion::DatabasesListed {
+            reply: reply.clone(),
+            promise: *promise,
+            result: Err(error()),
+        },
+        DatabaseJob::DeleteDatabaseFile { open_request, .. } => JobCompletion::DatabaseDeleted {
+            open_request: *open_request,
+            result: Err(error()),
+        },
+        DatabaseJob::BeginUpgrade { open_request, .. } => JobCompletion::UpgradeStarted {
+            open_request: *open_request,
+            result: Err(error()),
+        },
+        DatabaseJob::StartTransaction { transaction, .. } => JobCompletion::TransactionStarted {
+            transaction: *transaction,
+            result: Err(error()),
+        },
+        DatabaseJob::ExecuteRequest {
+            transaction,
+            request,
+            ..
+        } => JobCompletion::RequestExecuted {
+            transaction: *transaction,
+            request: *request,
+            connection: None,
+            result: Box::new(Err(error())),
+        },
+        DatabaseJob::ApplySchemaChange { transaction, .. } => JobCompletion::SchemaChanged {
+            transaction: *transaction,
+            connection: None,
+            result: Err(error()),
+        },
+        DatabaseJob::CommitTransaction { transaction, .. } => JobCompletion::TransactionCommitted {
+            transaction: *transaction,
+            connection: None,
+            result: Err(String::from("the database worker panicked")),
+        },
+        DatabaseJob::AbortTransaction { transaction, .. } => JobCompletion::TransactionAborted {
+            transaction: *transaction,
+            description: None,
+            error: Some(String::from("the database worker panicked")),
+        },
+    }
+}
+
+fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
     match job {
         DatabaseJob::DescribeDatabase { open_request, path } => {
-            let description = if path.exists() {
-                store::describe_database_file(&path)
-            } else {
-                None
-            };
+            let result = store::describe_database_file(&path)
+                .map_err(|error| IdbError::new("UnknownError", &error));
             JobCompletion::DatabaseDescribed {
                 open_request,
-                description,
+                result,
             }
         }
         DatabaseJob::ListDatabases {
@@ -339,7 +404,7 @@ fn execute_job(job: DatabaseJob) -> JobCompletion {
             JobCompletion::RequestExecuted {
                 transaction,
                 request,
-                connection,
+                connection: Some(connection),
                 result: Box::new(result),
             }
         }
@@ -358,7 +423,7 @@ fn execute_job(job: DatabaseJob) -> JobCompletion {
             });
             JobCompletion::SchemaChanged {
                 transaction,
-                connection,
+                connection: Some(connection),
                 result,
             }
         }
@@ -382,9 +447,16 @@ fn execute_job(job: DatabaseJob) -> JobCompletion {
                 };
             }
             drop(connection);
-            let description = upgrade_path
-                .as_ref()
-                .and_then(|path| store::describe_database_file(path));
+            let description = match upgrade_path.as_ref() {
+                Some(path) => match store::describe_database_file(path) {
+                    Ok(description) => description,
+                    Err(error) => {
+                        log::error!("failed to describe committed IndexedDB database: {error}");
+                        None
+                    }
+                },
+                None => None,
+            };
             JobCompletion::TransactionCommitted {
                 transaction,
                 connection: None,
@@ -403,9 +475,29 @@ fn execute_job(job: DatabaseJob) -> JobCompletion {
                 error = Some(rollback_error.to_string());
                 log::error!("failed to roll back IndexedDB transaction: {rollback_error}");
             }
-            let description = upgrade_path
-                .as_ref()
-                .and_then(|path| store::describe_database_file(path));
+            let description = match upgrade_path.as_ref() {
+                Some(path) => match store::describe_database_file(path) {
+                    Ok(description) => description,
+                    Err(describe_error) => {
+                        log::error!(
+                            "failed to describe aborted IndexedDB database: {describe_error}"
+                        );
+                        error = error.or(Some(describe_error));
+                        None
+                    }
+                },
+                None => None,
+            };
+            drop(connection);
+            if let Some(path) = upgrade_path.as_ref()
+                && description
+                    .as_ref()
+                    .is_some_and(|description| description.version == 0)
+                && let Err(delete_error) = store::delete_database_file(path)
+            {
+                log::error!("failed to delete aborted first-upgrade database: {delete_error}");
+                error = error.or(Some(delete_error));
+            }
             JobCompletion::TransactionAborted {
                 transaction,
                 description,
@@ -420,30 +512,49 @@ fn begin_upgrade(
     name: &IdbName,
     target_version: u64,
 ) -> Result<(Connection, IdbDatabaseDescription), IdbError> {
-    if !path.exists() {
+    let created = !path.exists();
+    if created {
         store::create_database_file(path, name).map_err(|error| {
             log::error!("failed to create IndexedDB database: {error}");
             IdbError::new("UnknownError", &error)
         })?;
     }
-    let connection = store::open_connection(path).map_err(|error| {
-        log::error!("failed to open IndexedDB database: {error}");
-        IdbError::new("UnknownError", &error)
-    })?;
-    let old_description = store::load_database_description(&connection).map_err(|error| {
-        log::error!("failed to read IndexedDB database: {error}");
-        IdbError::new("UnknownError", &error)
-    })?;
+    let cleanup = |path: &std::path::Path| {
+        if created && let Err(error) = store::delete_database_file(path) {
+            log::error!("failed to clean up created IndexedDB database: {error}");
+        }
+    };
+    let connection = match store::open_connection(path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            log::error!("failed to open IndexedDB database: {error}");
+            cleanup(path);
+            return Err(IdbError::new("UnknownError", &error));
+        }
+    };
+    let old_description = match store::load_database_description(&connection) {
+        Ok(description) => description,
+        Err(error) => {
+            log::error!("failed to read IndexedDB database: {error}");
+            drop(connection);
+            cleanup(path);
+            return Err(IdbError::new("UnknownError", &error));
+        }
+    };
     if let Err(error) = store::prepare_connection(
         &connection,
         IdbTransactionMode::Versionchange,
         IdbTransactionDurability::Default,
     ) {
         log::error!("failed to begin upgrade transaction: {error}");
+        drop(connection);
+        cleanup(path);
         return Err(IdbError::new("UnknownError", &error));
     }
     if let Err(error) = store::set_database_version(&connection, target_version) {
         log::error!("failed to set upgrade version: {error}");
+        drop(connection);
+        cleanup(path);
         return Err(IdbError::new("UnknownError", &error));
     }
     Ok((connection, old_description))

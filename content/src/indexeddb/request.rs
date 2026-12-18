@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
-    IdbError, IdbName, IdbOperation, IdbSource, Request as NetworkIndexedDbRequest,
+    IdbCursorDirection, IdbError, IdbName, IdbOperation, IdbSource,
+    Request as NetworkIndexedDbRequest,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -23,6 +24,7 @@ use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::dom_exception_named_value;
+use crate::webidl::enforce_range_unsigned_long;
 
 type JsValue = <Types as JsTypes>::JsValue;
 
@@ -376,6 +378,8 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
     // Step 6: Let range be a key range.
     let mut range = None;
     // Step 7: Let direction be a cursor direction.
+    let mut direction = IdbCursorDirection::Next;
+    let mut count = count;
     let is_key_range = match query_or_options {
         None => true,
         Some(value) if Types::value_is_undefined(value) || Types::value_is_null(value) => true,
@@ -395,16 +399,31 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
             .and_then(Types::value_as_object)
             .ok_or_else(|| ec.new_type_error("queryOrOptions must be an object"))?;
         let query_key = ec.property_key_from_str("query");
-        let query_value = ExecutionContext::get(ec, options, query_key)?;
+        let query_value = ExecutionContext::get(ec, options.clone(), query_key)?;
         range = if Types::value_is_undefined(&query_value) || Types::value_is_null(&query_value) {
             None
         } else {
             convert_a_value_to_a_key_range(&query_value, false, ec)?
         };
         // Step 9.2: Set count to queryOrOptions["count"].
-        // TODO: The IDBGetAllOptions count member is not read by the bindings.
+        let count_key = ec.property_key_from_str("count");
+        let count_value = ExecutionContext::get(ec, options.clone(), count_key)?;
+        count = if Types::value_is_undefined(&count_value) {
+            None
+        } else {
+            Some(u64::from(enforce_range_unsigned_long(&count_value, ec)?))
+                .filter(|count| *count != 0)
+        };
         // Step 9.3: Set direction to queryOrOptions["direction"].
-        // TODO: The IDBGetAllOptions direction member is not modeled by IdbOperation::GetAll.
+        let direction_key = ec.property_key_from_str("direction");
+        let direction_value = ExecutionContext::get(ec, options, direction_key)?;
+        direction = if Types::value_is_undefined(&direction_value) {
+            IdbCursorDirection::Next
+        } else {
+            let direction_string = ec.to_rust_string(direction_value)?;
+            IdbCursorDirection::parse(&direction_string)
+                .ok_or_else(|| ec.new_type_error("the cursor direction is not valid"))?
+        };
     }
     // Step 10: Let operation be an algorithm to run.
     // Step 11: If source is an index, set operation to retrieve multiple items from an index with targetRealm, source, range, kind, direction, and count if given.
@@ -413,6 +432,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
         source: source.clone(),
         range: range.clone(),
         count,
+        direction,
         key_only: kind == "key",
     };
     let source_object = match &source_handle {

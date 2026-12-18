@@ -12,7 +12,8 @@ pub(crate) use manager::IndexedDbHandle;
 
 use std::path::PathBuf;
 
-/// The default storage root: a temporary folder (on macOS as elsewhere).
+/// The storage root fallback when the net process is not given
+/// `--storage-dir`: a temporary folder.
 pub(crate) fn default_storage_root() -> PathBuf {
     std::env::temp_dir().join(format!("formal-web-indexeddb-{}", std::process::id()))
 }

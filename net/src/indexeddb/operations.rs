@@ -143,6 +143,7 @@ pub(crate) fn execute_operation(
             source,
             range,
             count,
+            direction,
             key_only,
         } => {
             outcome.result = match source {
@@ -151,6 +152,7 @@ pub(crate) fn execute_operation(
                     store,
                     range.as_ref(),
                     *count,
+                    *direction,
                     *key_only,
                 )?,
                 IdbSource::Index { store, index } => retrieve_multiple_items_from_an_index(
@@ -159,6 +161,7 @@ pub(crate) fn execute_operation(
                     index,
                     range.as_ref(),
                     *count,
+                    *direction,
                     *key_only,
                 )?,
             };
@@ -242,13 +245,16 @@ pub(crate) fn execute_operation(
             // Step 9.1 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>: Let kpk be the result of extracting a key from a value using a key path with clone and the key path of this’s effective object store. Rethrow any exceptions.
             // Step 9.2 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>: If kpk is failure, invalid, or not equal to this’s effective key, throw a "DataError" DOMException.
             if store_row.key_path != IdbKeyPath::Null {
-                let matches_key =
-                    match extract_a_key_from_a_value_using_a_key_path(&store_row.key_path, value) {
-                        ExtractKeyPathResult::Key(key) => {
-                            compare_keys(&key, &current.primary_key) == std::cmp::Ordering::Equal
-                        }
-                        ExtractKeyPathResult::Failure | ExtractKeyPathResult::Invalid => false,
-                    };
+                let matches_key = match extract_a_key_from_a_value_using_a_key_path(
+                    &store_row.key_path,
+                    value,
+                    false,
+                ) {
+                    ExtractKeyPathResult::Key(key) => {
+                        compare_keys(&key, &current.primary_key) == std::cmp::Ordering::Equal
+                    }
+                    ExtractKeyPathResult::Failure | ExtractKeyPathResult::Invalid => false,
+                };
                 if !matches_key {
                     return Err(IdbError::new(
                         "DataError",
@@ -370,7 +376,7 @@ fn store_a_record_into_an_object_store(
                 "an explicit key was given for a store with a key path",
             ));
         }
-        match extract_a_key_from_a_value_using_a_key_path(&store_row.key_path, value) {
+        match extract_a_key_from_a_value_using_a_key_path(&store_row.key_path, value, false) {
             ExtractKeyPathResult::Key(key) => {
                 if store_row.auto_increment {
                     store::update_key_generator_for_explicit_key(connection, &store_row, &key)
@@ -521,6 +527,7 @@ fn retrieve_multiple_items_from_an_object_store(
     store: &IdbName,
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
+    direction: IdbCursorDirection,
     key_only: bool,
 ) -> Result<IdbRequestResult, IdbError> {
     let store_row = store::load_store_row(connection, store)
@@ -530,9 +537,8 @@ fn retrieve_multiple_items_from_an_object_store(
     // Step 2: Let records be an empty list of records.
     // Step 3: If direction is "next" or "nextunique", set records to the first count of store’s list of records whose key is in range.
     // Step 4: If direction is "prev" or "prevunique", set records to the last count of store’s list of records whose key is in range.
-    // Note: IdbOperation::GetAll carries no direction; only next is implemented.
-    let records =
-        store::get_store_records(connection, &store_row, range, count).map_err(operation_error)?;
+    let records = store::get_store_records(connection, &store_row, range, count, direction)
+        .map_err(operation_error)?;
     // Step 5: Let list be an empty list.
     // Step 6: For each record of records, switching on kind:
     // Step 6.1: Let key be the result of converting a key to a value with record’s key.
@@ -571,6 +577,7 @@ fn retrieve_multiple_items_from_an_index(
     index: &IdbName,
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
+    direction: IdbCursorDirection,
     key_only: bool,
 ) -> Result<IdbRequestResult, IdbError> {
     let store_row = store::load_store_row(connection, store)
@@ -584,8 +591,8 @@ fn retrieve_multiple_items_from_an_index(
     // Step 3: Switching on direction:
     // Step 3.1: Set records to the first count of index’s list of records whose key is in range.
     // Step 3.6: Set records to the last count of index’s list of records whose key is in range.
-    // Note: IdbOperation::GetAll carries no direction; only next is implemented.
-    let rows = store::index_records(connection, index_id, range, count).map_err(operation_error)?;
+    let rows = store::index_records(connection, index_id, range, count, direction)
+        .map_err(operation_error)?;
     // Step 4: Let list be an empty list.
     // Step 5: For each record of records, switching on kind:
     // Step 5.1: Let key be the result of converting a key to a value with record’s value.
@@ -864,6 +871,9 @@ fn operation_error(message: String) -> IdbError {
             "ConstraintError",
             "the operation failed because of a constraint",
         );
+    }
+    if let Some(read_message) = message.strip_prefix("NotReadableError: ") {
+        return IdbError::new("NotReadableError", read_message);
     }
     log::error!("IndexedDB operation error: {message}");
     IdbError::new("UnknownError", &message)

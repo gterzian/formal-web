@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
-use ipc_messages::content::Command;
+use ipc_messages::content::{Command, EventLoopId};
 use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbError, IdbName, IdbOperation, IdbReplyTarget, IdbSource, IdbStateId,
     IdbTask, IdbTransactionDurability, IdbTransactionMode, Request,
@@ -70,8 +70,12 @@ struct OpenRequest {
     /// <https://w3c.github.io/IndexedDB/#database-version>
     version: Option<u64>,
 
-    /// Where the tasks this request queues are delivered.
-    reply: IdbReplyTarget,
+    /// The event loop of the document that created this request.
+    env: EventLoopId,
+
+    /// Where the tasks this request queues are delivered; `None` after the
+    /// owning document is destroyed.
+    reply: Option<IdbReplyTarget>,
 
     /// Model-local progress through the open or delete algorithm.
     step: OpenStep,
@@ -95,8 +99,8 @@ struct OpenRequest {
 /// A database connection (<https://w3c.github.io/IndexedDB/#database-connection>).
 #[derive(Clone)]
 struct ConnectionState {
-    /// Whether the connection was assigned to a completed open request.
-    used: bool,
+    /// The event loop of the document that opened this connection.
+    env: EventLoopId,
 
     /// <https://storage.spec.whatwg.org/#storage-key>
     storage_key: String,
@@ -106,9 +110,6 @@ struct ConnectionState {
 
     /// <https://w3c.github.io/IndexedDB/#connection-close-pending-flag>
     close_pending: bool,
-
-    /// Whether the connection is closed.
-    closed: bool,
 
     /// The forced flag of <https://w3c.github.io/IndexedDB/#close-a-database-connection>.
     forced: bool,
@@ -389,9 +390,111 @@ impl IndexedDbManager {
         }
     }
 
+    fn request_trace_label(request: &Request) -> String {
+        match request {
+            Request::Open {
+                reply,
+                open_request,
+                ..
+            } => format!(
+                "open {}",
+                trace_state_id(IdbStateId::new(reply.factory, *open_request))
+            ),
+            Request::DeleteDatabase {
+                reply,
+                open_request,
+                ..
+            } => format!(
+                "delete {}",
+                trace_state_id(IdbStateId::new(reply.factory, *open_request))
+            ),
+            Request::Databases { reply, promise, .. } => format!(
+                "databases {}",
+                trace_state_id(IdbStateId::new(reply.factory, *promise))
+            ),
+            Request::CloseDatabase { reply, connection } => format!(
+                "close {}",
+                trace_state_id(IdbStateId::new(reply.factory, *connection))
+            ),
+            Request::CreateTransaction {
+                reply, transaction, ..
+            } => format!(
+                "create_transaction {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::CreateObjectStore {
+                reply, transaction, ..
+            } => format!(
+                "create_object_store {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::DeleteObjectStore {
+                reply, transaction, ..
+            } => format!(
+                "delete_object_store {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::CreateIndex {
+                reply, transaction, ..
+            } => format!(
+                "create_index {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::DeleteIndex {
+                reply, transaction, ..
+            } => format!(
+                "delete_index {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::ExecuteRequest {
+                reply,
+                request,
+                transaction,
+                ..
+            } => format!(
+                "execute_request {} in {}",
+                trace_state_id(IdbStateId::new(reply.factory, *request)),
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::CommitTransaction {
+                reply, transaction, ..
+            } => format!(
+                "commit {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::TransactionCommitted {
+                reply, transaction, ..
+            } => format!(
+                "transaction_committed {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::AbortTransaction {
+                reply, transaction, ..
+            } => format!(
+                "abort {}",
+                trace_state_id(IdbStateId::new(reply.factory, *transaction))
+            ),
+            Request::ForceCloseDatabaseConnection {
+                factory,
+                connection,
+            } => format!(
+                "force_close {}",
+                trace_state_id(IdbStateId::new(*factory, *connection))
+            ),
+            Request::ForceCloseEventLoop { env } => format!("force_close_event_loop {env}"),
+            Request::VersionChangeDispatched {
+                reply, connection, ..
+            } => format!(
+                "versionchange_dispatched {}",
+                trace_state_id(IdbStateId::new(reply.factory, *connection))
+            ),
+        }
+    }
+
     /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>
     fn open(
         &mut self,
+        env: EventLoopId,
         reply: IdbReplyTarget,
         open_request: u64,
         storage_key: String,
@@ -407,7 +510,8 @@ impl IndexedDbManager {
             storage_key: storage_key.clone(),
             name: name.clone(),
             version,
-            reply,
+            env,
+            reply: Some(reply),
             step: OpenStep::Queued,
             awaiting_events_from: HashSet::new(),
             upgrade_transaction: None,
@@ -425,6 +529,7 @@ impl IndexedDbManager {
     /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase>
     fn delete_database(
         &mut self,
+        env: EventLoopId,
         reply: IdbReplyTarget,
         open_request: u64,
         storage_key: String,
@@ -439,7 +544,8 @@ impl IndexedDbManager {
             storage_key: storage_key.clone(),
             name: name.clone(),
             version: None,
-            reply,
+            env,
+            reply: Some(reply),
             step: OpenStep::Queued,
             awaiting_events_from: HashSet::new(),
             upgrade_transaction: None,
@@ -465,25 +571,33 @@ impl IndexedDbManager {
                 self.drive();
                 return;
             }
+            Request::ForceCloseEventLoop { env } => {
+                self.force_close_event_loop_connections(env);
+                self.drive();
+                return;
+            }
             request => request,
         };
-        self.trace_event("ProcessParallelQueue", Vec::new());
+        self.trace_event(
+            "ProcessParallelQueue",
+            vec![Self::request_trace_label(&request)],
+        );
         match request {
             Request::Open {
+                env,
                 reply,
                 open_request,
                 storage_key,
                 name,
                 version,
-                ..
-            } => self.open(reply, open_request, storage_key, name, version),
+            } => self.open(env, reply, open_request, storage_key, name, version),
             Request::DeleteDatabase {
+                env,
                 reply,
                 open_request,
                 storage_key,
                 name,
-                ..
-            } => self.delete_database(reply, open_request, storage_key, name),
+            } => self.delete_database(env, reply, open_request, storage_key, name),
             Request::Databases {
                 reply,
                 promise,
@@ -499,10 +613,7 @@ impl IndexedDbManager {
             }
             Request::CloseDatabase { reply, connection } => {
                 let id = IdbStateId::new(reply.factory, connection);
-                if let Some(state) = self.connections.get_mut(&id)
-                    && state.used
-                    && !state.closed
-                {
+                if let Some(state) = self.connections.get_mut(&id) {
                     state.close_pending = true;
                 }
             }
@@ -618,31 +729,57 @@ impl IndexedDbManager {
             } => {
                 let request_id = IdbStateId::new(reply.factory, request);
                 let transaction_id = IdbStateId::new(reply.factory, transaction);
-                self.requests
-                    .entry(request_id)
-                    .and_modify(|state| {
-                        state.source = source.clone();
-                        state.reply = reply.clone();
-                    })
-                    .or_insert(RequestState {
-                        source,
-                        reply,
-                        cursor: None,
-                    });
-                if let Some(tx) = self.transactions.get_mut(&transaction_id)
-                    && !tx.finished
-                    && !tx.aborted
-                {
-                    if !tx.pending_requests.contains(&request_id) {
-                        tx.pending_requests.push_back(request_id);
+                let active = self
+                    .transactions
+                    .get(&transaction_id)
+                    .is_some_and(|tx| !tx.finished && !tx.aborted);
+                let aborting = self
+                    .transactions
+                    .get(&transaction_id)
+                    .is_some_and(|tx| !tx.finished && tx.aborted);
+                if active {
+                    self.requests
+                        .entry(request_id)
+                        .and_modify(|state| {
+                            state.source = source.clone();
+                            state.reply = reply.clone();
+                        })
+                        .or_insert(RequestState {
+                            source,
+                            reply,
+                            cursor: None,
+                        });
+                    if let Some(tx) = self.transactions.get_mut(&transaction_id) {
+                        if !tx.pending_requests.contains(&request_id) {
+                            tx.pending_requests.push_back(request_id);
+                        }
+                        if !tx.request_list.contains(&request_id) {
+                            tx.request_list.push(request_id);
+                        }
+                        tx.work_queue
+                            .push_back(TransactionWork::Request(request_id));
                     }
-                    if !tx.request_list.contains(&request_id) {
+                    self.pending_operations.insert(request_id, operation);
+                } else if aborting {
+                    self.requests
+                        .entry(request_id)
+                        .and_modify(|state| {
+                            state.source = source.clone();
+                            state.reply = reply.clone();
+                        })
+                        .or_insert(RequestState {
+                            source,
+                            reply,
+                            cursor: None,
+                        });
+                    if let Some(tx) = self.transactions.get_mut(&transaction_id)
+                        && !tx.request_list.contains(&request_id)
+                    {
                         tx.request_list.push(request_id);
                     }
-                    tx.work_queue
-                        .push_back(TransactionWork::Request(request_id));
+                } else {
+                    self.send_task(&reply, IdbTask::AbortRequest { request });
                 }
-                self.pending_operations.insert(request_id, operation);
             }
             Request::CommitTransaction {
                 reply, transaction, ..
@@ -669,7 +806,6 @@ impl IndexedDbManager {
                 }
                 self.request_abort(id, error);
             }
-            Request::ForceCloseDatabaseConnection { .. } => {}
             Request::VersionChangeDispatched {
                 reply,
                 open_request,
@@ -682,6 +818,7 @@ impl IndexedDbManager {
                     request.awaiting_events_from.remove(&connection_id);
                 }
             }
+            Request::ForceCloseDatabaseConnection { .. } | Request::ForceCloseEventLoop { .. } => {}
         }
         self.drive();
     }
@@ -701,8 +838,8 @@ impl IndexedDbManager {
         match completion {
             JobCompletion::DatabaseDescribed {
                 open_request,
-                description,
-            } => self.complete_database_described(open_request, description),
+                result,
+            } => self.complete_database_described(open_request, result),
             JobCompletion::DatabasesListed {
                 reply,
                 promise,
@@ -727,12 +864,12 @@ impl IndexedDbManager {
                 request,
                 connection,
                 result,
-            } => self.complete_request_executed(transaction, request, *connection, *result),
+            } => self.complete_request_executed(transaction, request, connection, *result),
             JobCompletion::SchemaChanged {
                 transaction,
                 connection,
                 result,
-            } => self.complete_schema_changed(transaction, *connection, result),
+            } => self.complete_schema_changed(transaction, connection, result),
             JobCompletion::TransactionCommitted {
                 transaction,
                 connection,
@@ -747,30 +884,25 @@ impl IndexedDbManager {
         self.drive();
     }
 
-    fn state_keeps_transaction_blocked(&self, tx: &TransactionState) -> bool {
-        !tx.finished
-    }
-
-    /// Applies the transaction scheduling constraints of <https://w3c.github.io/IndexedDB/#transaction-scheduling> for starting `transaction`.
-    fn can_start(&self, transaction: &TransactionState) -> bool {
+    fn can_start(&self, transaction: &TransactionState, same_database: &[IdbStateId]) -> bool {
         // Note: SQLite admits one writer per database, so a read-write or versionchange transaction also waits while another writer on the same database is starting or started; the scheduling constraints alone permit disjoint-scope writers to start together.
         if transaction.mode != IdbTransactionMode::Readonly
-            && self.transactions.values().any(|other| {
-                other.id != transaction.id
-                    && other.database_key == transaction.database_key
-                    && other.mode != IdbTransactionMode::Readonly
-                    && (other.starting || other.started)
-                    && !other.finished
+            && same_database.iter().any(|other_id| {
+                self.transactions.get(other_id).is_some_and(|other| {
+                    other.id != transaction.id
+                        && other.mode != IdbTransactionMode::Readonly
+                        && (other.starting || other.started)
+                        && !other.finished
+                })
             })
         {
             return false;
         }
-        for other in self.transactions.values() {
-            if other.id == transaction.id
-                || !self.state_keeps_transaction_blocked(other)
-                || other.order >= transaction.order
-                || other.database_key != transaction.database_key
-            {
+        for other_id in same_database {
+            let Some(other) = self.transactions.get(other_id) else {
+                continue;
+            };
+            if other.id == transaction.id || other.finished || other.order >= transaction.order {
                 continue;
             }
             let overlap = other
@@ -860,7 +992,7 @@ impl IndexedDbManager {
     fn complete_database_described(
         &mut self,
         id: IdbStateId,
-        description: Option<IdbDatabaseDescription>,
+        result: Result<Option<IdbDatabaseDescription>, IdbError>,
     ) {
         let Some(request) = self.open_requests.get(&id).cloned() else {
             return;
@@ -868,6 +1000,13 @@ impl IndexedDbManager {
         if request.step != OpenStep::Describing {
             return;
         }
+        let description = match result {
+            Ok(description) => description,
+            Err(error) => {
+                self.finish_open_with_error(id, error);
+                return;
+            }
+        };
         match request.kind {
             OpenKind::Open => self.open_a_database_connection(id, description),
             OpenKind::Delete => self.delete_a_database(id, description),
@@ -888,6 +1027,11 @@ impl IndexedDbManager {
         // Step 3: Wait until all previous requests in queue have been processed.
         // Note: The queue was created and waited on before this job started.
         self.trace_event("OpenADatabaseConnection", vec![trace_state_id(id)]);
+        let Some(reply) = request.reply.clone() else {
+            self.remove_from_queue(id);
+            self.open_requests.remove(&id);
+            return;
+        };
         let current_version = description.as_ref().map(|d| d.version).unwrap_or(0);
         // Step 4: Let db be the database named name in storageKey, or null otherwise.
         // Step 5: If version is undefined, let version be 1 if db is null, or db’s version otherwise.
@@ -922,13 +1066,12 @@ impl IndexedDbManager {
         self.connections.insert(
             id,
             ConnectionState {
-                used: true,
+                env: request.env,
                 storage_key: request.storage_key.clone(),
                 name: request.name.clone(),
                 close_pending: false,
-                closed: false,
                 forced: false,
-                reply: request.reply.clone(),
+                reply,
             },
         );
         if current_version == target_version {
@@ -1049,10 +1192,12 @@ impl IndexedDbManager {
                 .into_iter()
                 .filter(|connection| *connection != id)
                 .collect();
-            if !others_for_request.is_empty() {
+            if !others_for_request.is_empty()
+                && let Some(reply) = &reply
+            {
                 // Step 10.4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If any of the connections in openConnections are still not closed, queue a database task to fire a version change event named blocked at request with db’s version and version.
                 self.send_task(
-                    &reply,
+                    reply,
                     IdbTask::Blocked {
                         open_request: id.local,
                         old_version,
@@ -1060,10 +1205,12 @@ impl IndexedDbManager {
                     },
                 );
             }
-        } else if !others.is_empty() {
+        } else if !others.is_empty()
+            && let Some(reply) = &reply
+        {
             // Step 8 of <https://w3c.github.io/IndexedDB/#delete-a-database>: If any of the connections in openConnections are still not closed, queue a database task to fire a version change event named blocked at request with db’s version and null.
             self.send_task(
-                &reply,
+                reply,
                 IdbTask::Blocked {
                     open_request: id.local,
                     old_version,
@@ -1116,7 +1263,7 @@ impl IndexedDbManager {
                 let close_pending = self
                     .connections
                     .get(&id)
-                    .is_none_or(|state| state.close_pending || state.closed);
+                    .is_none_or(|state| state.close_pending);
                 // Step 10.7 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If connection was closed, return a newly created "AbortError" DOMException and abort these steps.
                 if close_pending {
                     self.finish_open_with_error(
@@ -1184,7 +1331,7 @@ impl IndexedDbManager {
         if self
             .connections
             .get(&id)
-            .is_none_or(|state| state.close_pending || state.closed)
+            .is_none_or(|state| state.close_pending)
         {
             self.finish_open_with_error(
                 id,
@@ -1192,6 +1339,13 @@ impl IndexedDbManager {
             );
             return;
         }
+        let Some(reply) = request.reply.clone() else {
+            self.finish_open_with_error(
+                id,
+                IdbError::new("AbortError", "the document was destroyed"),
+            );
+            return;
+        };
         // Step 1: Let db be connection’s database.
         // Step 2: Let transaction be a new upgrade transaction with connection used as connection.
         // Step 3: Set transaction’s scope to connection’s object store set.
@@ -1234,7 +1388,7 @@ impl IndexedDbManager {
                 pending_requests: VecDeque::new(),
                 request_list: Vec::new(),
                 work_queue: VecDeque::new(),
-                reply: request.reply.clone(),
+                reply: reply.clone(),
                 database_key: (request.storage_key.clone(), request.name.clone()),
                 sqlite: Some(*connection),
             },
@@ -1252,7 +1406,7 @@ impl IndexedDbManager {
         // Step 10: Queue a database task to run these steps:
         // Note: Steps 10.1-10.6 run in content when the UpgradeNeeded task and its post-event continuation run.
         self.send_task(
-            &request.reply,
+            &reply,
             IdbTask::UpgradeNeeded {
                 open_request: id.local,
                 connection: id.local,
@@ -1272,18 +1426,18 @@ impl IndexedDbManager {
         request.step = OpenStep::Done;
         request.processed = true;
         self.remove_from_queue(id);
-        if let Some(connection) = self.connections.get_mut(&id)
-            && connection.used
-        {
+        if let Some(connection) = self.connections.get_mut(&id) {
             connection.close_pending = true;
         }
-        self.send_task(
-            &reply,
-            IdbTask::OpenError {
-                open_request: id.local,
-                error,
-            },
-        );
+        if let Some(reply) = &reply {
+            self.send_task(
+                reply,
+                IdbTask::OpenError {
+                    open_request: id.local,
+                    error,
+                },
+            );
+        }
         self.open_requests.remove(&id);
     }
 
@@ -1296,14 +1450,16 @@ impl IndexedDbManager {
         request.step = OpenStep::Done;
         request.processed = true;
         self.remove_from_queue(id);
-        self.send_task(
-            &reply,
-            IdbTask::OpenSuccess {
-                open_request: id.local,
-                connection: id.local,
-                description,
-            },
-        );
+        if let Some(reply) = &reply {
+            self.send_task(
+                reply,
+                IdbTask::OpenSuccess {
+                    open_request: id.local,
+                    connection: id.local,
+                    description,
+                },
+            );
+        }
         self.open_requests.remove(&id);
     }
 
@@ -1316,13 +1472,15 @@ impl IndexedDbManager {
         request.step = OpenStep::Done;
         request.processed = true;
         self.remove_from_queue(id);
-        self.send_task(
-            &reply,
-            IdbTask::DeleteSuccess {
-                open_request: id.local,
-                old_version,
-            },
-        );
+        if let Some(reply) = &reply {
+            self.send_task(
+                reply,
+                IdbTask::DeleteSuccess {
+                    open_request: id.local,
+                    old_version,
+                },
+            );
+        }
         self.open_requests.remove(&id);
     }
 
@@ -1355,11 +1513,7 @@ impl IndexedDbManager {
             .connections
             .iter()
             .filter(|(id, state)| {
-                state.used
-                    && !state.closed
-                    && Some(**id) != except
-                    && state.storage_key == storage_key
-                    && &state.name == name
+                Some(**id) != except && state.storage_key == storage_key && &state.name == name
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1379,7 +1533,7 @@ impl IndexedDbManager {
         let ids: Vec<IdbStateId> = self
             .connections
             .iter()
-            .filter(|(_, state)| state.used && !state.closed && state.close_pending)
+            .filter(|(_, state)| state.close_pending)
             .map(|(id, _)| *id)
             .collect();
         for connection in ids {
@@ -1394,7 +1548,6 @@ impl IndexedDbManager {
             let Some(state) = self.connections.get_mut(&connection) else {
                 continue;
             };
-            state.closed = true;
             let reply = state.reply.clone();
             let forced = state.forced;
             // Step 4: If the forced flag is true, then fire an event named close at connection.
@@ -1420,6 +1573,15 @@ impl IndexedDbManager {
             .map(|tx| tx.id)
             .collect();
         ids.sort_by_key(|id| self.transactions.get(id).map(|tx| tx.order).unwrap_or(0));
+        let mut by_database: HashMap<(String, IdbName), Vec<IdbStateId>> = HashMap::new();
+        for id in &ids {
+            if let Some(tx) = self.transactions.get(id) {
+                by_database
+                    .entry(tx.database_key.clone())
+                    .or_default()
+                    .push(*id);
+            }
+        }
         for id in ids {
             let Some(tx) = self.transactions.get(&id) else {
                 continue;
@@ -1427,13 +1589,17 @@ impl IndexedDbManager {
             if tx.finished {
                 continue;
             }
+            let same_database = by_database
+                .get(&tx.database_key)
+                .cloned()
+                .unwrap_or_default();
             if tx.abort_requested.is_some() {
                 if !tx.job_in_flight && !tx.starting {
                     self.dispatch_abort(id);
                 }
                 continue;
             }
-            if !tx.started && !tx.starting && !tx.aborted && self.can_start(tx) {
+            if !tx.started && !tx.starting && !tx.aborted && self.can_start(tx, &same_database) {
                 self.dispatch_start_transaction(id);
                 continue;
             }
@@ -1454,15 +1620,17 @@ impl IndexedDbManager {
                 }
                 continue;
             }
+            let order = tx.order;
             if tx.commit_requested
                 && !tx.changes_written
                 && tx.pending_requests.is_empty()
-                && !self.transactions.values().any(|other| {
-                    other.id != id
-                        && !other.finished
-                        && other.order < tx.order
-                        && other.database_key == tx.database_key
-                        && (other.commit_requested || other.changes_written)
+                && !same_database.iter().any(|other_id| {
+                    self.transactions.get(other_id).is_some_and(|other| {
+                        other.id != id
+                            && !other.finished
+                            && other.order < order
+                            && (other.commit_requested || other.changes_written)
+                    })
                 })
             {
                 self.dispatch_commit(id);
@@ -1567,7 +1735,7 @@ impl IndexedDbManager {
         &mut self,
         transaction: IdbStateId,
         request: IdbStateId,
-        connection: Connection,
+        connection: Option<Box<Connection>>,
         result: Result<OperationOutcome, IdbError>,
     ) {
         // Step 1: Let transaction be the transaction associated with source.
@@ -1575,10 +1743,21 @@ impl IndexedDbManager {
         // Step 3: If request was not given, let request be a new request with source as source.
         // Step 4: Add request to the end of transaction’s request list.
         // Note: steps 1-4 ran in content in asynchronously_execute_request before the ExecuteRequest message.
+        let Some(connection) = connection else {
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => IdbError::new("UnknownError", "the database connection was lost"),
+            };
+            if let Some(tx) = self.transactions.get_mut(&transaction) {
+                tx.job_in_flight = false;
+            }
+            self.request_abort(transaction, Some(error));
+            return;
+        };
         let Some(tx) = self.transactions.get_mut(&transaction) else {
             return;
         };
-        tx.sqlite = Some(connection);
+        tx.sqlite = Some(*connection);
         tx.job_in_flight = false;
         if tx.abort_requested.is_some() || tx.aborted {
             return;
@@ -1665,13 +1844,24 @@ impl IndexedDbManager {
     fn complete_schema_changed(
         &mut self,
         transaction: IdbStateId,
-        connection: Connection,
+        connection: Option<Box<Connection>>,
         result: Result<(), IdbError>,
     ) {
+        let Some(connection) = connection else {
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => IdbError::new("UnknownError", "the database connection was lost"),
+            };
+            if let Some(tx) = self.transactions.get_mut(&transaction) {
+                tx.job_in_flight = false;
+            }
+            self.request_abort(transaction, Some(error));
+            return;
+        };
         let Some(tx) = self.transactions.get_mut(&transaction) else {
             return;
         };
-        tx.sqlite = Some(connection);
+        tx.sqlite = Some(*connection);
         tx.job_in_flight = false;
         let work = tx.work_queue.pop_front();
         if tx.abort_requested.is_some() || tx.aborted {
@@ -1993,7 +2183,7 @@ impl IndexedDbManager {
                 let close_pending = self
                     .connections
                     .get(&connection_id)
-                    .is_some_and(|state| state.close_pending || state.closed);
+                    .is_some_and(|state| state.close_pending);
                 if committed && !close_pending {
                     let fallback_version = self
                         .open_requests
@@ -2023,12 +2213,29 @@ impl IndexedDbManager {
         self.transactions.remove(&id);
     }
 
+    fn force_close_event_loop_connections(&mut self, env: EventLoopId) {
+        let mut ids: HashSet<IdbStateId> = self
+            .connections
+            .iter()
+            .filter(|(_, state)| state.env == env)
+            .map(|(id, _)| *id)
+            .collect();
+        for (id, request) in &self.open_requests {
+            if request.env == env {
+                ids.insert(*id);
+            }
+        }
+        let mut ids: Vec<IdbStateId> = ids.into_iter().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.force_close_a_database_connection(id);
+        }
+    }
+
     /// <https://w3c.github.io/IndexedDB/#close-a-database-connection>
     fn force_close_a_database_connection(&mut self, id: IdbStateId) {
         let connection = self.connections.get(&id).cloned();
-        let is_open = connection
-            .as_ref()
-            .is_some_and(|state| state.used && !state.closed && !state.forced);
+        let is_open = connection.as_ref().is_some_and(|state| !state.forced);
         if is_open {
             // Step 1: Set connection’s close pending flag to true.
             // Step 2: If the forced flag is true, then for each transaction created using connection run abort a transaction with transaction and a newly created "AbortError" DOMException.
@@ -2038,6 +2245,9 @@ impl IndexedDbManager {
             if let Some(state) = self.connections.get_mut(&id) {
                 state.close_pending = true;
                 state.forced = true;
+            }
+            if let Some(request) = self.open_requests.get_mut(&id) {
+                request.reply = None;
             }
             for request in self.open_requests.values_mut() {
                 request.awaiting_events_from.remove(&id);
@@ -2068,15 +2278,8 @@ impl IndexedDbManager {
             }
             return;
         }
-        let Some(request) = self.open_requests.get(&id) else {
-            return;
-        };
-        if matches!(
-            request.step,
-            OpenStep::Queued | OpenStep::Describing | OpenStep::Deleting
-        ) {
-            self.remove_from_queue(id);
-            self.open_requests.remove(&id);
+        if let Some(request) = self.open_requests.get_mut(&id) {
+            request.reply = None;
         }
     }
 }

@@ -337,6 +337,7 @@ pub enum IdbOperation {
         source: IdbSource,
         range: Option<IdbKeyRange>,
         count: Option<u64>,
+        direction: IdbCursorDirection,
         key_only: bool,
     },
     Delete {
@@ -456,6 +457,9 @@ pub enum Request {
     ForceCloseDatabaseConnection {
         factory: Uuid,
         connection: u64,
+    },
+    ForceCloseEventLoop {
+        env: EventLoopId,
     },
     VersionChangeDispatched {
         reply: IdbReplyTarget,

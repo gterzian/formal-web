@@ -278,7 +278,11 @@ impl IdbObjectStore {
             // Step 11: If store uses in-line keys, then:
             if uses_inline_keys {
                 // Step 11.1: Let kpk be the result of extracting a key from a value using a key path with clone and store’s key path. Rethrow any exceptions.
-                match extract_a_key_from_a_value_using_a_key_path(&self.key_path, &serialized) {
+                match extract_a_key_from_a_value_using_a_key_path(
+                    &self.key_path,
+                    &serialized,
+                    false,
+                ) {
                     // Step 11.2: If kpk is invalid, throw a "DataError" DOMException.
                     KeyPathExtraction::Invalid => {
                         return Err(dom_exception_named_value(

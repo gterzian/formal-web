@@ -86,12 +86,14 @@ pub(crate) fn encode_value(record: &SerializedRecord) -> Result<Vec<u8>, String>
     postcard::to_allocvec(record).map_err(|error| format!("failed to serialize record: {error}"))
 }
 
-pub(crate) fn decode_value(bytes: &[u8]) -> Option<SerializedRecord> {
+pub(crate) fn decode_value(bytes: &[u8]) -> Result<SerializedRecord, String> {
     match postcard::from_bytes(bytes) {
-        Ok(record) => Some(record),
+        Ok(record) => Ok(record),
         Err(error) => {
             log::error!("failed to deserialize IndexedDB record: {error}");
-            None
+            Err(String::from(
+                "NotReadableError: the stored value could not be read",
+            ))
         }
     }
 }
@@ -256,30 +258,28 @@ pub(crate) fn load_indexes(
     Ok(indexes)
 }
 
-pub(crate) fn describe_database_file(path: &Path) -> Option<IdbDatabaseDescription> {
+pub(crate) fn describe_database_file(
+    path: &Path,
+) -> Result<Option<IdbDatabaseDescription>, String> {
     if !path.exists() {
-        return None;
+        return Ok(None);
     }
-    let connection = match Connection::open(path) {
-        Ok(connection) => connection,
-        Err(error) => {
-            log::error!(
-                "failed to open IndexedDB database file {}: {error}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    match load_database_description(&connection) {
-        Ok(description) => Some(description),
-        Err(error) => {
+    let connection = Connection::open(path).map_err(|error| {
+        log::error!(
+            "failed to open IndexedDB database file {}: {error}",
+            path.display()
+        );
+        format!("failed to open IndexedDB database file: {error}")
+    })?;
+    load_database_description(&connection)
+        .map(Some)
+        .map_err(|error| {
             log::error!(
                 "failed to read IndexedDB database file {}: {error}",
                 path.display()
             );
-            None
-        }
-    }
+            error
+        })
 }
 
 pub(crate) fn list_databases(
@@ -326,11 +326,23 @@ pub(crate) fn list_databases(
 }
 
 pub(crate) fn delete_database_file(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("failed to delete database file: {error}")),
+    let mut paths = vec![path.to_path_buf()];
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    paths.push(PathBuf::from(wal));
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    paths.push(PathBuf::from(shm));
+    for candidate in paths {
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("failed to delete database file: {error}"));
+            }
+        }
     }
+    Ok(())
 }
 
 /// One row of the `object_store` table (<https://w3c.github.io/IndexedDB/#object-store-construct>).
@@ -454,9 +466,7 @@ pub(crate) fn create_index(
     for row in rows {
         let (record_id, primary_key, value) =
             row.map_err(|error| format!("failed to read record row: {error}"))?;
-        let Some(value_record) = decode_value(&value) else {
-            continue;
-        };
+        let value_record = decode_value(&value)?;
         for index_key in index_keys_for_record(&index_schema, &value_record) {
             connection
                 .execute(
@@ -698,12 +708,13 @@ pub(crate) fn get_record(
         })
         .optional()
         .map_err(|error| format!("failed to read record: {error}"))?;
-    Ok(row.and_then(|(key, value)| {
-        Some(RecordRow {
+    match row {
+        Some((key, value)) => Ok(Some(RecordRow {
             key: decode_key(&key)?,
             value: decode_value(&value)?,
-        })
-    }))
+        })),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn get_store_records(
@@ -711,7 +722,13 @@ pub(crate) fn get_store_records(
     store_row: &StoreRow,
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
+    direction: IdbCursorDirection,
 ) -> Result<Vec<RecordRow>, String> {
+    let descending = matches!(
+        direction,
+        IdbCursorDirection::Prev | IdbCursorDirection::PrevUnique
+    );
+    let count = count.filter(|count| *count != 0);
     let mut sql = String::from("SELECT key, value FROM record WHERE object_store_id = ?1");
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(store_row.id)];
     if let Some(range) = range {
@@ -726,7 +743,11 @@ pub(crate) fn get_store_records(
             values.push(Box::new(upper));
         }
     }
-    sql.push_str(" ORDER BY key");
+    if descending {
+        sql.push_str(" ORDER BY key DESC");
+    } else {
+        sql.push_str(" ORDER BY key");
+    }
     if let Some(count) = count {
         sql.push_str(&format!(" LIMIT {}", count));
     }
@@ -742,9 +763,10 @@ pub(crate) fn get_store_records(
     let mut records = Vec::new();
     for row in rows {
         let (key, value) = row.map_err(|error| format!("failed to read record: {error}"))?;
-        if let (Some(key), Some(value)) = (decode_key(&key), decode_value(&value)) {
-            records.push(RecordRow { key, value });
-        }
+        records.push(RecordRow {
+            key: decode_key(&key)?,
+            value: decode_value(&value)?,
+        });
     }
     Ok(records)
 }
@@ -878,13 +900,14 @@ pub(crate) fn index_first(
         })
         .optional()
         .map_err(|error| format!("failed to read index record: {error}"))?;
-    Ok(row.and_then(|(key, primary, value)| {
-        Some(IndexRow {
+    match row {
+        Some((key, primary, value)) => Ok(Some(IndexRow {
             key: decode_key(&key)?,
             primary_key: decode_key(&primary)?,
             value: decode_value(&value)?,
-        })
-    }))
+        })),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn index_records(
@@ -892,7 +915,17 @@ pub(crate) fn index_records(
     index_id: i64,
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
+    direction: IdbCursorDirection,
 ) -> Result<Vec<IndexRow>, String> {
+    let unique = matches!(
+        direction,
+        IdbCursorDirection::NextUnique | IdbCursorDirection::PrevUnique
+    );
+    let descending = matches!(
+        direction,
+        IdbCursorDirection::Prev | IdbCursorDirection::PrevUnique
+    );
+    let count = count.filter(|count| *count != 0);
     let mut sql = String::from(
         "SELECT ir.key, ir.primary_key, r.value
          FROM index_record ir JOIN record r ON r.id = ir.record_id
@@ -912,9 +945,6 @@ pub(crate) fn index_records(
         }
     }
     sql.push_str(" ORDER BY ir.key, ir.primary_key");
-    if let Some(count) = count {
-        sql.push_str(&format!(" LIMIT {}", count));
-    }
     let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
     let mut statement = connection
         .prepare(&sql)
@@ -929,18 +959,34 @@ pub(crate) fn index_records(
         })
         .map_err(|error| format!("failed to query index records: {error}"))?;
     let mut records = Vec::new();
+    let mut last_index_key: Option<IdbKey> = None;
     for row in rows {
         let (key, primary, value) =
             row.map_err(|error| format!("failed to read index record: {error}"))?;
-        if let (Some(key), Some(primary_key), Some(value)) =
-            (decode_key(&key), decode_key(&primary), decode_value(&value))
+        let key = decode_key(&key)?;
+        if unique
+            && last_index_key
+                .as_ref()
+                .is_some_and(|last| compare_keys(last, &key) == Ordering::Equal)
         {
-            records.push(IndexRow {
-                key,
-                primary_key,
-                value,
-            });
+            continue;
         }
+        let primary_key = decode_key(&primary)?;
+        let value = decode_value(&value)?;
+        if unique {
+            last_index_key = Some(key.clone());
+        }
+        records.push(IndexRow {
+            key,
+            primary_key,
+            value,
+        });
+    }
+    if descending {
+        records.reverse();
+    }
+    if let Some(count) = count {
+        records.truncate(count as usize);
     }
     Ok(records)
 }
@@ -998,21 +1044,17 @@ pub(crate) fn index_cursor_next(
         direction,
         IdbCursorDirection::NextUnique | IdbCursorDirection::PrevUnique
     );
-    let mut sql = String::from(
-        "SELECT ir.key, ir.primary_key, r.value
-         FROM index_record ir JOIN record r ON r.id = ir.record_id
-         WHERE ir.index_id = ?1",
-    );
+    let mut conditions = String::from(" WHERE ir.index_id = ?1");
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(index_id)];
     if let Some(range) = range {
         if let Some(lower) = encode_optional_key(&range.lower) {
             let operator = if range.lower_open { ">" } else { ">=" };
-            sql.push_str(&format!(" AND ir.key {operator} ?"));
+            conditions.push_str(&format!(" AND ir.key {operator} ?"));
             values.push(Box::new(lower));
         }
         if let Some(upper) = encode_optional_key(&range.upper) {
             let operator = if range.upper_open { "<" } else { "<=" };
-            sql.push_str(&format!(" AND ir.key {operator} ?"));
+            conditions.push_str(&format!(" AND ir.key {operator} ?"));
             values.push(Box::new(upper));
         }
     }
@@ -1021,18 +1063,18 @@ pub(crate) fn index_cursor_next(
             IndexCursorPosition::KeyExclusive(key) => {
                 let key_blob = encode_key(key);
                 if descending {
-                    sql.push_str(" AND ir.key < ?");
+                    conditions.push_str(" AND ir.key < ?");
                 } else {
-                    sql.push_str(" AND ir.key > ?");
+                    conditions.push_str(" AND ir.key > ?");
                 }
                 values.push(Box::new(key_blob));
             }
             IndexCursorPosition::KeyInclusive(key) => {
                 let key_blob = encode_key(key);
                 if descending {
-                    sql.push_str(" AND ir.key <= ?");
+                    conditions.push_str(" AND ir.key <= ?");
                 } else {
-                    sql.push_str(" AND ir.key >= ?");
+                    conditions.push_str(" AND ir.key >= ?");
                 }
                 values.push(Box::new(key_blob));
             }
@@ -1040,9 +1082,9 @@ pub(crate) fn index_cursor_next(
                 let key_blob = encode_key(key);
                 let primary_blob = encode_key(primary);
                 if descending {
-                    sql.push_str(" AND (ir.key < ? OR (ir.key = ? AND ir.primary_key < ?))");
+                    conditions.push_str(" AND (ir.key < ? OR (ir.key = ? AND ir.primary_key < ?))");
                 } else {
-                    sql.push_str(" AND (ir.key > ? OR (ir.key = ? AND ir.primary_key > ?))");
+                    conditions.push_str(" AND (ir.key > ? OR (ir.key = ? AND ir.primary_key > ?))");
                 }
                 values.push(Box::new(key_blob.clone()));
                 values.push(Box::new(key_blob));
@@ -1052,9 +1094,11 @@ pub(crate) fn index_cursor_next(
                 let key_blob = encode_key(key);
                 let primary_blob = encode_key(primary);
                 if descending {
-                    sql.push_str(" AND (ir.key < ? OR (ir.key = ? AND ir.primary_key <= ?))");
+                    conditions
+                        .push_str(" AND (ir.key < ? OR (ir.key = ? AND ir.primary_key <= ?))");
                 } else {
-                    sql.push_str(" AND (ir.key > ? OR (ir.key = ? AND ir.primary_key >= ?))");
+                    conditions
+                        .push_str(" AND (ir.key > ? OR (ir.key = ? AND ir.primary_key >= ?))");
                 }
                 values.push(Box::new(key_blob.clone()));
                 values.push(Box::new(key_blob));
@@ -1062,20 +1106,39 @@ pub(crate) fn index_cursor_next(
             }
         }
     }
-    if descending {
-        if unique {
-            sql.push_str(" ORDER BY ir.key DESC, ir.primary_key");
+    let sql = if unique {
+        let order = if descending {
+            "key DESC, primary_key"
         } else {
-            sql.push_str(" ORDER BY ir.key DESC, ir.primary_key DESC");
-        }
+            "key, primary_key"
+        };
+        format!(
+            "SELECT key, primary_key, value FROM (
+                 SELECT ir.key AS key, ir.primary_key AS primary_key, r.value AS value,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY ir.key ORDER BY ir.primary_key
+                        ) AS duplicate_rank
+                 FROM index_record ir JOIN record r ON r.id = ir.record_id
+                 {conditions}
+             ) WHERE duplicate_rank = 1 ORDER BY {order} LIMIT 1 OFFSET {skip}"
+        )
     } else {
-        sql.push_str(" ORDER BY ir.key, ir.primary_key");
-    }
+        let order = if descending {
+            "ir.key DESC, ir.primary_key DESC"
+        } else {
+            "ir.key, ir.primary_key"
+        };
+        format!(
+            "SELECT ir.key, ir.primary_key, r.value
+             FROM index_record ir JOIN record r ON r.id = ir.record_id
+             {conditions} ORDER BY {order} LIMIT 1 OFFSET {skip}"
+        )
+    };
     let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
     let mut statement = connection
         .prepare(&sql)
         .map_err(|error| format!("failed to prepare index cursor query: {error}"))?;
-    let rows = statement
+    let mut rows = statement
         .query_map(params.as_slice(), |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
@@ -1084,32 +1147,13 @@ pub(crate) fn index_cursor_next(
             ))
         })
         .map_err(|error| format!("failed to query index cursor: {error}"))?;
-    let mut last_index_key: Option<IdbKey> = None;
-    let mut skipped = 0u64;
-    for row in rows {
+    if let Some(row) = rows.next() {
         let (key, primary, value) =
             row.map_err(|error| format!("failed to read index cursor row: {error}"))?;
-        let (Some(key), Some(primary_key), Some(value)) =
-            (decode_key(&key), decode_key(&primary), decode_value(&value))
-        else {
-            continue;
-        };
-        if unique
-            && last_index_key
-                .as_ref()
-                .is_some_and(|last| compare_keys(last, &key) == Ordering::Equal)
-        {
-            continue;
-        }
-        if skipped < skip {
-            skipped += 1;
-            last_index_key = Some(key);
-            continue;
-        }
         return Ok(Some(IndexRow {
-            key,
-            primary_key,
-            value,
+            key: decode_key(&key)?,
+            primary_key: decode_key(&primary)?,
+            value: decode_value(&value)?,
         }));
     }
     Ok(None)
@@ -1156,26 +1200,22 @@ pub(crate) fn store_cursor_next(
     } else {
         sql.push_str(" ORDER BY key");
     }
-    sql.push_str(&format!(" LIMIT {}", skip + 1));
+    sql.push_str(&format!(" LIMIT 1 OFFSET {skip}"));
     let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
     let mut statement = connection
         .prepare(&sql)
         .map_err(|error| format!("failed to prepare cursor query: {error}"))?;
-    let rows = statement
+    let mut rows = statement
         .query_map(params.as_slice(), |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
         })
         .map_err(|error| format!("failed to query cursor: {error}"))?;
-    let mut skipped = 0u64;
-    for row in rows {
+    if let Some(row) = rows.next() {
         let (key, value) = row.map_err(|error| format!("failed to read cursor row: {error}"))?;
-        if let (Some(key), Some(value)) = (decode_key(&key), decode_value(&value)) {
-            if skipped < skip {
-                skipped += 1;
-                continue;
-            }
-            return Ok(Some(RecordRow { key, value }));
-        }
+        return Ok(Some(RecordRow {
+            key: decode_key(&key)?,
+            value: decode_value(&value)?,
+        }));
     }
     Ok(None)
 }

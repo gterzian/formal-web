@@ -79,9 +79,10 @@ SQLite work to a worker pool (`pool.rs`, `operations.rs`).  Parallel state is
 keyed by `IdbStateId` — the content factory's UUID plus an id from the content
 process's shared counter — so two realms' open requests, requests, connections
 and transactions never collide.  Finished open requests, connections,
-transactions and requests are removed from the manager's maps, and a destroyed
-document's connections are force-closed so their transactions roll back and the
-connections can unblock later versionchange or delete requests.  Worker threads run
+transactions and requests are removed from the manager's maps, and connections
+of a destroyed document or exited content process are force-closed so their
+transactions roll back and the connections can unblock later versionchange or
+delete requests.  Worker threads run
 one database job at a time and send job completions back to the manager, whose
 state machine advances when they arrive.  Transactions on different databases
 can execute in parallel; a single transaction's jobs are serialized in its

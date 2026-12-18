@@ -554,17 +554,20 @@ impl IdbCursor {
                 .map(|schema| schema.key_path)
                 .unwrap_or(IdbKeyPath::Null);
             if key_path != IdbKeyPath::Null {
-                let extracted =
-                    match extract_a_key_from_a_value_using_a_key_path(&key_path, &serialized) {
-                        KeyPathExtraction::Key(key) => key,
-                        KeyPathExtraction::Failure | KeyPathExtraction::Invalid => {
-                            return Err(dom_exception_named_value(
-                                "DataError",
-                                "the key path does not yield a key",
-                                ec,
-                            ));
-                        }
-                    };
+                let extracted = match extract_a_key_from_a_value_using_a_key_path(
+                    &key_path,
+                    &serialized,
+                    false,
+                ) {
+                    KeyPathExtraction::Key(key) => key,
+                    KeyPathExtraction::Failure | KeyPathExtraction::Invalid => {
+                        return Err(dom_exception_named_value(
+                            "DataError",
+                            "the key path does not yield a key",
+                            ec,
+                        ));
+                    }
+                };
                 let effective_key = self.primary_key.borrow().clone();
                 let Some(effective_key) = effective_key else {
                     return Err(dom_exception_named_value(
