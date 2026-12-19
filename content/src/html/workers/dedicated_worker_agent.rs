@@ -6,10 +6,11 @@ use std::thread::JoinHandle;
 use data_url::DataUrl;
 use ipc::IpcSender;
 use ipc_messages::content::{
-    Command, DocumentFetchId, Event as ContentEvent, EventLoopId,
+    Command, DocumentFetchId, DocumentId, Event as ContentEvent, EventLoopId,
     FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse, PortId,
     PortTaskKind, WorkerId, WorkerOwner, WorkerRequest,
 };
+use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
 use log::error;
 use url::Url;
@@ -22,6 +23,7 @@ use crate::html::event_loop::{EventLoopTaskSources, Task, TaskQueue};
 use crate::html::messageport::deliver_serialized_message;
 use crate::html::structured_data::safe_passing_of_structured_data::SerializeWithTransferResult;
 use crate::html::timers::{MapOfActiveTimers, TimerRealm};
+use crate::indexeddb::handle_indexed_db_task;
 use crate::js::platform_objects::{
     with_dedicated_worker_global_scope, with_global_scope, with_worker_global_scope,
 };
@@ -326,6 +328,17 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         WorkerType::from_idl(&request.worker_type),
         wiring,
     )?;
+    // The worker fetches its script over its own IPC channel to the net
+    // process: the request carries this channel's sender as its response
+    // recipient, and the net process sends
+    // Command::CompleteDocumentFetch/FailDocumentFetch and Indexed Database
+    // tasks back on it.  The receiver is bridged over crossbeam into the
+    // worker's event-loop select, like the content process's own loop.
+    let (net_command_sender, net_command_receiver) = ipc::channel::<Command>()
+        .map_err(|error| format!("worker {worker_id}: failed to create net channel: {error}"))?;
+    let net_command_rx = ipc::crossbeam_proxy(net_command_receiver);
+    let indexed_db_document_id = DocumentId::new();
+
     // The worker realm's global scope gets its own event loop id (this
     // dedicated worker agent's worker event loop), its worker-owner inbox —
     // the channel to the worker inbox of the event loop that owns the
@@ -335,6 +348,14 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // sender, and the owner→worker end of the worker's channel as its
     // inside port, so the worker's postMessage can reach its owner.
     with_dedicated_worker_global_scope(settings.ec(), |dedicated_scope, _ec| {
+        dedicated_scope
+            .worker_global_scope
+            .global_scope
+            .set_document_id(indexed_db_document_id);
+        dedicated_scope
+            .worker_global_scope
+            .global_scope
+            .set_content_command_sender(net_command_sender.clone());
         dedicated_scope
             .worker_global_scope
             .global_scope
@@ -366,16 +387,6 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     })
     .map_err(|error| format!("failed to wire worker realm: {}", error.display()))?;
 
-    // The worker fetches its script over its own IPC channel to the net
-    // process: the request carries this channel's sender as its response
-    // recipient, and the net process sends
-    // Command::CompleteDocumentFetch/FailDocumentFetch back on it.  The
-    // receiver is bridged over crossbeam into the worker's event-loop
-    // select, like the content process's own loop.
-    let (net_command_sender, net_command_receiver) = ipc::channel::<Command>()
-        .map_err(|error| format!("worker {worker_id}: failed to create net channel: {error}"))?;
-    let net_command_rx = ipc::crossbeam_proxy(net_command_receiver);
-
     let mut state = DedicatedWorkerAgentState {
         worker_id,
         settings,
@@ -406,6 +417,16 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // Step 12.18: "Event loop: Run the responsible event loop specified by
     // inside settings until it is destroyed."
     let loop_result = run_worker_event_loop(&mut state, &net_command_rx, &ua_command_rx);
+    if let Err(error) = state
+        .network_extension_sender
+        .send(NetworkRequest::IndexedDb(
+            IndexedDbRequest::ForceCloseEventLoop {
+                env: worker_event_loop_id,
+            },
+        ))
+    {
+        error!("failed to force-close IndexedDB connections for exiting worker: {error}");
+    }
 
     // The owner-set cascade of this worker's teardown: the workers this
     // realm owns (nested workers) die with their owner — terminate each and
@@ -811,6 +832,18 @@ impl DedicatedWorkerAgentState {
                 }
                 self.run_animation_frame_callbacks(frame_timestamp_epoch_ms)
             }
+            Task::RunIndexedDb { task, .. } => {
+                if self.closing_flag() {
+                    return Ok(());
+                }
+                let ec = self.settings.ec();
+                handle_indexed_db_task(task, ec).map_err(|error| {
+                    format!(
+                        "IndexedDB task failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
 
             _ => Err(format!(
                 "worker {} event loop received a document task",
@@ -1130,6 +1163,11 @@ impl DedicatedWorkerAgentState {
                     self.pending_script_fetch = None;
                     self.fail_worker_script_fetch()?;
                 }
+                Ok(())
+            }
+            Command::IndexedDbTask { document_id, task } => {
+                self.task_queue
+                    .queue_a_task(Task::RunIndexedDb { document_id, task });
                 Ok(())
             }
             other => {

@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::html::event_loop::EventLoopTaskSources;
 use crate::html::{SandboxingFlagSet, TimerHandler, Window};
+use crate::indexeddb::cleanup_indexed_db_transactions;
 use crate::js::bindings::dom::document::create_document_platform_object;
 use crate::js::build_context::{build_context, build_realm};
 use crate::js::platform_objects::{with_global_scope, with_worker_global_scope};
@@ -18,7 +19,7 @@ use crate::js::{
     Engine, Types, install_console_namespace, install_css_namespace, install_document_property,
 };
 use crate::webidl::bindings::get_registry_prototype;
-use js_engine::{EcmascriptHost, ExecutionContext, JsTypes};
+use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -31,6 +32,40 @@ fn timer_debug_enabled() -> bool {
 fn log_timer_debug(message: impl AsRef<str>) {
     if timer_debug_enabled() {
         debug!("[timer-debug][settings] {}", message.as_ref());
+    }
+}
+
+/// <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
+pub(crate) fn perform_a_microtask_checkpoint(
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let outcome = with_global_scope(ec, |global_scope, ec| {
+        // Step 1: If the event loop's performing a microtask checkpoint is true, then return.
+        if global_scope.performing_microtask_checkpoint.get() {
+            return Ok(None);
+        }
+        // Step 2: Set the event loop's performing a microtask checkpoint to true.
+        global_scope.performing_microtask_checkpoint.set(true);
+        // Step 3: While the event loop's microtask queue is not empty:
+        // Note: The engine drains the microtask queue (steps 3.1-3.4).
+        let result = ec.perform_a_microtask_checkpoint();
+        // Step 4: For each environment settings object settingsObject whose responsible event loop is this event loop, notify about rejected promises given settingsObject's global object.
+        // Note: Rejected-promise notification is not modeled in the content process.
+        // Step 5: Cleanup Indexed Database transactions.
+        cleanup_indexed_db_transactions(ec);
+        // Step 6: Perform ClearKeptObjects().
+        // Note: ClearKeptObjects is not modeled in the content process.
+        // Step 7: Set the event loop's performing a microtask checkpoint to false.
+        global_scope.performing_microtask_checkpoint.set(false);
+        // Step 8: Record timing info for microtask checkpoint.
+        // Note: Microtask checkpoint timing is not recorded.
+        Ok(Some(result))
+    });
+    match outcome {
+        Ok(Some(result)) => result,
+        Ok(None) => Ok(()),
+        // Note: A realm without a global object drains its engine's microtask queue without IDB cleanup.
+        Err(_) => ec.perform_a_microtask_checkpoint(),
     }
 }
 
@@ -613,9 +648,8 @@ impl EnvironmentSettingsObject {
 
     /// <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
     pub fn perform_a_microtask_checkpoint(&mut self) -> Result<(), String> {
-        self.realm_execution_context
-            .perform_a_microtask_checkpoint()
-            .map_err(|error| self.error_to_string(error))
+        let result = perform_a_microtask_checkpoint(&mut self.realm_execution_context);
+        result.map_err(|error| self.error_to_string(error))
     }
 }
 

@@ -37,14 +37,16 @@ do not restate it here.
   (`invoke_callback_function`), and the callback-interface/type conversions.
 - `dom_exception.rs` creates named `DOMException` values (`syntax_error_value`,
   `security_error_value`, `invalid_state_error_value`, `data_clone_error_value`,
-  `not_supported_error_value`) so domain code never constructs a DOMException
-  platform object directly.  Use these helpers rather than
-  `ExecutionContext::new_type_error` for a spec step that throws a named
-  DOMException: `new_type_error` produces a `TypeError`.  Not every call site
-  follows this yet — `EventTarget.dispatchEvent` and other places still throw
-  `new_type_error("InvalidStateError")`.
+  `not_supported_error_value`, `dom_exception_named_value`) so domain code
+  never constructs a DOMException platform object directly.  Use these helpers
+  rather than `ExecutionContext::new_type_error` for a spec step that throws a
+  named DOMException: `new_type_error` produces a `TypeError`.  Not every call
+  site follows this yet — `EventTarget.dispatchEvent` and other places still
+  throw `new_type_error("InvalidStateError")`.
 - `integer.rs` implements the Web IDL integer conversions that the engine's
-  `to_uint32`/`to_number` do not cover — currently
+  `to_uint32`/`to_number` do not cover — `enforce_range_unsigned_long`
+  (`[EnforceRange] unsigned long`,
+  <https://webidl.spec.whatwg.org/#js-to-unsigned-long>) and
   `enforce_range_unsigned_long_long` (`[EnforceRange] unsigned long long`,
   <https://webidl.spec.whatwg.org/#js-to-unsigned-long-long>).  Bindings call
   it; they never re-implement an integer conversion or carry its steps.

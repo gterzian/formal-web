@@ -1,0 +1,119 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IndexedDB trace</title>
+<script>
+const request = indexedDB.open("d1", 1);
+request.onupgradeneeded = () => {
+  const store = request.result.createObjectStore("s1");
+  store.add({ key: 1 }, 1);
+};
+request.onerror = () => {
+  window.idbTraceError = request.error && request.error.name;
+};
+request.onsuccess = () => {
+  const db = request.result;
+  const aborted = db.transaction("s1", "readwrite");
+  aborted.objectStore("s1").put({ key: 9 }, 9);
+  aborted.onabort = () => {
+    const tx = db.transaction("s1", "readwrite");
+    tx.objectStore("s1").put({ key: 2 }, 2);
+    tx.commit();
+    tx.oncomplete = () => {
+      db.close();
+      indexedDB.databases().then(() => {
+        const deletion = indexedDB.deleteDatabase("d1");
+        deletion.onsuccess = () => {
+          runEmptyTransactionOrder(runCloseDuringUpgrade);
+        };
+        deletion.onerror = () => {
+          window.idbTraceError = deletion.error && deletion.error.name;
+        };
+      });
+    };
+    tx.onerror = () => {
+      window.idbTraceError = tx.error && tx.error.name;
+    };
+  };
+  aborted.abort();
+};
+
+function runEmptyTransactionOrder(next) {
+  const open = indexedDB.open("d1", 1);
+  open.onupgradeneeded = () => {
+    open.result.createObjectStore("s1");
+  };
+  open.onsuccess = () => {
+    const db = open.result;
+    const tx1 = db.transaction("s1", "readwrite");
+    const rq1 = tx1.objectStore("s1").put({ key: 1 }, 1);
+    rq1.onsuccess = () => {
+      let tx2Completed = false;
+      const tx2 = db.transaction("s1", "readonly");
+      tx2.oncomplete = () => {
+        tx2Completed = true;
+      };
+      const tx3 = db.transaction("s1", "readonly");
+      tx3.oncomplete = () => {
+        if (!tx2Completed) {
+          window.idbTraceError = "tx3 completed before tx2";
+        }
+        db.close();
+        next();
+      };
+    };
+  };
+  open.onerror = () => {
+    window.idbTraceError = open.error && open.error.name;
+    next();
+  };
+}
+
+function runCloseDuringUpgrade() {
+  const closeRequest = indexedDB.open("d2", 1);
+  closeRequest.onupgradeneeded = () => {
+    const store = closeRequest.result.createObjectStore("s2");
+    store.put({ key: 1 }, 1);
+    closeRequest.result.close();
+  };
+  closeRequest.onsuccess = () => {
+    window.idbTraceError = "close during upgrade succeeded";
+    runTwoEnvironments();
+  };
+  closeRequest.onerror = () => {
+    if (closeRequest.error && closeRequest.error.name !== "AbortError") {
+      window.idbTraceError = closeRequest.error.name;
+    }
+    runTwoEnvironments();
+  };
+}
+
+function runTwoEnvironments() {
+  const scriptStart = "<scr" + "ipt>";
+  const scriptEnd = "</scr" + "ipt>";
+  for (const name of ["env-a", "env-b"]) {
+    const frame = document.createElement("iframe");
+    frame.name = name;
+    frame.srcdoc = `<!doctype html>${scriptStart}
+      try {
+        const req = indexedDB.open("d3", 1);
+        req.onupgradeneeded = () => {
+          const store = req.result.createObjectStore("s1");
+          store.put({ key: 1 }, 1);
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("s1", "readonly");
+          tx.objectStore("s1").get(1);
+          tx.oncomplete = () => db.close();
+        };
+        req.onerror = () => {
+          parent.idbTraceError = req.error && req.error.name;
+        };
+      } catch (error) {
+        parent.idbTraceError = String(error && error.name) + ": " + String(error && error.message);
+      }
+    ${scriptEnd}`;
+    document.body.appendChild(frame);
+  }
+}
+</script>

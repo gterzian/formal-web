@@ -1545,6 +1545,11 @@ pub enum Command {
     DestroyDocument {
         document_id: DocumentId,
     },
+    /// The parent content process runs the iframe load event steps for a child
+    /// navigable whose document finished loading in another content process.
+    RunIframeLoadEventSteps {
+        child_traversable_id: NavigableId,
+    },
     /// A load event delay the document's providers released while a DOM hook
     /// held the document (an `<img>` fetch that settled or was abandoned): the
     /// content process notifies the document's pending spins, the way step 10
@@ -1700,6 +1705,13 @@ pub enum Command {
         port: PortId,
         task: PortTaskKind,
     },
+    /// A task queued by the Indexed Database parallel steps in the network
+    /// process on this content process's event loop.
+    /// <https://w3c.github.io/IndexedDB/#queue-a-database-task>
+    IndexedDbTask {
+        document_id: DocumentId,
+        task: crate::indexeddb::IdbTask,
+    },
     Shutdown,
 }
 
@@ -1745,6 +1757,13 @@ pub enum Event {
     CreateBrowsingContextRequested(BrowsingContextCreationRequest),
     BeforeUnloadCompleted(BeforeUnloadResult),
     FinalizeNavigation(FinalizeNavigation),
+    /// A child document finished loading in this content process; the user
+    /// agent tells the parent navigable's content process to fire the iframe
+    /// load event when the container lives in a different process.
+    ChildDocumentLoadCompleted {
+        parent_traversable_id: NavigableId,
+        child_traversable_id: NavigableId,
+    },
     IframeTraversableRemoved(IframeTraversableRemoval),
     /// <https://html.spec.whatwg.org/#determining-the-creation-sandboxing-flags>
     IframeSandboxingFlagsUpdated {

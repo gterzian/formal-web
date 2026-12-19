@@ -417,6 +417,9 @@ pub struct Event {
 
     /// <https://dom.spec.whatwg.org/#event>
     pub initialized_flag: GcCell<bool>,
+
+    /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
+    pub legacy_output_did_listeners_throw_flag: GcCell<bool>,
 }
 
 impl Event {
@@ -446,6 +449,7 @@ impl Event {
             in_passive_listener_flag: gc_cell_new(false, ec),
             dispatch_flag: gc_cell_new(false, ec),
             initialized_flag: gc_cell_new(true, ec),
+            legacy_output_did_listeners_throw_flag: gc_cell_new(false, ec),
         }
     }
 

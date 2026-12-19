@@ -1,5 +1,6 @@
 pub(crate) mod dom;
 pub(crate) mod html;
+pub(crate) mod indexeddb;
 pub(crate) mod initialization;
 pub(crate) mod streams;
 pub(crate) mod testutils;

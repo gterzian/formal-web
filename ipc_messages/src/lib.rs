@@ -1,5 +1,6 @@
 pub mod content;
 pub mod graphics;
+pub mod indexeddb;
 pub mod network;
 pub mod origin;
 pub mod sandboxing;

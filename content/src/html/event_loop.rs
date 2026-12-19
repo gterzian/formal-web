@@ -8,6 +8,7 @@ use ipc_messages::content::{
     BeforeUnloadCheckId, DispatchEventEntry, DocumentId, NavigableId, NavigationId, PortId,
     PortTaskKind, WindowTimerKey, WorkerId,
 };
+use ipc_messages::indexeddb::IdbTask;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::error;
 
@@ -150,6 +151,14 @@ pub(crate) enum Task {
     /// makes the document complete, fires `load` at the window and completely
     /// finishes loading the document.
     CompleteLoad { document_id: DocumentId },
+
+    /// A task queued by the Indexed Database parallel steps in the network
+    /// process.
+    /// <https://w3c.github.io/IndexedDB/#queue-a-database-task>
+    RunIndexedDb {
+        document_id: DocumentId,
+        task: IdbTask,
+    },
 }
 
 /// A task and the time it was queued, so the event loop can order a due timer

@@ -133,6 +133,7 @@ cargo build --release \
 
 FORMAL_WEB_TLA2TOOLS_JAR="$TLA2TOOLS_JAR" \
 FORMAL_WEB_TLC_WORKERS="$TLC_WORKERS" \
+FORMAL_WEB_STORAGE_DIR="$WORK_DIR/indexeddb" \
 "$ROOT/target/release/formal-web-embedder" --verify webdriver --headless --port "$PORT" \
     >"$LOG_FILE" 2>&1 &
 FORMAL_WEB_PID="$!"
@@ -224,6 +225,12 @@ settle 30
 # keeps the pipeline going.
 navigate "verification/animating-trace-page.html"
 settle 30
+
+# A page that opens a database, creates an object store in the upgrade
+# transaction, lets the upgrade transaction commit, aborts a transaction,
+# closes a connection during an upgrade, and runs two environments.
+navigate "verification/indexeddb-trace-page.html"
+settle 40
 
 # A page whose document load lifecycle the Navigation model records: a head
 # style sheet and a deferred external script gate script execution, two images

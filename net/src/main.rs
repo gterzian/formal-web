@@ -1,4 +1,5 @@
 pub mod backend;
+mod indexeddb;
 
 use backend::{Backend, FetchReply, NetworkBackend, NetworkPartitionKey};
 use ipc_messages::content::{
@@ -7,7 +8,9 @@ use ipc_messages::content::{
 use ipc_messages::network::{Request, Response, ResponseRecipient};
 use std::collections::HashMap;
 use std::env;
+use std::path::PathBuf;
 use uuid::Uuid;
+use verification::TLATracer;
 
 fn net_token_from_args() -> Result<Option<String>, String> {
     let mut args = env::args().skip(1);
@@ -53,6 +56,16 @@ fn route_response(
     }
 }
 
+fn storage_dir_from_args() -> Option<PathBuf> {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--storage-dir" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
 pub fn run_net_process_v2(token: String) -> Result<(), String> {
     ipc::run_extension::<Request, Response>(&token, run_net_process_with_server)
 }
@@ -74,15 +87,26 @@ pub fn run_net_process_with_server(
     // id, so a backend reply can be routed to its caller.
     let mut pending: HashMap<Uuid, ResponseRecipient> = HashMap::new();
     let mut net_backend = Backend::new();
+    let storage_root = storage_dir_from_args().unwrap_or_else(indexeddb::default_storage_root);
+    let mut indexed_db = indexeddb::IndexedDbHandle::spawn(
+        storage_root,
+        TLATracer::new("IndexedDB", "formal-web:net", None),
+    );
 
-    loop {
+    let loop_result: Result<(), String> = loop {
         crossbeam_channel::select! {
             recv(request_receiver) -> incoming => {
                 match incoming {
                     Ok(incoming) => {
                         let request = incoming.payload;
                         match request {
-                            Request::SetTraceSender(_) => {}
+                            Request::SetTraceSender(sender) => {
+                                indexed_db.set_tracer(TLATracer::new(
+                                    "IndexedDB",
+                                    "formal-web:net",
+                                    sender,
+                                ));
+                            }
                             Request::Fetch {
                                 event_loop_id,
                                 request_id,
@@ -100,7 +124,7 @@ pub fn run_net_process_with_server(
                                 ) {
                                     pending.remove(&request_id);
                                     log::error!("{error}");
-                                    break;
+                                    break Ok(());
                                 }
                             }
                             Request::NavigationFetch {
@@ -131,13 +155,16 @@ pub fn run_net_process_with_server(
                                 ) {
                                     pending.remove(&request_id);
                                     log::error!("{error}");
-                                    break;
+                                    break Ok(());
                                 }
                             }
-                            Request::Shutdown => break,
+                            Request::IndexedDb(indexeddb_request) => {
+                                indexed_db.handle_request(indexeddb_request);
+                            }
+                            Request::Shutdown => break Ok(()),
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => break Ok(()),
                 }
             }
             recv(reply_receiver) -> reply => {
@@ -150,13 +177,13 @@ pub fn run_net_process_with_server(
                             log::error!("{error}");
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => break Ok(()),
                 }
             }
         }
-    }
-
-    Ok(())
+    };
+    indexed_db.shutdown();
+    loop_result
 }
 
 pub fn run_net_process_from_args() -> Result<(), String> {
