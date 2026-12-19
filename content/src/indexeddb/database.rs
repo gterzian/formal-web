@@ -14,10 +14,11 @@ use crate::indexeddb::key_path::parse_key_path_option;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
+    realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -198,8 +199,9 @@ impl IdbDatabase {
             let transaction = IdbTransaction::create(transaction, factory, ec)?;
             let transaction_trace_id = trace_state_id(ec, tx_id);
             let connection_trace_id = trace_state_id(ec, self.connection);
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "IDBDatabaseTransaction",
                 vec![
                     transaction_trace_id,
@@ -226,7 +228,12 @@ impl IdbDatabase {
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-close>
     pub(crate) fn close(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         let connection_trace_id = trace_state_id(ec, self.connection);
-        log_trace(ec, "IDBDatabaseClose", vec![connection_trace_id]);
+        log_tla_event(
+            ec,
+            "IndexedDB",
+            "IDBDatabaseClose",
+            vec![connection_trace_id],
+        );
         // Step 1: Run close a database connection with this connection.
         self.close_a_database_connection(ec)
     }
@@ -348,8 +355,9 @@ impl IdbDatabase {
             let store = IdbObjectStore::create(store, ec)?;
             transaction.object_stores.borrow_mut(ec).push(store.clone());
             let transaction_trace_id = trace_state_id(ec, tx_id);
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "IDBDatabaseCreateObjectStore",
                 vec![transaction_trace_id, name.to_rust_string()],
             );
@@ -422,8 +430,9 @@ impl IdbDatabase {
                 .borrow_mut(ec)
                 .retain(|index| index.store_value() != name);
             let transaction_trace_id = trace_state_id(ec, tx_id);
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "IDBDatabaseDeleteObjectStore",
                 vec![transaction_trace_id, name.to_rust_string()],
             );

@@ -13,7 +13,7 @@ use crate::indexeddb::key_path::key_path_to_js_value;
 use crate::indexeddb::key_range::convert_a_value_to_a_key_range;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
+    realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::request::{
     RequestSourceObject, RetrieveMultipleItemsSource, asynchronously_execute_request,
@@ -22,6 +22,7 @@ use crate::indexeddb::request::{
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -230,8 +231,9 @@ impl IdbIndex {
                 }
             }
             let transaction_trace_id = trace_state_id(ec, transaction.id);
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "IDBIndexRename",
                 vec![
                     transaction_trace_id,

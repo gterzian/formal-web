@@ -10,12 +10,12 @@ use crate::indexeddb::cursor::{IdbCursor, IdbCursorWithValue};
 use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::key::{compare_two_keys, convert_value_to_key};
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, realm_storage_key, send_indexeddb_request, trace_environment_id,
-    trace_state_id,
+    realm_idb_info, realm_storage_key, send_indexeddb_request, trace_environment_id, trace_state_id,
 };
 use crate::indexeddb::request::{IdbOpenDBRequest, IdbRequest};
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::dom_exception_named_value;
 use crate::webidl::rejected_promise;
@@ -350,8 +350,9 @@ impl IdbFactory {
         // Note: Steps 5.1-5.3 run in the network process; the step 5.3 tasks run in content in handle_open_error and handle_open_success.
         let environment = trace_environment_id(ec);
         let open_trace_id = trace_state_id(ec, id);
-        log_trace(
+        log_tla_event(
             ec,
+            "IndexedDB",
             "IDBFactoryOpen",
             vec![
                 open_trace_id,
@@ -400,8 +401,9 @@ impl IdbFactory {
         // Note: Steps 4.1-4.3 run in the network process; the step 4.3 tasks run in content in handle_open_error and handle_delete_success.
         let environment = trace_environment_id(ec);
         let open_trace_id = trace_state_id(ec, id);
-        log_trace(
+        log_tla_event(
             ec,
+            "IndexedDB",
             "IDBFactoryDeleteDatabase",
             vec![open_trace_id, environment, name.to_rust_string()],
         );
@@ -443,8 +445,9 @@ impl IdbFactory {
         );
         let environment = trace_environment_id(ec);
         let promise_trace_id = trace_state_id(ec, id);
-        log_trace(
+        log_tla_event(
             ec,
+            "IndexedDB",
             "IDBFactoryDatabases",
             vec![promise_trace_id, environment],
         );

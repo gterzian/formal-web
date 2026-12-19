@@ -181,18 +181,13 @@ ExecuteRequestTrace ==
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
 
-ProcessParallelQueueTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ProcessParallelQueue"
-    /\ Base!ProcessParallelQueue
-    /\ Advance
-    /\ UNCHANGED tx_alias
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
-                    promises, dispatchingTasks, transactionCount >>
-
 HeadMessage ==
     IF parallelQueue = <<>> THEN [type |-> ""] ELSE Head(parallelQueue)
+
+HeadTask(env) ==
+    IF taskQueues[env] = <<>>
+    THEN [type |-> "", succeeded |-> FALSE]
+    ELSE Head(taskQueues[env])
 
 ParallelHandlerTrace(types) ==
     /\ trace_index \in 1..TraceLength
@@ -246,6 +241,119 @@ SnapshotTheSetOfDatabasesTrace ==
     /\ CurrentEvent = "SnapshotTheSetOfDatabases"
     /\ ParallelHandlerTrace({"databases"})
 
+TaskActionTrace(event, taskTypes) ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = event
+    /\ Len(CurrentArgs) = 1
+    /\ LET env == EventArg(1) IN
+       /\ taskQueues[env] # <<>>
+       /\ HeadTask(env).type \in taskTypes
+       /\ Base!RunNextTask(env)
+       /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+RequestTaskActionTrace(event, succeeded) ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = event
+    /\ Len(CurrentArgs) = 1
+    /\ LET env == EventArg(1) IN
+       /\ taskQueues[env] # <<>>
+       /\ HeadTask(env).type = "request"
+       /\ HeadTask(env).succeeded = succeeded
+       /\ Base!RunNextTask(env)
+       /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+ReturnActionTrace(event, taskTypes) ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = event
+    /\ Len(CurrentArgs) = 1
+    /\ LET env == EventArg(1) IN
+       /\ dispatchingTasks[env].type \in taskTypes
+       /\ Base!ReturnFromHandler(env)
+       /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+RequestReturnActionTrace(event, succeeded) ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = event
+    /\ Len(CurrentArgs) = 1
+    /\ LET env == EventArg(1) IN
+       /\ dispatchingTasks[env].type = "request"
+       /\ dispatchingTasks[env].succeeded = succeeded
+       /\ Base!ReturnFromHandler(env)
+       /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, requests, transactionCount >>
+
+FireUpgradeNeededEventTrace ==
+    TaskActionTrace("FireUpgradeNeededEvent", {"upgradeneeded"})
+
+FireEventAtOpenRequestTrace ==
+    TaskActionTrace("FireEventAtOpenRequest",
+                    {"open_success", "open_error", "delete_success", "blocked"})
+
+FireVersionChangeEventTrace ==
+    TaskActionTrace("FireVersionChangeEvent", {"versionchange"})
+
+FireASuccessEventTrace ==
+    RequestTaskActionTrace("FireASuccessEvent", TRUE)
+
+FireAnErrorEventTrace ==
+    RequestTaskActionTrace("FireAnErrorEvent", FALSE)
+
+FireAbortErrorAtRequestTrace ==
+    TaskActionTrace("FireAbortErrorAtRequest", {"abort_request"})
+
+AbortTransactionStepsTrace ==
+    TaskActionTrace("AbortTransactionSteps", {"transaction_aborted"})
+
+FireCompleteEventTrace ==
+    TaskActionTrace("FireCompleteEvent", {"complete_event"})
+
+FireAbortEventTrace ==
+    TaskActionTrace("FireAbortEvent", {"abort_event"})
+
+FireCloseEventTrace ==
+    TaskActionTrace("FireCloseEvent", {"close_event"})
+
+SettlePromiseTrace ==
+    TaskActionTrace("SettlePromise", {"settle_promise"})
+
+ReturnFromUpgradeNeededHandlerTrace ==
+    ReturnActionTrace("ReturnFromUpgradeNeededHandler", {"upgradeneeded"})
+
+ReturnFromVersionChangeHandlerTrace ==
+    ReturnActionTrace("ReturnFromVersionChangeHandler", {"versionchange"})
+
+ReturnFromSuccessHandlerTrace ==
+    RequestReturnActionTrace("ReturnFromSuccessHandler", TRUE)
+
+ReturnFromErrorHandlerTrace ==
+    RequestReturnActionTrace("ReturnFromErrorHandler", FALSE)
+
+ReturnFromCompleteHandlerTrace ==
+    ReturnActionTrace("ReturnFromCompleteHandler", {"complete_event"})
+
+ReturnFromAbortHandlerTrace ==
+    ReturnActionTrace("ReturnFromAbortHandler", {"abort_event"})
+
+ReturnFromOtherHandlerTrace ==
+    ReturnActionTrace("ReturnFromOtherHandler",
+                      {"open_success", "open_error", "delete_success", "blocked",
+                       "abort_request", "close_event", "settle_promise"})
+
 OpenADatabaseConnectionTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "OpenADatabaseConnection"
@@ -266,6 +374,16 @@ DeleteADatabaseTrace ==
     /\ Advance
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+QueueVersionChangeEventsTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "QueueVersionChangeEvents"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!QueueVersionChangeEvents(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
@@ -285,12 +403,14 @@ WaitForAllEventsToBeFiredTrace ==
 UpgradeADatabaseTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "UpgradeADatabase"
-    /\ Len(CurrentArgs) = 2
+    /\ Len(CurrentArgs) \in {1, 2}
     /\ LET open == EventArg(1)
-           code == EventArg(2)
+           hasCode == Len(CurrentArgs) = 2
        IN
        /\ Base!UpgradeADatabase(open)
-       /\ tx_alias' = tx_alias \cup {<<code, transactionCount'>>}
+       /\ IF hasCode
+          THEN tx_alias' = tx_alias \cup {<<EventArg(2), transactionCount'>>}
+          ELSE tx_alias' = tx_alias
        /\ Advance
        /\ UNCHANGED storageKeyOf
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
@@ -349,30 +469,6 @@ CleanupATransactionTrace ==
     /\ CurrentEvent = "CleanupATransaction"
     /\ Len(CurrentArgs) = 1
     /\ Base!CleanupATransaction(TxOf(EventArg(1)))
-    /\ Advance
-    /\ UNCHANGED tx_alias
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
-                    transactions, requests, transactionCount >>
-
-RunNextTaskTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "RunNextTask"
-    /\ Len(CurrentArgs) = 1
-    /\ Base!RunNextTask(EventArg(1))
-    /\ Advance
-    /\ UNCHANGED tx_alias
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
-                    transactions, requests, transactionCount >>
-
-ReturnFromHandlerTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "ReturnFromHandler"
-    /\ Len(CurrentArgs) = 1
-    /\ Base!ReturnFromHandler(EventArg(1))
     /\ Advance
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
@@ -517,7 +613,6 @@ Next ==
     \/ AsynchronouslyExecuteRequestTrace
     \/ AsynchronouslyExecuteRequestAgainTrace
     \/ ExecuteRequestTrace
-    \/ ProcessParallelQueueTrace
     \/ AddToConnectionQueueTrace
     \/ CreateTransactionTrace
     \/ UpdateParallelStoreAndIndexSetsTrace
@@ -530,6 +625,7 @@ Next ==
     \/ SnapshotTheSetOfDatabasesTrace
     \/ OpenADatabaseConnectionTrace
     \/ DeleteADatabaseTrace
+    \/ QueueVersionChangeEventsTrace
     \/ WaitForAllEventsToBeFiredTrace
     \/ UpgradeADatabaseTrace
     \/ WaitForUpgradeTransactionToFinishTrace
@@ -540,8 +636,24 @@ Next ==
     \/ WriteOutstandingChangesTrace
     \/ AutomaticallyCommitATransactionTrace
     \/ CleanupATransactionTrace
-    \/ RunNextTaskTrace
-    \/ ReturnFromHandlerTrace
+    \/ FireUpgradeNeededEventTrace
+    \/ FireEventAtOpenRequestTrace
+    \/ FireVersionChangeEventTrace
+    \/ FireASuccessEventTrace
+    \/ FireAnErrorEventTrace
+    \/ FireAbortErrorAtRequestTrace
+    \/ AbortTransactionStepsTrace
+    \/ FireCompleteEventTrace
+    \/ FireAbortEventTrace
+    \/ FireCloseEventTrace
+    \/ SettlePromiseTrace
+    \/ ReturnFromUpgradeNeededHandlerTrace
+    \/ ReturnFromVersionChangeHandlerTrace
+    \/ ReturnFromSuccessHandlerTrace
+    \/ ReturnFromErrorHandlerTrace
+    \/ ReturnFromCompleteHandlerTrace
+    \/ ReturnFromAbortHandlerTrace
+    \/ ReturnFromOtherHandlerTrace
     \/ Done
 
 Spec == Init /\ [][Next]_vars

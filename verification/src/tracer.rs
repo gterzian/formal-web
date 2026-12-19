@@ -1,5 +1,6 @@
 use log::error;
 use std::mem;
+use std::panic::Location;
 
 use crate::{LogEntry, TraceSender, VarUpdate};
 
@@ -9,6 +10,15 @@ pub struct TLATracer {
     producer: String,
     sender: Option<TraceSender>,
     pending_updates: Vec<VarUpdate>,
+}
+
+/// Log one trace event through an explicit sender, spec and producer, using
+/// the caller's file and line as the event source. General for every spec.
+#[track_caller]
+pub fn log_event(sender: &TraceSender, spec: &str, producer: &str, event: &str, args: Vec<String>) {
+    let location = Location::caller();
+    let mut tracer = TLATracer::new(spec, producer, Some(sender.clone()));
+    tracer.log_with_location(Some(spec), event, args, location.file(), location.line());
 }
 
 impl TLATracer {

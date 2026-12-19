@@ -594,7 +594,8 @@ Init ==
     \*                 "undefined"
     \*   step          where the steps have reached: "queued" is "Wait until
     \*                 all previous requests in queue have been processed",
-    \*                 "awaitingEvents" is "Wait for all of the events to be
+    \*                 "queueingEvents" follows step 9 before the versionchange
+    \*                 tasks are queued, "awaitingEvents" is "Wait for all of the events to be
     \*                 fired", "awaitingClose" is "Wait until all connections
     \*                 in openConnections are closed", "upgrading" is "Wait
     \*                 for transaction to finish" in "upgrade a database",
@@ -1026,19 +1027,25 @@ SuccessTask(open, description) ==
 \* pending flag set to true, queue a database task to fire a version change
 \* event named versionchange at entry". The tasks are queued on the event
 \* loop of each connection.
-QueueVersionChangeEvents(open, others) ==
-    LET targets == { conn \in others : ~connections[conn].closePending }
+QueueVersionChangeEvents(open) ==
+    LET dbId == RequestedDatabase(open)
+        others == OpenConnectionsTo(dbId) \ {open}
+        targets == { conn \in others : ~connections[conn].closePending }
         TargetsIn(env) ==
             Ascending({ conn \in targets : connections[conn].env = env })
         VersionChanges(env) ==
             [i \in 1..Len(TargetsIn(env)) |->
                 Task("versionchange", TargetsIn(env)[i], TRUE)]
     IN
+    /\ IsAtHeadOfQueue(open)
+    /\ openRequests[open].step = "queueingEvents"
     /\ openRequests' = [openRequests EXCEPT
           ![open].step = "awaitingEvents",
           ![open].awaitingEventsFrom = targets]
     /\ taskQueues' = [env \in Environments |->
           taskQueues[env] \o VersionChanges(env)]
+    /\ UNCHANGED << connectionQueues, databases, connections, transactions,
+                    requests, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#open-a-database-connection
 \* The steps after step 3, "Wait until all previous requests in queue have
@@ -1078,8 +1085,9 @@ OpenADatabaseConnection(open) ==
             \* Step 10: "If db's version is less than version, then:" the
             \* versionchange events are queued (10.1 and 10.2), then the wait begins.
             /\ IF database.version < version
-               THEN /\ QueueVersionChangeEvents(open, OpenConnectionsTo(dbId))
-                    /\ UNCHANGED connectionQueues
+               THEN /\ openRequests' = [openRequests EXCEPT
+                          ![open].step = "queueingEvents"]
+                    /\ UNCHANGED << connectionQueues, taskQueues >>
                \* Step 11: "Return connection."
                ELSE SetProcessedFlagAndQueueTask(open,
                         SuccessTask(open, Description(version, database)))
@@ -1093,8 +1101,9 @@ DeleteADatabase(open) ==
     \* Step 4: "Let db be the database named name in storageKey, if one
     \* exists. Otherwise, return 0 (zero)."
     /\ IF databases[dbId].exists
-       THEN /\ QueueVersionChangeEvents(open, OpenConnectionsTo(dbId))
-            /\ UNCHANGED connectionQueues
+       THEN /\ openRequests' = [openRequests EXCEPT
+                  ![open].step = "queueingEvents"]
+            /\ UNCHANGED << connectionQueues, taskQueues >>
        ELSE SetProcessedFlagAndQueueTask(open, Task("delete_success", open, TRUE))
     /\ UNCHANGED << databases, connections, transactions, requests,
                     parallelQueue >>
@@ -1343,6 +1352,7 @@ ParallelStep ==
        \/ \E open \in OpenRequestIds : UpgradeADatabase(open)
        \/ /\ \/ \E open \in OpenRequestIds :
                   \/ OpenADatabaseConnection(open)
+                  \/ QueueVersionChangeEvents(open)
                   \/ WaitForAllEventsToBeFired(open)
                   \/ WaitForUpgradeTransactionToFinish(open)
                   \/ DeleteADatabase(open) \/ FinishDeletingADatabase(open)
@@ -1755,6 +1765,7 @@ Fairness ==
     /\ WF_vars(FairParallelStep(ProcessParallelQueue))
     /\ \A open \in OpenRequestIds :
           /\ WF_vars(FairParallelStep(OpenADatabaseConnection(open)))
+          /\ WF_vars(FairParallelStep(QueueVersionChangeEvents(open)))
           /\ WF_vars(FairParallelStep(WaitForAllEventsToBeFired(open)))
           /\ WF_vars(FairUpgrade(UpgradeADatabase(open)))
           /\ WF_vars(FairParallelStep(WaitForUpgradeTransactionToFinish(open)))
@@ -1787,6 +1798,7 @@ LivenessNext ==
        \/ FairParallelStep(ProcessParallelQueue)
        \/ \E open \in OpenRequestIds :
               \/ FairParallelStep(OpenADatabaseConnection(open))
+              \/ FairParallelStep(QueueVersionChangeEvents(open))
               \/ FairParallelStep(WaitForAllEventsToBeFired(open))
               \/ FairUpgrade(UpgradeADatabase(open))
               \/ FairParallelStep(WaitForUpgradeTransactionToFinish(open))
@@ -1812,8 +1824,8 @@ TypeOK ==
           /\ databases[dbId].stores \subseteq StoreNames
     /\ \A open \in OpenRequestIds :
           /\ openRequests[open].step \in
-                {"queued", "awaitingEvents", "awaitingClose", "upgrading",
-                 "done"}
+                {"queued", "queueingEvents", "awaitingEvents", "awaitingClose",
+                 "upgrading", "done"}
           /\ idbOpenRequests[open].error \in
                 {"none", "VersionError", "AbortError"}
     /\ \A tx \in TransactionIds : TransactionState(tx) \in

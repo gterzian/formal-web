@@ -1,9 +1,6 @@
-use std::panic::Location;
-
 use ipc_messages::indexeddb::{IdbReplyTarget, IndexedDbRequest};
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::{Completion, ExecutionContext};
-use verification::TLATracer;
 
 use crate::indexeddb::IdbFactory;
 use crate::js::Types;
@@ -74,24 +71,6 @@ pub(crate) fn trace_state_id(ec: &mut dyn ExecutionContext<Types>, local: u64) -
             .unwrap_or_else(|| local.to_string()))
     })
     .unwrap_or_else(|_| local.to_string())
-}
-
-#[track_caller]
-pub(crate) fn log_trace(ec: &mut dyn ExecutionContext<Types>, event: &str, args: Vec<String>) {
-    let sender = with_global_scope(ec, |global_scope, _ec| Ok(global_scope.trace_sender()))
-        .ok()
-        .flatten();
-    if let Some(sender) = sender {
-        let mut tracer = TLATracer::new("IndexedDB", "formal-web:content", Some(sender));
-        let location = Location::caller();
-        tracer.log_with_location(
-            Some("IndexedDB"),
-            event,
-            args,
-            location.file(),
-            location.line(),
-        );
-    }
 }
 
 pub(crate) fn with_idb_factory<R>(

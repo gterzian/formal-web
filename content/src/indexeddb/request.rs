@@ -18,10 +18,11 @@ use crate::indexeddb::key_range::{
 };
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
+    realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::dom_exception_named_value;
 use crate::webidl::enforce_range_unsigned_long;
@@ -547,15 +548,17 @@ pub(crate) fn asynchronously_execute_request(
         // Note: Steps 5.1-5.6 run in the network process's IndexedDbManager; the queued task of step 5.6 runs in content in handle_request_success/handle_request_error.
         let request_trace_id = trace_state_id(ec, request_id);
         if existing {
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "AsynchronouslyExecuteRequestAgain",
                 vec![request_trace_id],
             );
         } else {
             let transaction_trace_id = trace_state_id(ec, transaction.id);
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "AsynchronouslyExecuteRequest",
                 vec![request_trace_id, transaction_trace_id],
             );

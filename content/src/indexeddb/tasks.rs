@@ -16,8 +16,7 @@ use crate::indexeddb::events::{
 use crate::indexeddb::factory::IdbScriptObject;
 use crate::indexeddb::key::{convert_key_to_value, serialized_record_to_js_value};
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id,
-    with_idb_factory,
+    realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::record::IdbRecord;
 use crate::indexeddb::request::{RequestSourceObject, database_value};
@@ -26,6 +25,7 @@ use crate::indexeddb::transaction::{
     cleanup_indexed_database_transactions,
 };
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -84,8 +84,6 @@ pub(crate) fn handle_indexed_db_task(
         }
         _ => {}
     }
-    let environment = trace_environment_id(ec);
-    log_trace(ec, "RunNextTask", vec![environment]);
     match task {
         IdbTask::OpenError {
             open_request,
@@ -152,17 +150,19 @@ pub(crate) fn handle_indexed_db_task(
     }
 }
 
-fn log_return_from_handler(ec: &mut dyn ExecutionContext<Types>) {
-    let environment = trace_environment_id(ec);
-    log_trace(ec, "ReturnFromHandler", vec![environment]);
-}
-
 /// Runs the queued error steps of step 5.3.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>.
 fn handle_open_error(
     open_request: u64,
     error: IdbError,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireEventAtOpenRequest",
+        vec![environment.clone()],
+    );
     let request = with_idb_factory(ec, |factory, ec| {
         factory
             .find_open_request(open_request, ec)
@@ -179,7 +179,7 @@ fn handle_open_error(
     request.done.set(true);
     // Step 5.3.1.4 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
     dispatch_event_at_target(ec, &request.event_target, "error", true, true, &[])?;
-    log_return_from_handler(ec);
+    log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
     with_idb_factory(ec, |factory, ec| {
         factory.remove_open_request(open_request, ec);
         Ok(())
@@ -194,6 +194,13 @@ fn handle_open_success(
     description: IdbDatabaseDescription,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireEventAtOpenRequest",
+        vec![environment.clone()],
+    );
     let open_request_object = with_idb_factory(ec, |factory, ec| {
         factory
             .find_open_request(open_request, ec)
@@ -222,7 +229,7 @@ fn handle_open_success(
     request.transaction.set(0);
     // Step 5.3.2.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>: Fire an event named success at request.
     dispatch_event_at_target(ec, &request.event_target, "success", false, false, &[])?;
-    log_return_from_handler(ec);
+    log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
     with_idb_factory(ec, |factory, ec| {
         factory.remove_open_request(open_request, ec);
         Ok(())
@@ -239,6 +246,13 @@ fn handle_upgrade_needed(
     description: IdbDatabaseDescription,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireUpgradeNeededEvent",
+        vec![environment.clone()],
+    );
     let open_request_object = with_idb_factory(ec, |factory, ec| {
         factory
             .find_open_request(open_request, ec)
@@ -300,7 +314,12 @@ fn handle_upgrade_needed(
         Some(description.version),
         ec,
     )?;
-    log_return_from_handler(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "ReturnFromUpgradeNeededHandler",
+        vec![environment],
+    );
     with_idb_factory(ec, |factory, ec| {
         let Some(transaction) = factory.find_transaction(transaction_id, ec) else {
             return Ok(());
@@ -319,6 +338,13 @@ fn handle_version_change(
     new_version: Option<u64>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireVersionChangeEvent",
+        vec![environment.clone()],
+    );
     let database = with_idb_factory(ec, |factory, ec| Ok(factory.find_database(connection, ec)))?;
     if let Some(database) = database
         && !database.close_pending.get()
@@ -333,7 +359,12 @@ fn handle_version_change(
             new_version,
             ec,
         )?;
-        log_return_from_handler(ec);
+        log_tla_event(
+            ec,
+            "IndexedDB",
+            "ReturnFromVersionChangeHandler",
+            vec![environment],
+        );
         return send_version_change_dispatched(ec, open_request, open_request_factory, connection);
     }
     // Note: the connection closed before the event was fired, so the event is skipped and the wait ends without a handler return.
@@ -365,6 +396,13 @@ fn handle_blocked(
     new_version: Option<u64>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireEventAtOpenRequest",
+        vec![environment.clone()],
+    );
     let request = with_idb_factory(ec, |factory, ec| {
         Ok(factory
             .find_open_request(open_request, ec)
@@ -381,7 +419,7 @@ fn handle_blocked(
             new_version,
             ec,
         )?;
-        log_return_from_handler(ec);
+        log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
     }
     Ok(())
 }
@@ -392,6 +430,13 @@ fn handle_delete_success(
     old_version: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireEventAtOpenRequest",
+        vec![environment.clone()],
+    );
     let request = with_idb_factory(ec, |factory, ec| {
         Ok(factory
             .find_open_request(open_request, ec)
@@ -403,7 +448,7 @@ fn handle_delete_success(
         let undefined = ec.value_undefined();
         request.result.set(undefined, ec);
         fire_a_version_change_event("success", &request.event_target, &[], old_version, None, ec)?;
-        log_return_from_handler(ec);
+        log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
         with_idb_factory(ec, |factory, ec| {
             factory.remove_open_request(open_request, ec);
             Ok(())
@@ -418,6 +463,13 @@ fn handle_request_success(
     result: IdbRequestResult,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireASuccessEvent",
+        vec![environment.clone()],
+    );
     let (request, transaction, parents) = with_idb_factory(ec, |factory, ec| {
         let request = factory
             .find_request(request_id, ec)
@@ -467,7 +519,12 @@ fn handle_request_success(
         false,
         false,
     )?;
-    log_return_from_handler(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "ReturnFromSuccessHandler",
+        vec![environment],
+    );
     if let Some(transaction) = transaction {
         finish_request_success_handler(&transaction, outcome.threw, false, ec)?;
     }
@@ -665,8 +722,9 @@ fn finish_request_success_handler(
         if transaction.request_list.borrow().is_empty() {
             if log_automatic_commit {
                 let transaction_trace_id = trace_state_id(ec, transaction.id);
-                log_trace(
+                log_tla_event(
                     ec,
+                    "IndexedDB",
                     "AutomaticallyCommitATransaction",
                     vec![transaction_trace_id],
                 );
@@ -732,6 +790,13 @@ fn handle_request_error(
     error: IdbError,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireAnErrorEvent",
+        vec![environment.clone()],
+    );
     let (request, transaction, parents) = with_idb_factory(ec, |factory, ec| {
         let request = factory
             .find_request(request_id, ec)
@@ -774,7 +839,7 @@ fn handle_request_error(
         true,
         true,
     )?;
-    log_return_from_handler(ec);
+    log_tla_event(ec, "IndexedDB", "ReturnFromErrorHandler", vec![environment]);
     if let Some(transaction) = transaction {
         finish_request_error_handler(&transaction, error, outcome.canceled, outcome.threw, ec)?;
     }
@@ -786,6 +851,13 @@ fn handle_abort_request(
     request_id: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireAbortErrorAtRequest",
+        vec![environment.clone()],
+    );
     let (request, parents) = with_idb_factory(ec, |factory, ec| {
         let request = factory
             .find_request(request_id, ec)
@@ -812,7 +884,7 @@ fn handle_abort_request(
         true,
         true,
     )?;
-    log_return_from_handler(ec);
+    log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
     Ok(())
 }
 
@@ -823,6 +895,8 @@ fn handle_transaction_abort_finalize(
     error: Option<IdbError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(ec, "IndexedDB", "AbortTransactionSteps", vec![environment]);
     let transaction = with_idb_factory(ec, |factory, ec| {
         Ok(factory.find_transaction(transaction_id, ec))
     });
@@ -850,6 +924,8 @@ fn handle_transaction_aborted(
     transaction_id: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(ec, "IndexedDB", "FireAbortEvent", vec![environment.clone()]);
     let transaction = with_idb_factory(ec, |factory, ec| {
         Ok(factory.find_transaction(transaction_id, ec))
     });
@@ -909,7 +985,7 @@ fn handle_transaction_aborted(
         factory.prune_transaction(transaction_id, ec);
         Ok(())
     })?;
-    log_return_from_handler(ec);
+    log_tla_event(ec, "IndexedDB", "ReturnFromAbortHandler", vec![environment]);
     Ok(())
 }
 
@@ -918,6 +994,13 @@ fn handle_transaction_complete(
     transaction_id: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "FireCompleteEvent",
+        vec![environment.clone()],
+    );
     let transaction = with_idb_factory(ec, |factory, ec| {
         Ok(factory.find_transaction(transaction_id, ec))
     });
@@ -964,7 +1047,12 @@ fn handle_transaction_complete(
         factory.prune_transaction(transaction_id, ec);
         Ok(())
     })?;
-    log_return_from_handler(ec);
+    log_tla_event(
+        ec,
+        "IndexedDB",
+        "ReturnFromCompleteHandler",
+        vec![environment],
+    );
     let info = realm_idb_info(ec)?;
     send_indexeddb_request(
         ec,
@@ -981,11 +1069,13 @@ fn handle_close_event(
     connection: u64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(ec, "IndexedDB", "FireCloseEvent", vec![environment.clone()]);
     let database = with_idb_factory(ec, |factory, ec| Ok(factory.find_database(connection, ec)))?;
     if let Some(database) = database {
         // Step 4 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>: If the forced flag is true, then fire an event named close at connection.
         dispatch_event_at_target(ec, &database.event_target, "close", false, false, &[])?;
-        log_return_from_handler(ec);
+        log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
     }
     Ok(())
 }
@@ -996,6 +1086,8 @@ fn handle_settle_databases(
     result: Result<Vec<(IdbName, u64)>, IdbError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let environment = trace_environment_id(ec);
+    log_tla_event(ec, "IndexedDB", "SettlePromise", vec![environment.clone()]);
     let resolvers = with_idb_factory(ec, |factory, ec| {
         Ok(factory.take_pending_promise(promise, ec))
     })?;
@@ -1029,6 +1121,6 @@ fn handle_settle_databases(
             resolvers.reject(value, ec)?;
         }
     }
-    log_return_from_handler(ec);
+    log_tla_event(ec, "IndexedDB", "ReturnFromOtherHandler", vec![environment]);
     Ok(())
 }

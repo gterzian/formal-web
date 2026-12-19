@@ -1068,7 +1068,26 @@ fn render_indexeddb_trace_module(module_name: &str, trace_events: &[TraceEvent])
     for event in trace_events {
         let position = match event.event.as_str() {
             "IDBFactoryOpen" | "IDBFactoryDeleteDatabase" | "IDBFactoryDatabases" => Some(1),
-            "RunNextTask" | "ReturnFromHandler" => Some(0),
+            "RunNextTask"
+            | "ReturnFromHandler"
+            | "FireUpgradeNeededEvent"
+            | "FireEventAtOpenRequest"
+            | "FireVersionChangeEvent"
+            | "FireASuccessEvent"
+            | "FireAnErrorEvent"
+            | "FireAbortErrorAtRequest"
+            | "AbortTransactionSteps"
+            | "FireCompleteEvent"
+            | "FireAbortEvent"
+            | "FireCloseEvent"
+            | "SettlePromise"
+            | "ReturnFromUpgradeNeededHandler"
+            | "ReturnFromVersionChangeHandler"
+            | "ReturnFromSuccessHandler"
+            | "ReturnFromErrorHandler"
+            | "ReturnFromCompleteHandler"
+            | "ReturnFromAbortHandler"
+            | "ReturnFromOtherHandler" => Some(0),
             _ => None,
         };
         if let Some(environment) = position.and_then(|position| event.event_args.get(position)) {
@@ -1181,6 +1200,7 @@ fn translate_indexeddb_trace_ids(trace_events: &[TraceEvent]) -> Vec<TraceEvent>
                 }
                 "OpenADatabaseConnection"
                 | "DeleteADatabase"
+                | "QueueVersionChangeEvents"
                 | "WaitForAllEventsToBeFired"
                 | "WaitForUpgradeTransactionToFinish"
                 | "FinishDeletingADatabase" => {
@@ -1240,6 +1260,7 @@ fn render_indexeddb_trace_event(event: &TraceEvent) -> String {
         "ExecuteRequest" => &[0],
         "OpenADatabaseConnection"
         | "DeleteADatabase"
+        | "QueueVersionChangeEvents"
         | "WaitForAllEventsToBeFired"
         | "WaitForUpgradeTransactionToFinish"
         | "FinishDeletingADatabase"

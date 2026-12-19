@@ -17,10 +17,11 @@ use crate::indexeddb::key::js_value_to_serialized_record;
 use crate::indexeddb::name_list::create_a_sorted_name_list;
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    log_trace, realm_idb_info, send_indexeddb_request, trace_state_id, with_existing_idb_factory,
+    realm_idb_info, send_indexeddb_request, trace_state_id, with_existing_idb_factory,
     with_idb_factory,
 };
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -329,7 +330,12 @@ impl IdbTransaction {
         }
         // Step 2: Run commit a transaction with this.
         let transaction_trace_id = trace_state_id(ec, self.id);
-        log_trace(ec, "IDBTransactionCommit", vec![transaction_trace_id]);
+        log_tla_event(
+            ec,
+            "IndexedDB",
+            "IDBTransactionCommit",
+            vec![transaction_trace_id],
+        );
         self.commit_a_transaction(ec)
     }
 
@@ -388,7 +394,12 @@ impl IdbTransaction {
         }
         // Step 2: Run abort a transaction with this and null.
         let transaction_trace_id = trace_state_id(ec, self.id);
-        log_trace(ec, "IDBTransactionAbort", vec![transaction_trace_id]);
+        log_tla_event(
+            ec,
+            "IndexedDB",
+            "IDBTransactionAbort",
+            vec![transaction_trace_id],
+        );
         self.abort_a_transaction(None, ec)
     }
 
@@ -483,7 +494,12 @@ pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContex
             continue;
         }
         let transaction_trace_id = trace_state_id(ec, transaction.id);
-        log_trace(ec, "CleanupATransaction", vec![transaction_trace_id]);
+        log_tla_event(
+            ec,
+            "IndexedDB",
+            "CleanupATransaction",
+            vec![transaction_trace_id],
+        );
         // Step 2.1: Set transaction’s state to inactive.
         if transaction.state.get() == TransactionState::Active {
             transaction.state.set(TransactionState::Inactive);
@@ -516,8 +532,9 @@ pub(crate) fn automatically_commit_transactions(ec: &mut dyn ExecutionContext<Ty
             && let Ok(info) = realm_idb_info(ec)
         {
             let transaction_trace_id = trace_state_id(ec, transaction.id);
-            log_trace(
+            log_tla_event(
                 ec,
+                "IndexedDB",
                 "AutomaticallyCommitATransaction",
                 vec![transaction_trace_id],
             );
