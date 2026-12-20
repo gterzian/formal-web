@@ -181,8 +181,6 @@ HasUpgradeTransaction(conn) ==
 \*   connection      #transaction-connection
 \*   mode            #transaction-mode
 \*   scope           #transaction-scope, a set of object store names
-\*   requestList     #transaction-request-list, the requests that have not
-\*                   yet had their result delivered
 \*   cleanupPending  whether the transaction has a cleanup event loop
 \*                   (#transaction-cleanup-event-loop). That loop is always
 \*                   the event loop of the transaction's connection
@@ -194,7 +192,7 @@ HasUpgradeTransaction(conn) ==
 \* written, and the error cannot be observed through the modelled events.
 NewIdbTransaction(conn, mode, scope, version, stores, indexes, cleanup) ==
     [state |-> "active", connection |-> conn, mode |-> mode, scope |-> scope,
-     requestList |-> <<>>, cleanupPending |-> cleanup,
+     cleanupPending |-> cleanup,
      oldVersion |-> version, oldStores |-> stores, oldIndexes |-> indexes]
 
 \* https://w3c.github.io/IndexedDB/#dom-idbfactory-open and
@@ -369,11 +367,9 @@ IDBIndexRename(tx, store, oldName, newName) ==
 \* Step 5, "Run these steps in parallel", begins when the message is received.
 AddToRequestList(req, tx) ==
     /\ idbRequests' = [idbRequests EXCEPT ![req] = Pending(tx)]
-    /\ idbTransactions' =
-          [idbTransactions EXCEPT ![tx].requestList = Append(@, req)]
     /\ Send([type |-> "execute_request", id |-> req, transaction |-> tx])
     /\ UNCHANGED << parallelState, idbOpenRequests, idbDatabases,
-                    promises, taskQueues, dispatchingTasks,
+                    idbTransactions, promises, taskQueues, dispatchingTasks,
                     transactionCount >>
 
 \* Step 2: "Assert: transaction's state is active." The guard IsActive(tx)
@@ -432,16 +428,12 @@ AbortIdbTransaction(state, tx) ==
     LET aborted == state.idbTransactions[tx]
         conn == aborted.connection
         env == state.idbDatabases[conn].env
-        pending == Range(aborted.requestList)
         keptTasks == SelectSeq(state.taskQueues[env],
-            LAMBDA task : ~(task.type = "request" /\ task.id \in pending))
-        errorTasks == [i \in 1..Len(aborted.requestList) |->
-            Task("abort_request", aborted.requestList[i], FALSE)]
+            LAMBDA task : ~(task.type = "request"
+                            /\ idbRequests[task.id].transaction = tx))
     IN [state EXCEPT
         !.idbTransactions[tx].state = "finished",
-        !.idbTransactions[tx].requestList = <<>>,
-        !.taskQueues[env] =
-            keptTasks \o errorTasks \o << Task("abort_event", tx, FALSE) >>,
+        !.taskQueues[env] = keptTasks,
         \* Step 3, https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
         \* restores the connection's version and object store set.
         !.idbDatabases[conn] =
@@ -473,13 +465,17 @@ HasPendingCleanup(env) ==
 \* active transaction is deactivated, because the literal step would also turn
 \* a committing or finished transaction into an inactive one.
 CleanupATransaction(tx) ==
+    LET was_active == TransactionState(tx) = "active" IN
     /\ idbTransactions[tx].cleanupPending
     /\ idbTransactions' = [idbTransactions EXCEPT
           ![tx].cleanupPending = FALSE,
           ![tx].state = IF @ = "active" THEN "inactive" ELSE @]
+    /\ IF was_active
+       THEN parallelQueue' = Append(parallelQueue,
+                                    Message("transaction_inactive", tx))
+       ELSE UNCHANGED parallelQueue
     /\ UNCHANGED << parallelState, idbOpenRequests, idbDatabases, idbRequests,
-                    promises, parallelQueue, taskQueues, dispatchingTasks,
-                    transactionCount >>
+                    promises, taskQueues, dispatchingTasks, transactionCount >>
 
 \* The transaction lifecycle, https://w3c.github.io/IndexedDB/#transaction-lifecycle
 \* "The implementation must attempt to commit an inactive transaction when
@@ -489,11 +485,15 @@ CleanupATransaction(tx) ==
 \* enabled whenever that holds. It applies to the upgrade transaction and to
 \* transactions created by IDBDatabase.transaction().
 AutomaticallyCommitATransaction(tx) ==
+    /\ transactions[tx].used
+    /\ ~transactions[tx].committed /\ ~transactions[tx].aborted
     /\ TransactionState(tx) = "inactive"
-    /\ idbTransactions[tx].requestList = <<>>
-    /\ BecomeEventLoopState(CommitATransaction(EventLoopState, tx))
-    /\ UNCHANGED << parallelState, idbOpenRequests, idbRequests,
-                    promises, dispatchingTasks, transactionCount >>
+    /\ transactions[tx].started
+    /\ transactions[tx].inactive
+    /\ transactions[tx].commitRequested
+    /\ transactions[tx].pendingRequests = <<>>
+    /\ transactions[tx].requestList = <<>>
+    /\ UNCHANGED << parallelState, taskQueues, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#dom-idbtransaction-commit
 \* Step 1: "If this's state is not active, then throw an InvalidStateError."
@@ -514,6 +514,7 @@ IDBTransactionCommit(tx) ==
 \* Step 2: "Run abort a transaction with this and null."
 IDBTransactionAbort(tx) ==
     /\ TransactionState(tx) \in {"active", "inactive"}
+    /\ ~transactions[tx].commitRequested
     /\ BecomeEventLoopState(AbortIdbTransactionAndSend(EventLoopState, tx))
     /\ UNCHANGED << parallelState, idbOpenRequests, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
@@ -559,6 +560,8 @@ ScriptStep ==
 \*   pendingRequests  the items of the request list that are not yet
 \*                    processed, in order (#transaction-request-list). The
 \*                    value 0 stands for the build of a new index
+\*   requestList      the requests whose event has not finished (#transaction-request-list)
+\*   inactive         script reported the transaction inactive
 \*   started          the transaction was started (#transaction-start)
 \*   commitRequested  the state is committing, which step 2.2 of "commit a
 \*                    transaction" tests
@@ -570,7 +573,8 @@ ScriptStep ==
 \*   oldVersion, oldStores, oldIndexes   what an abort restores
 NewTransaction(conn, mode, scope) ==
     [used |-> TRUE, connection |-> conn, mode |-> mode, scope |-> scope,
-     pendingRequests |-> <<>>, started |-> FALSE, commitRequested |-> FALSE,
+     pendingRequests |-> <<>>, requestList |-> <<>>, inactive |-> FALSE,
+     started |-> FALSE, commitRequested |-> FALSE,
      changesWritten |-> FALSE, committed |-> FALSE, aborted |-> FALSE,
      oldVersion |-> 0, oldStores |-> {}, oldIndexes |-> {}]
 
@@ -593,10 +597,10 @@ Init ==
     \*   name, version the name and version arguments, version 0 for
     \*                 "undefined"
     \*   step          where the steps have reached: "queued" is before the
-    \*                 describe job starts, "describing" is while that job
-    \*                 reads step 4 and, for an open request, creates a null
-    \*                 db for step 6 while the request waits at the head of the
-    \*                 queue, "awaitingEvents" is "Wait for all of the events
+    \*                 describe job is dispatched, "describing" is while that
+    \*                 job runs, "described" is when its result has been
+    \*                 applied (step 4, and step 6 for an open request),
+    \*                 "awaitingEvents" is "Wait for all of the events
     \*                 to be fired", "awaitingClose" is "Wait until all
     \*                 connections in openConnections are closed",
     \*                 "upgrading" is "Wait for transaction to finish" in
@@ -900,10 +904,42 @@ AddToParallelRequestList(message) ==
                   [used |-> TRUE, transaction |-> tx, processed |-> FALSE,
                    result |-> "none"]]
             /\ transactions' = [transactions EXCEPT
-                  ![tx].pendingRequests = Append(@, req)]
+                  ![tx].pendingRequests = Append(Without(@, req), req),
+                  ![tx].requestList = Append(Without(@, req), req)]
        ELSE UNCHANGED << requests, transactions >>
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
                     taskQueues >>
+
+MaybeAutoCommit(tx, txRecord) ==
+    txRecord.started /\ ~txRecord.commitRequested
+    /\ ~txRecord.committed /\ ~txRecord.aborted
+    /\ TransactionState(tx) = "inactive"
+    /\ txRecord.inactive /\ txRecord.pendingRequests = <<>>
+    /\ txRecord.requestList = <<>>
+
+RequestEventFinished(message) ==
+    LET tx == message.transaction
+        req == message.id
+        updated == [transactions[tx] EXCEPT
+                       !.requestList = Without(@, req), !.inactive = TRUE]
+        next == IF MaybeAutoCommit(tx, updated)
+               THEN [updated EXCEPT !.commitRequested = TRUE]
+               ELSE updated
+    IN
+    /\ transactions' = [transactions EXCEPT ![tx] = next]
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    requests, taskQueues >>
+
+TransactionInactive(message) ==
+    LET tx == message.id
+        updated == [transactions[tx] EXCEPT !.inactive = TRUE]
+        next == IF MaybeAutoCommit(tx, updated)
+               THEN [updated EXCEPT !.commitRequested = TRUE]
+               ELSE updated
+    IN
+    /\ transactions' = [transactions EXCEPT ![tx] = next]
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    requests, taskQueues >>
 
 \* https://w3c.github.io/IndexedDB/#commit-a-transaction
 \* Step 1 ran on the event loop. The state committing is recorded on the
@@ -917,8 +953,17 @@ BeginCommitATransaction(message) ==
 
 \* https://w3c.github.io/IndexedDB/#abort-a-transaction
 AbortATransaction(message) ==
-    /\ BecomeParallelState(AbortParallelTransaction(ParallelChanges, message.id))
-    /\ UNCHANGED << openRequests, connectionQueues, taskQueues >>
+    LET tx == message.id
+        env == EnvironmentOf(tx)
+        abortRequests == transactions[tx].requestList
+        tasks == [i \in 1..Len(abortRequests) |->
+                     Task("abort_request", abortRequests[i], FALSE)]
+                    \o << Task("abort_event", tx, FALSE) >>
+    IN /\ BecomeParallelState(AbortParallelTransaction(ParallelChanges, tx))
+       /\ IF IsLive(tx)
+          THEN taskQueues' = [taskQueues EXCEPT ![env] = @ \o tasks]
+          ELSE UNCHANGED taskQueues
+       /\ UNCHANGED << openRequests, connectionQueues >>
 
 \* https://w3c.github.io/IndexedDB/#commit-a-transaction step 2.5, the
 \* queued task, has set the state to finished and fired complete. The
@@ -994,6 +1039,8 @@ ProcessParallelQueue ==
          [] message.type = "execute_request" -> AddToParallelRequestList(message)
          [] message.type = "commit" -> BeginCommitATransaction(message)
          [] message.type = "abort" -> AbortATransaction(message)
+         [] message.type = "request_event_finished" -> RequestEventFinished(message)
+         [] message.type = "transaction_inactive" -> TransactionInactive(message)
          [] message.type = "transaction_committed" ->
                 RecordTransactionCommitted(message)
          [] message.type = "close" -> SetClosePendingFlag(message)
@@ -1049,26 +1096,33 @@ VersionChangeTaskQueues(targets) ==
 \* and for open step 6, "If db is null, let db be a new database with name
 \* name, version 0 (zero), and with no object stores." synchronously. This
 \* implementation runs that read, and the creation of a new database file,
-\* in an asynchronous describe job: the request enters "describing" at the
-\* head of the queue, and OpenADatabaseConnection or DeleteADatabase starts
-\* only after the job returns. Step 3 therefore lasts through every
-\* asynchronous describe step: while the head is "describing", no other
-\* request in the queue can be processed.
+\* in an asynchronous describe job: DescribeDatabase dispatches the job and
+\* enters "describing" at the head of the queue, CompleteDescribeDatabase
+\* applies its result and enters "described", and OpenADatabaseConnection or
+\* DeleteADatabase starts only after that. Step 3 therefore lasts through
+\* both describe steps: while the head is "describing" or "described", no
+\* other request in the queue can be processed.
 DescribeDatabase(open) ==
+    /\ IsAtHeadOfQueue(open) /\ openRequests[open].step = "queued"
+    /\ openRequests' = [openRequests EXCEPT ![open].step = "describing"]
+    /\ UNCHANGED << connectionQueues, databases, connections, transactions,
+                    requests, taskQueues, parallelQueue, transactionCount >>
+
+CompleteDescribeDatabase(open) ==
     LET dbId == RequestedDatabase(open)
         isOpen == openRequests[open].type = "open"
         absent == ~databases[dbId].exists
     IN
-    /\ IsAtHeadOfQueue(open) /\ openRequests[open].step = "queued"
+    /\ IsAtHeadOfQueue(open) /\ openRequests[open].step = "describing"
     /\ openRequests' = [openRequests EXCEPT
-          ![open].step = "describing",
+          ![open].step = "described",
           ![open].databaseWasNull = isOpen /\ absent]
     /\ IF isOpen /\ absent
        THEN databases' = [databases EXCEPT
                   ![dbId] = [AbsentDatabase EXCEPT !.exists = TRUE]]
        ELSE UNCHANGED databases
     /\ UNCHANGED << connectionQueues, connections, transactions, requests,
-                    taskQueues, parallelQueue >>
+                    taskQueues, parallelQueue, transactionCount >>
 
 \* https://w3c.github.io/IndexedDB/#open-a-database-connection
 \* The steps after the describe job for steps 4 and 6, from step 5 up to the
@@ -1087,7 +1141,7 @@ OpenADatabaseConnection(open) ==
         others == OpenConnectionsTo(dbId) \ {open}
         targets == { conn \in others : ~connections[conn].closePending }
     IN
-    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "open", "describing")
+    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "open", "described")
     \* Step 7: "If db's version is greater than version, return a newly
     \* created VersionError DOMException and abort these steps." The result
     \* is delivered by the task that IDBFactory.open() queues.
@@ -1122,7 +1176,7 @@ DeleteADatabase(open) ==
         others == OpenConnectionsTo(dbId) \ {open}
         targets == { conn \in others : ~connections[conn].closePending }
     IN
-    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "delete", "describing")
+    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "delete", "described")
     \* Step 4: "Let db be the database named name in storageKey, if one
     \* exists. Otherwise, return 0 (zero)."
     /\ IF databases[dbId].exists
@@ -1306,8 +1360,13 @@ CanStart(tx) ==
 \* asynchronously." Script cannot observe the start, so the
 \* transaction is marked as started directly on the parallel side.
 StartATransaction(tx) ==
+    LET updated == [transactions[tx] EXCEPT !.started = TRUE]
+        next == IF MaybeAutoCommit(tx, updated)
+               THEN [updated EXCEPT !.commitRequested = TRUE]
+               ELSE updated
+    IN
     /\ IsLive(tx) /\ ~transactions[tx].started /\ CanStart(tx)
-    /\ transactions' = [transactions EXCEPT ![tx].started = TRUE]
+    /\ transactions' = [transactions EXCEPT ![tx] = next]
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
                     requests, parallelQueue, taskQueues >>
 
@@ -1334,7 +1393,11 @@ ExecuteRequest(tx) ==
          THEN /\ BecomeParallelState(AbortParallelTransaction(ParallelChanges, tx))
               /\ QueueTask(env, Task("transaction_aborted", tx, FALSE))
          ELSE IF req = 0
-         THEN /\ BecomeParallelState(rest)
+         THEN /\ LET updated == rest.transactions[tx]
+                    next == IF MaybeAutoCommit(tx, updated)
+                           THEN [updated EXCEPT !.commitRequested = TRUE]
+                           ELSE updated
+                IN BecomeParallelState([rest EXCEPT !.transactions[tx] = next])
               /\ UNCHANGED taskQueues
          ELSE /\ BecomeParallelState([rest EXCEPT
                     !.requests[req].processed = TRUE,
@@ -1384,6 +1447,7 @@ ParallelStep ==
     /\ \/ /\ ProcessParallelQueue
           /\ UNCHANGED transactionCount
        \/ \E open \in OpenRequestIds : DescribeDatabase(open)
+       \/ \E open \in OpenRequestIds : CompleteDescribeDatabase(open)
        \/ \E open \in OpenRequestIds : UpgradeADatabase(open)
        \/ /\ \/ \E open \in OpenRequestIds :
                   \/ OpenADatabaseConnection(open)
@@ -1507,9 +1571,8 @@ RequestTaskSteps(env, task) ==
     LET req == task.id
         tx == idbRequests[req].transaction
     IN
-    /\ IF req \in Range(idbTransactions[tx].requestList)
+    /\ IF TransactionState(tx) # "finished"
        THEN /\ BecomeEventLoopState([WithoutHead(env) EXCEPT
-                  !.idbTransactions[tx].requestList = Without(@, req),
                   \* Step 6 of "fire a success event" and of "fire an error
                   \* event": "If transaction's state is inactive, then set
                   \* transaction's state to active." No transaction is
@@ -1545,10 +1608,14 @@ FireAnErrorEvent(env, task) == RequestTaskSteps(env, task)
 \* state stays as it is.
 FireAbortErrorAtRequest(env, task) ==
     LET req == task.id IN
-    /\ BecomeEventLoopState(WithoutHead(env))
-    /\ idbRequests' = [idbRequests EXCEPT ![req] =
-          Failed(idbRequests[req].transaction, "AbortError")]
-    /\ DispatchEvent(env, task)
+    /\ IF idbRequests[req].done
+       THEN /\ BecomeEventLoopState(WithoutHead(env))
+            /\ NoDispatch
+            /\ UNCHANGED idbRequests
+       ELSE /\ BecomeEventLoopState(WithoutHead(env))
+            /\ idbRequests' = [idbRequests EXCEPT ![req] =
+                  Failed(idbRequests[req].transaction, "AbortError")]
+            /\ DispatchEvent(env, task)
     /\ UNCHANGED << idbOpenRequests, promises >>
 
 \* The parallel side aborted a transaction: the steps of "abort a
@@ -1643,15 +1710,25 @@ RunNextTask(env) ==
 ReturnFromUpgradeNeededHandler(env, task) ==
     LET tx == task.transaction
         active == TransactionState(tx) = "active"
+                 /\ ~transactions[tx].commitRequested
     IN
     /\ \E threw \in (IF active THEN BOOLEAN ELSE {FALSE}) :
          LET inactive == [EventLoopState EXCEPT
                  !.idbTransactions[tx].state =
-                     IF active THEN "inactive" ELSE @]
-         IN BecomeEventLoopState(
-               IF active /\ threw
-               THEN AbortIdbTransactionAndSend(inactive, tx)
-               ELSE inactive)
+                     IF active THEN "inactive" ELSE @,
+                 !.parallelQueue =
+                     IF active /\ threw THEN parallelQueue
+                     ELSE IF active
+                          THEN Append(parallelQueue,
+                                      Message("transaction_inactive", tx))
+                          ELSE parallelQueue]
+             aborted ==
+                 IF active /\ threw
+                 THEN [AbortIdbTransaction(inactive, tx) EXCEPT
+                          !.parallelQueue =
+                              Append(@, Message("abort", tx))]
+                 ELSE inactive
+         IN BecomeEventLoopState(aborted)
     /\ UNCHANGED << idbOpenRequests, idbRequests, promises >>
 
 \* The handler of versionchange returned, so this event counts as fired for
@@ -1679,17 +1756,22 @@ ReturnFromVersionChangeHandler(env, task) ==
 ReturnFromSuccessHandler(env, task) ==
     LET tx == idbRequests[task.id].transaction
         active == TransactionState(tx) = "active"
+                 /\ ~transactions[tx].commitRequested
     IN
     /\ \E threw \in (IF active THEN BOOLEAN ELSE {FALSE}) :
          LET inactive == [EventLoopState EXCEPT
                  !.idbTransactions[tx].state =
-                     IF active THEN "inactive" ELSE @]
+                     IF active THEN "inactive" ELSE @,
+                 !.parallelQueue =
+                     IF active /\ ~threw
+                     THEN Append(parallelQueue,
+                          [type |-> "request_event_finished", id |-> task.id,
+                           transaction |-> tx])
+                     ELSE parallelQueue]
              after ==
                  IF ~active THEN inactive
                  ELSE IF threw THEN AbortIdbTransactionAndSend(inactive, tx)
-                 ELSE IF idbTransactions[tx].requestList = <<>>
-                      THEN CommitATransaction(inactive, tx)
-                      ELSE inactive
+                 ELSE inactive
          IN BecomeEventLoopState(after)
     /\ UNCHANGED << idbOpenRequests, idbRequests, promises >>
 
@@ -1706,19 +1788,24 @@ ReturnFromSuccessHandler(env, task) ==
 ReturnFromErrorHandler(env, task) ==
     LET tx == idbRequests[task.id].transaction
         active == TransactionState(tx) = "active"
+                 /\ ~transactions[tx].commitRequested
     IN
     /\ \E threw \in (IF active THEN BOOLEAN ELSE {FALSE}),
           prevented \in BOOLEAN :
          LET inactive == [EventLoopState EXCEPT
                  !.idbTransactions[tx].state =
-                     IF active THEN "inactive" ELSE @]
+                     IF active THEN "inactive" ELSE @,
+                 !.parallelQueue =
+                     IF active /\ ~threw /\ prevented
+                     THEN Append(parallelQueue,
+                          [type |-> "request_event_finished", id |-> task.id,
+                           transaction |-> tx])
+                     ELSE parallelQueue]
              after ==
                  IF ~active THEN inactive
                  ELSE IF threw \/ ~prevented
                       THEN AbortIdbTransactionAndSend(inactive, tx)
-                 ELSE IF idbTransactions[tx].requestList = <<>>
-                      THEN CommitATransaction(inactive, tx)
-                      ELSE inactive
+                 ELSE inactive
          IN BecomeEventLoopState(after)
     /\ UNCHANGED << idbOpenRequests, idbRequests, promises >>
 
@@ -1782,7 +1869,6 @@ EventLoopStep ==
     /\ \/ \E env \in Environments :
              RunNextTask(env) \/ ReturnFromHandler(env)
        \/ \E tx \in TransactionIds : CleanupATransaction(tx)
-       \/ \E tx \in TransactionIds : AutomaticallyCommitATransaction(tx)
     /\ UNCHANGED << parallelState, transactionCount >>
 
 Next ==
@@ -1808,6 +1894,7 @@ Fairness ==
     /\ WF_vars(FairParallelStep(ProcessParallelQueue))
     /\ \A open \in OpenRequestIds :
           /\ WF_vars(FairParallelStep(DescribeDatabase(open)))
+          /\ WF_vars(FairParallelStep(CompleteDescribeDatabase(open)))
           /\ WF_vars(FairParallelStep(OpenADatabaseConnection(open)))
           /\ WF_vars(FairParallelStep(WaitForAllEventsToBeFired(open)))
           /\ WF_vars(FairUpgrade(UpgradeADatabase(open)))
@@ -1820,8 +1907,6 @@ Fairness ==
           /\ WF_vars(FairParallelStep(ExecuteRequest(tx)))
           /\ WF_vars(FairParallelStep(WriteOutstandingChanges(tx)))
           /\ WF_vars(CleanupATransaction(tx) /\ UNCHANGED storageKeyOf)
-          /\ WF_vars(AutomaticallyCommitATransaction(tx)
-                      /\ UNCHANGED storageKeyOf)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1841,6 +1926,7 @@ LivenessNext ==
        \/ FairParallelStep(ProcessParallelQueue)
        \/ \E open \in OpenRequestIds :
               \/ FairParallelStep(DescribeDatabase(open))
+              \/ FairParallelStep(CompleteDescribeDatabase(open))
               \/ FairParallelStep(OpenADatabaseConnection(open))
               \/ FairParallelStep(WaitForAllEventsToBeFired(open))
               \/ FairUpgrade(UpgradeADatabase(open))
@@ -1852,8 +1938,7 @@ LivenessNext ==
               \/ FairEventLoopTask(RunNextTask(env))
               \/ FairEventLoopTask(ReturnFromHandler(env))
        \/ \E tx \in TransactionIds :
-              \/ CleanupATransaction(tx) /\ UNCHANGED storageKeyOf
-              \/ AutomaticallyCommitATransaction(tx) /\ UNCHANGED storageKeyOf
+              CleanupATransaction(tx) /\ UNCHANGED storageKeyOf
     /\ UNCHANGED storageKeyOf
 
 LivenessSpec == Init /\ [][LivenessNext]_vars /\ Fairness
@@ -1867,7 +1952,7 @@ TypeOK ==
           /\ databases[dbId].stores \subseteq StoreNames
     /\ \A open \in OpenRequestIds :
           /\ openRequests[open].step \in
-                {"queued", "describing", "awaitingEvents",
+                {"queued", "describing", "described", "awaitingEvents",
                  "awaitingClose", "upgrading", "done"}
           /\ idbOpenRequests[open].error \in
                 {"none", "VersionError", "AbortError"}
@@ -1884,9 +1969,9 @@ DatabasesWellFormed ==
         /\ ~databases[dbId].exists => databases[dbId] = AbsentDatabase
 
 \* A queue holds requests for its own database, and only its head advances.
-\* The head may be in any state, including "describing", while every later
-\* request stays "queued", so no request in the queue is processed while the
-\* head waits on an asynchronous step.
+\* The head may be in any state, including "describing" or "described",
+\* while every later request stays "queued", so no request in the queue is
+\* processed while the head waits on an asynchronous step.
 QueuesWellFormed ==
     \A dbId \in DatabaseIds :
         \A i \in 1..Len(connectionQueues[dbId]) :
@@ -1921,7 +2006,8 @@ LiveTransactionHasCurrentVersion ==
 
 ClosedConnectionHasNoLiveTransaction ==
     \A tx \in TransactionIds :
-        IsLive(tx) => IsOpen(transactions[tx].connection)
+        (IsLive(tx) /\ transactions[tx].mode # "versionchange") =>
+            IsOpen(transactions[tx].connection)
 
 \* Two started transactions with overlapping scopes are both read-only.
 OverlappingStartedTransactionsAreReadOnly ==
@@ -2011,9 +2097,6 @@ HandlerReturns(env) ==
     ReturnFromHandler(env)
         /\ UNCHANGED << storageKeyOf, parallelState, transactionCount >>
 CleanupTaken(tx) == CleanupATransaction(tx) /\ UNCHANGED storageKeyOf
-AutomaticCommitTaken(tx) ==
-    AutomaticallyCommitATransaction(tx) /\ UNCHANGED storageKeyOf
-
 \* Every dispatched event can finish: once the cleanup of the transactions that
 \* the handler created has run, the action that returns from the handler is
 \* enabled. The parallel wait of "Wait for all of the events to be fired"
@@ -2029,7 +2112,7 @@ IsSettled ==
     /\ \A env \in Environments :
           taskQueues[env] = <<>> /\ ~IsDispatching(env)
     /\ \A tx \in TransactionIds :
-          ~ENABLED AutomaticCommitTaken(tx) /\ ~ENABLED CleanupTaken(tx)
+          ~ENABLED CleanupTaken(tx)
 
 \* With nothing in flight, the two sides agree on everything script can see.
 SidesAgreeWhenSettled ==

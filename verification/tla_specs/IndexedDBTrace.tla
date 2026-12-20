@@ -225,6 +225,14 @@ AbortATransactionTrace ==
     /\ CurrentEvent = "AbortATransaction"
     /\ ParallelHandlerTrace({"abort"})
 
+RequestEventFinishedTrace ==
+    /\ CurrentEvent = "RequestEventFinished"
+    /\ ParallelHandlerTrace({"request_event_finished"})
+
+TransactionInactiveTrace ==
+    /\ CurrentEvent = "TransactionInactive"
+    /\ ParallelHandlerTrace({"transaction_inactive"})
+
 RecordTransactionCommittedTrace ==
     /\ CurrentEvent = "RecordTransactionCommitted"
     /\ ParallelHandlerTrace({"transaction_committed"})
@@ -365,6 +373,17 @@ DescribeDatabaseTrace ==
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
 
+CompleteDescribeDatabaseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "CompleteDescribeDatabase"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!CompleteDescribeDatabase(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
 OpenADatabaseConnectionTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "OpenADatabaseConnection"
@@ -457,9 +476,8 @@ AutomaticallyCommitATransactionTrace ==
     /\ Advance
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
-                    transactions, requests, transactionCount >>
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
 
 CleanupATransactionTrace ==
     /\ trace_index \in 1..TraceLength
@@ -616,11 +634,14 @@ Next ==
     \/ AddToParallelRequestListTrace
     \/ BeginCommitATransactionTrace
     \/ AbortATransactionTrace
+    \/ RequestEventFinishedTrace
+    \/ TransactionInactiveTrace
     \/ RecordTransactionCommittedTrace
     \/ SetClosePendingFlagTrace
     \/ RecordDispatchedVersionChangeEventTrace
     \/ SnapshotTheSetOfDatabasesTrace
     \/ DescribeDatabaseTrace
+    \/ CompleteDescribeDatabaseTrace
     \/ OpenADatabaseConnectionTrace
     \/ DeleteADatabaseTrace
     \/ WaitForAllEventsToBeFiredTrace

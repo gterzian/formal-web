@@ -493,6 +493,11 @@ pub enum IndexedDbRequest {
         transaction: u64,
         error: Option<IdbError>,
     },
+    TransactionInactive {
+        reply: IdbReplyTarget,
+        transaction: u64,
+        request: Option<u64>,
+    },
     ForceCloseDatabaseConnection {
         factory: Uuid,
         connection: u64,

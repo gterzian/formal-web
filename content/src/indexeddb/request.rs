@@ -543,7 +543,7 @@ pub(crate) fn asynchronously_execute_request(
         };
         let request_id = request.id;
         // Step 4: Add request to the end of transaction’s request list.
-        transaction.request_list.borrow_mut().push(request_id);
+        // Note: the request list is parallel state; the ExecuteRequest message adds the request to it in net.
         // Step 5: Run these steps in parallel:
         // Note: Steps 5.1-5.6 run in the network process's IndexedDbManager; the queued task of step 5.6 runs in content in handle_request_success/handle_request_error.
         let request_trace_id = trace_state_id(ec, request_id);

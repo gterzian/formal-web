@@ -16,13 +16,12 @@ use crate::indexeddb::events::{
 use crate::indexeddb::factory::IdbScriptObject;
 use crate::indexeddb::key::{convert_key_to_value, serialized_record_to_js_value};
 use crate::indexeddb::realm::{
-    realm_idb_info, send_indexeddb_request, trace_environment_id, trace_state_id, with_idb_factory,
+    realm_idb_info, send_indexeddb_request, trace_environment_id, with_idb_factory,
 };
 use crate::indexeddb::record::IdbRecord;
 use crate::indexeddb::request::{RequestSourceObject, database_value};
 use crate::indexeddb::transaction::{
-    IdbTransaction, TransactionState, automatically_commit_transactions,
-    cleanup_indexed_database_transactions,
+    IdbTransaction, TransactionState, cleanup_indexed_database_transactions,
 };
 use crate::js::Types;
 use crate::js::platform_objects::log_tla_event;
@@ -33,7 +32,6 @@ type JsValue = <Types as JsTypes>::JsValue;
 /// Runs step 5 of <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint> and the automatic commit check of <https://w3c.github.io/IndexedDB/#transaction-lifecycle>.
 pub(crate) fn cleanup_indexed_db_transactions(ec: &mut dyn ExecutionContext<Types>) {
     cleanup_indexed_database_transactions(ec);
-    automatically_commit_transactions(ec);
 }
 
 /// <https://w3c.github.io/IndexedDB/#queue-a-database-task>
@@ -320,12 +318,29 @@ fn handle_upgrade_needed(
         "ReturnFromUpgradeNeededHandler",
         vec![environment],
     );
-    with_idb_factory(ec, |factory, ec| {
-        let Some(transaction) = factory.find_transaction(transaction_id, ec) else {
-            return Ok(());
-        };
-        finish_request_success_handler(&transaction, outcome.threw, true, ec)
+    let transaction = with_idb_factory(ec, |factory, ec| {
+        Ok(factory.find_transaction(transaction_id, ec))
     })?;
+    let Some(transaction) = transaction else {
+        return Ok(());
+    };
+    // Step 10.6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: If transaction’s state is active, then:
+    if transaction.state.get() == TransactionState::Active {
+        // Step 10.6.1 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set transaction’s state to inactive.
+        transaction.state.set(TransactionState::Inactive);
+        // Step 10.6.2 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: If didThrow is true, run abort a transaction with transaction and a newly created "AbortError" DOMException.
+        if outcome.threw {
+            transaction.abort_a_transaction(
+                Some(IdbError::new(
+                    "AbortError",
+                    "an event handler threw an exception",
+                )),
+                ec,
+            )?;
+        } else {
+            transaction.notify_parallel_transaction_inactive(None, ec)?;
+        }
+    }
     Ok(())
 }
 
@@ -490,13 +505,7 @@ fn handle_request_success(
             return Ok(());
         }
         // Step 5.6.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Remove request from transaction’s request list.
-        let list = transaction.request_list.borrow().clone();
-        if list.contains(&request_id) {
-            transaction
-                .request_list
-                .borrow_mut()
-                .retain(|id| *id != request_id);
-        }
+        // Note: the request list is parallel state in net; the message sent after the event finishes removes the request from it.
         // Step 6 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: If transaction’s state is inactive, then set transaction’s state to active.
         // Note: Runs here as part of firing the success event the request’s done flag update precedes.
         if transaction.state.get() == TransactionState::Inactive {
@@ -526,7 +535,7 @@ fn handle_request_success(
         vec![environment],
     );
     if let Some(transaction) = transaction {
-        finish_request_success_handler(&transaction, outcome.threw, false, ec)?;
+        finish_request_success_handler(&transaction, request_id, outcome.threw, ec)?;
     }
     Ok(())
 }
@@ -700,13 +709,12 @@ fn request_result_to_js(
 /// Runs step 8 of <https://w3c.github.io/IndexedDB/#fire-a-success-event> and step 10.6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database> after the event handler returns.
 fn finish_request_success_handler(
     transaction: &IdbTransaction,
+    request_id: u64,
     threw: bool,
-    log_automatic_commit: bool,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     if transaction.state.get() == TransactionState::Active {
         // Step 8.1 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: Set transaction’s state to inactive.
-        // Note: For an upgradeneeded event, these are step 10.6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>.
         transaction.state.set(TransactionState::Inactive);
         // Step 8.2 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: If legacyOutputDidListenersThrowFlag is true, then run abort a transaction with transaction and a newly created "AbortError" DOMException.
         if threw {
@@ -719,26 +727,8 @@ fn finish_request_success_handler(
             );
         }
         // Step 8.3 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: If transaction’s request list is empty, then run commit a transaction with transaction.
-        if transaction.request_list.borrow().is_empty() {
-            if log_automatic_commit {
-                let transaction_trace_id = trace_state_id(ec, transaction.id);
-                log_tla_event(
-                    ec,
-                    "IndexedDB",
-                    "AutomaticallyCommitATransaction",
-                    vec![transaction_trace_id],
-                );
-            }
-            let info = realm_idb_info(ec)?;
-            transaction.state.set(TransactionState::Committing);
-            send_indexeddb_request(
-                ec,
-                IndexedDbRequest::CommitTransaction {
-                    reply: info.reply,
-                    transaction: transaction.id,
-                },
-            )?;
-        }
+        // Note: the request list is parallel state in net, which removes the request and tries to commit when the list is empty.
+        transaction.notify_parallel_transaction_inactive(Some(request_id), ec)?;
     }
     Ok(())
 }
@@ -746,6 +736,7 @@ fn finish_request_success_handler(
 /// Runs step 8 of <https://w3c.github.io/IndexedDB/#fire-an-error-event> after the event handler returns.
 fn finish_request_error_handler(
     transaction: &IdbTransaction,
+    request_id: u64,
     error: IdbError,
     canceled: bool,
     threw: bool,
@@ -769,17 +760,8 @@ fn finish_request_error_handler(
             return transaction.abort_a_transaction(Some(error), ec);
         }
         // Step 8.4 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s request list is empty, then run commit a transaction with transaction.
-        if transaction.request_list.borrow().is_empty() {
-            let info = realm_idb_info(ec)?;
-            transaction.state.set(TransactionState::Committing);
-            return send_indexeddb_request(
-                ec,
-                IndexedDbRequest::CommitTransaction {
-                    reply: info.reply,
-                    transaction: transaction.id,
-                },
-            );
-        }
+        // Note: the request list is parallel state in net, which removes the request and tries to commit when the list is empty.
+        transaction.notify_parallel_transaction_inactive(Some(request_id), ec)?;
     }
     Ok(())
 }
@@ -814,10 +796,7 @@ fn handle_request_error(
             return Ok(());
         }
         // Step 5.6.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Remove request from transaction’s request list.
-        transaction
-            .request_list
-            .borrow_mut()
-            .retain(|id| *id != request_id);
+        // Note: the request list is parallel state in net; the message sent after the event finishes removes the request from it.
         // Step 6 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s state is inactive, then set transaction’s state to active.
         if transaction.state.get() == TransactionState::Inactive {
             transaction.state.set(TransactionState::Active);
@@ -841,7 +820,14 @@ fn handle_request_error(
     )?;
     log_tla_event(ec, "IndexedDB", "ReturnFromErrorHandler", vec![environment]);
     if let Some(transaction) = transaction {
-        finish_request_error_handler(&transaction, error, outcome.canceled, outcome.threw, ec)?;
+        finish_request_error_handler(
+            &transaction,
+            request_id,
+            error,
+            outcome.canceled,
+            outcome.threw,
+            ec,
+        )?;
     }
     Ok(())
 }
@@ -915,7 +901,6 @@ fn handle_transaction_abort_finalize(
     transaction.state.set(TransactionState::Finished);
     // Step 5 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set transaction’s error to error.
     *transaction.error.borrow_mut() = error;
-    transaction.request_list.borrow_mut().clear();
     Ok(())
 }
 
@@ -1022,7 +1007,6 @@ fn handle_transaction_complete(
     }
     // Step 2.5.2 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Set transaction’s state to finished.
     transaction.state.set(TransactionState::Finished);
-    transaction.request_list.borrow_mut().clear();
     // Note: the parallel side marks the transaction committed when step 2.5.2 sets the state to finished, before the event fires, so a complete handler can create a new transaction without the old one still being live there.
     let info = realm_idb_info(ec)?;
     send_indexeddb_request(

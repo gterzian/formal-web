@@ -155,6 +155,9 @@ struct TransactionState {
     /// Whether commit was requested (<https://w3c.github.io/IndexedDB/#commit-a-transaction>).
     commit_requested: bool,
 
+    /// Whether script has reported the transaction inactive.
+    script_inactive: bool,
+
     /// <https://w3c.github.io/IndexedDB/#transaction-state> finished
     finished: bool,
 
@@ -572,6 +575,11 @@ impl IndexedDbManager {
                 transaction,
                 error,
             } => self.abort_a_transaction(reply, transaction, error),
+            IndexedDbRequest::TransactionInactive {
+                reply,
+                transaction,
+                request,
+            } => self.record_transaction_inactive(reply, transaction, request),
             IndexedDbRequest::VersionChangeDispatched {
                 reply,
                 open_request,
@@ -734,6 +742,7 @@ impl IndexedDbManager {
             starting: false,
             started: false,
             commit_requested: false,
+            script_inactive: false,
             finished: false,
             aborted: false,
             finalized_on_content: false,
@@ -816,6 +825,35 @@ impl IndexedDbManager {
             }
         } else {
             self.send_task(&reply, IdbTask::AbortRequest { request });
+        }
+    }
+
+    /// Records script reporting the transaction inactive after an event finishes or cleanup runs.
+    fn record_transaction_inactive(
+        &mut self,
+        reply: IdbReplyTarget,
+        transaction: u64,
+        request: Option<u64>,
+    ) {
+        let id = IdbStateId::new(reply.factory, transaction);
+        if let Some(request) = request {
+            let request_id = IdbStateId::new(reply.factory, request);
+            let label = format!(
+                "request {} in {}",
+                trace_state_id(request_id),
+                trace_state_id(id)
+            );
+            verification::tla_log!(self.tracer, -> "IndexedDB", "RequestEventFinished", label);
+            if let Some(tx) = self.transactions.get_mut(&id) {
+                tx.request_list.retain(|existing| *existing != request_id);
+                tx.script_inactive = true;
+            }
+        } else {
+            let label = trace_state_id(id);
+            verification::tla_log!(self.tracer, -> "IndexedDB", "TransactionInactive", label);
+            if let Some(tx) = self.transactions.get_mut(&id) {
+                tx.script_inactive = true;
+            }
         }
     }
 
@@ -1429,6 +1467,11 @@ impl IndexedDbManager {
                 return;
             }
         };
+        verification::tla_log!(
+            self.tracer, -> "IndexedDB",
+            "CompleteDescribeDatabase",
+            trace_state_id(id)
+        );
         match request.kind {
             OpenKind::Open => self.continue_open_a_database_connection(id, description),
             OpenKind::Delete => self.continue_delete_a_database(id, description),
@@ -1834,14 +1877,7 @@ impl IndexedDbManager {
             );
             return;
         };
-        // Step 1: Let db be connection’s database.
-        // Step 2: Let transaction be a new upgrade transaction with connection used as connection.
-        // Step 3: Set transaction’s scope to connection’s object store set.
-        // Step 4: Set db’s upgrade transaction to transaction.
-        // Step 5: Set transaction’s state to inactive.
-        // Note: The upgrade transaction starts directly on the parallel side.
-        // Step 6: Start transaction.
-        // Note: The BeginUpgrade job in pool.rs opened the existing database file and ran steps 2, 6, 7 and 8 of upgrade a database; step 6 of open a database connection ran in the describe job.
+        // Note: the BeginUpgrade job in pool.rs ran steps 1 to 8 of upgrade a database; step 6 of open a database connection ran in the describe job.
         let transaction_id = id;
         let order = self.next_transaction_order;
         self.next_transaction_order += 1;
@@ -1853,8 +1889,6 @@ impl IndexedDbManager {
             .collect();
         let mut description = old_description.clone();
         description.version = request.target_version;
-        // Step 7: Let old version be db’s version.
-        // Step 8: Set db’s version to version. This change is considered part of the transaction, and so if the transaction is aborted, this change is reverted.
         self.transactions.insert(
             transaction_id,
             TransactionState {
@@ -1867,6 +1901,7 @@ impl IndexedDbManager {
                 starting: false,
                 started: true,
                 commit_requested: false,
+                script_inactive: false,
                 finished: false,
                 aborted: false,
                 finalized_on_content: false,
@@ -2145,11 +2180,48 @@ impl IndexedDbManager {
                 }
                 continue;
             }
-            if tx.commit_requested
-                && !tx.changes_written
-                && tx.pending_requests.is_empty()
-                && self.can_commit(tx, &same_database)
-            {
+            let auto_commit = {
+                let Some(tx) = self.transactions.get(&id) else {
+                    panic!(
+                        "TypeOK: transaction {} disappeared during scheduling",
+                        trace_state_id(id)
+                    );
+                };
+                tx.started
+                    && !tx.aborted
+                    && !tx.finished
+                    && !tx.commit_requested
+                    && !tx.changes_written
+                    && !tx.job_in_flight
+                    && tx.script_inactive
+                    && tx.request_list.is_empty()
+                    && tx.pending_requests.is_empty()
+                    && self.can_commit(tx, &same_database)
+            };
+            if auto_commit {
+                if let Some(tx) = self.transactions.get_mut(&id) {
+                    tx.commit_requested = true;
+                }
+                let label = trace_state_id(id);
+                verification::tla_log!(
+                    self.tracer, -> "IndexedDB",
+                    "AutomaticallyCommitATransaction",
+                    label
+                );
+            }
+            let should_dispatch_commit = {
+                let Some(tx) = self.transactions.get(&id) else {
+                    panic!(
+                        "TypeOK: transaction {} disappeared during scheduling",
+                        trace_state_id(id)
+                    );
+                };
+                tx.commit_requested
+                    && !tx.changes_written
+                    && tx.pending_requests.is_empty()
+                    && self.can_commit(tx, &same_database)
+            };
+            if should_dispatch_commit {
                 self.dispatch_commit(id);
             }
         }

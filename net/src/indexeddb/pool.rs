@@ -552,11 +552,12 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
     }
 }
 
-/// Runs the SQLite side of steps 2, 6, 7 and 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database> on the existing database file.
+/// Runs steps 1 to 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database> on the database pool.
 fn begin_upgrade(
     path: &std::path::Path,
     target_version: u64,
 ) -> Result<(Connection, IdbDatabaseDescription), IdbError> {
+    // Step 1 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Let db be connection’s database.
     let connection = match sqlite::open_connection(path) {
         Ok(connection) => connection,
         Err(error) => {
@@ -565,6 +566,9 @@ fn begin_upgrade(
         }
     };
     // Step 2 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Let transaction be a new upgrade transaction with connection used as connection.
+    // Step 3 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set transaction’s scope to connection’s object store set.
+    // Step 4 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set db’s upgrade transaction to transaction.
+    // Step 5 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set transaction’s state to inactive.
     // Step 6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Start transaction.
     // Step 7 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Let old version be db’s version.
     // Step 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set db’s version to version. This change is considered part of the transaction, and so if the transaction is aborted, this change is reverted.

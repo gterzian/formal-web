@@ -69,10 +69,6 @@ pub(crate) struct IdbTransaction {
     #[ignore_trace]
     pub(crate) state: Rc<Cell<TransactionState>>,
 
-    /// <https://w3c.github.io/IndexedDB/#transaction-request-list>
-    #[ignore_trace]
-    pub(crate) request_list: Rc<RefCell<Vec<u64>>>,
-
     /// Whether this transaction still has a cleanup event loop (<https://w3c.github.io/IndexedDB/#transaction-cleanup-event-loop>).
     #[ignore_trace]
     pub(crate) cleanup_pending: Rc<Cell<bool>>,
@@ -118,7 +114,6 @@ impl IdbTransaction {
             mode,
             scope: Rc::new(RefCell::new(scope)),
             state: Rc::new(Cell::new(state)),
-            request_list: Rc::new(RefCell::new(Vec::new())),
             cleanup_pending: Rc::new(Cell::new(cleanup_pending)),
             durability,
             error: Rc::new(RefCell::new(None)),
@@ -455,7 +450,6 @@ impl IdbTransaction {
         // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
         // Step 7: Queue a database task to run these steps:
         // Note: The network process queues the step 6 and 7 database tasks when it aborts the transaction; content handles the resulting tasks in handle_abort_request and handle_transaction_aborted.
-        self.request_list.borrow_mut().clear();
         let info = realm_idb_info(ec)?;
         send_indexeddb_request(
             ec,
@@ -501,53 +495,36 @@ pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContex
             vec![transaction_trace_id],
         );
         // Step 2.1: Set transaction’s state to inactive.
-        if transaction.state.get() == TransactionState::Active {
+        let was_active = transaction.state.get() == TransactionState::Active;
+        if was_active {
             transaction.state.set(TransactionState::Inactive);
         }
         // Step 2.2: Clear transaction’s cleanup event loop.
         transaction.cleanup_pending.set(false);
+        if was_active && let Err(error) = transaction.notify_parallel_transaction_inactive(None, ec)
+        {
+            ec.report_exception(error);
+        }
     }
     // Step 3: Return true.
     true
 }
 
-/// Attempts to commit each transaction that satisfies the automatic commit condition of <https://w3c.github.io/IndexedDB/#transaction-lifecycle>.
-pub(crate) fn automatically_commit_transactions(ec: &mut dyn ExecutionContext<Types>) {
-    let transactions =
-        match with_existing_idb_factory(ec, |factory, ec| Ok(factory.all_transactions(ec))) {
-            Ok(Some(transactions)) => transactions,
-            Ok(None) | Err(_) => return,
-        };
-    for transaction in transactions {
-        // The implementation must attempt to commit an inactive transaction when all requests placed against the transaction have completed and their returned results handled, no new requests have been placed against the transaction, and the transaction has not been aborted
-        if transaction.state.get() == TransactionState::Inactive
-            && transaction.request_list.borrow().is_empty()
-            && !transaction.cleanup_pending.get()
-            && matches!(
-                transaction.mode,
-                IdbTransactionMode::Versionchange
-                    | IdbTransactionMode::Readwrite
-                    | IdbTransactionMode::Readonly
-            )
-            && let Ok(info) = realm_idb_info(ec)
-        {
-            let transaction_trace_id = trace_state_id(ec, transaction.id);
-            log_tla_event(
-                ec,
-                "IndexedDB",
-                "AutomaticallyCommitATransaction",
-                vec![transaction_trace_id],
-            );
-            transaction.state.set(TransactionState::Committing);
-            if let Err(error) = send_indexeddb_request(
-                ec,
-                IndexedDbRequest::CommitTransaction {
-                    reply: info.reply,
-                    transaction: transaction.id,
-                },
-            ) {
-                ec.report_exception(error);
-            }
-        }
+impl IdbTransaction {
+    /// Tells the parallel side that the transaction is inactive and, when an event finished, that its request left the request list.
+    pub(crate) fn notify_parallel_transaction_inactive(
+        &self,
+        request: Option<u64>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let info = realm_idb_info(ec)?;
+        send_indexeddb_request(
+            ec,
+            IndexedDbRequest::TransactionInactive {
+                reply: info.reply,
+                transaction: self.id,
+                request,
+            },
+        )
     }
 }

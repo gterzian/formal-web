@@ -1199,6 +1199,7 @@ fn translate_indexeddb_trace_ids(trace_events: &[TraceEvent]) -> Vec<TraceEvent>
                     map_indexeddb_trace_arg(&mut args, 0, &mut request_ids, &mut next_request)
                 }
                 "DescribeDatabase"
+                | "CompleteDescribeDatabase"
                 | "OpenADatabaseConnection"
                 | "DeleteADatabase"
                 | "WaitForAllEventsToBeFired"
@@ -1259,6 +1260,7 @@ fn render_indexeddb_trace_event(event: &TraceEvent) -> String {
         "AsynchronouslyExecuteRequestAgain" => &[0],
         "ExecuteRequest" => &[0],
         "DescribeDatabase"
+        | "CompleteDescribeDatabase"
         | "OpenADatabaseConnection"
         | "DeleteADatabase"
         | "WaitForAllEventsToBeFired"
