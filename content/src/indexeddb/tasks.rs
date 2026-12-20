@@ -1023,6 +1023,15 @@ fn handle_transaction_complete(
     // Step 2.5.2 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Set transaction’s state to finished.
     transaction.state.set(TransactionState::Finished);
     transaction.request_list.borrow_mut().clear();
+    // Note: the parallel side marks the transaction committed when step 2.5.2 sets the state to finished, before the event fires, so a complete handler can create a new transaction without the old one still being live there.
+    let info = realm_idb_info(ec)?;
+    send_indexeddb_request(
+        ec,
+        IndexedDbRequest::TransactionCommitted {
+            reply: info.reply,
+            transaction: transaction_id,
+        },
+    )?;
     let parents = with_idb_factory(ec, |factory, ec| {
         Ok(event_parents_for_transaction(factory, &transaction, ec))
     })?;
@@ -1053,14 +1062,6 @@ fn handle_transaction_complete(
         "ReturnFromCompleteHandler",
         vec![environment],
     );
-    let info = realm_idb_info(ec)?;
-    send_indexeddb_request(
-        ec,
-        IndexedDbRequest::TransactionCommitted {
-            reply: info.reply,
-            transaction: transaction_id,
-        },
-    )?;
     Ok(())
 }
 

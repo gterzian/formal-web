@@ -403,14 +403,11 @@ WaitForAllEventsToBeFiredTrace ==
 UpgradeADatabaseTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "UpgradeADatabase"
-    /\ Len(CurrentArgs) \in {1, 2}
+    /\ Len(CurrentArgs) = 2
     /\ LET open == EventArg(1)
-           hasCode == Len(CurrentArgs) = 2
        IN
        /\ Base!UpgradeADatabase(open)
-       /\ IF hasCode
-          THEN tx_alias' = tx_alias \cup {<<EventArg(2), transactionCount'>>}
-          ELSE tx_alias' = tx_alias
+       /\ tx_alias' = tx_alias \cup {<<EventArg(2), transactionCount'>>}
        /\ Advance
        /\ UNCHANGED storageKeyOf
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,

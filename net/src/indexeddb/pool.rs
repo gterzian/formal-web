@@ -15,11 +15,15 @@ use super::sqlite;
 
 /// One blocking SQLite job dispatched to a worker thread.
 pub(crate) enum DatabaseJob {
-    /// Reads the database description for step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
+    /// Reads the database description for step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>, and creates the database for step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> when an open request finds none.
     DescribeDatabase {
         open_request: IdbStateId,
 
         path: PathBuf,
+
+        name: IdbName,
+
+        create_if_absent: bool,
     },
 
     /// Lists the databases in storageKey for steps 4.1-4.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>.
@@ -40,13 +44,11 @@ pub(crate) enum DatabaseJob {
         path: PathBuf,
     },
 
-    /// Creates the database when needed (step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>) and starts the upgrade transaction (steps 2, 6, 7, 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>).
+    /// Opens the existing database and starts the upgrade transaction (steps 2, 6, 7, 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>).
     BeginUpgrade {
         open_request: IdbStateId,
 
         path: PathBuf,
-
-        name: IdbName,
 
         target_version: u64,
     },
@@ -319,11 +321,29 @@ fn panic_completion(job: &DatabaseJob) -> JobCompletion {
 
 fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
     match job {
-        DatabaseJob::DescribeDatabase { open_request, path } => {
+        DatabaseJob::DescribeDatabase {
+            open_request,
+            path,
+            name,
+            create_if_absent,
+        } => {
             // Step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Let db be the database named name in storageKey, or null otherwise.
             // Step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
+            // Step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If db is null, let db be a new database with name name, version 0 (zero), and with no object stores. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
             let result = sqlite::describe_database_file(&path)
-                .map_err(|error| IdbError::new("UnknownError", &error));
+                .and_then(|description| match description {
+                    Some(description) => Ok(Some(description)),
+                    None if create_if_absent => {
+                        sqlite::create_database_file(&path, &name)?;
+                        // The description stays null: db was null in step 4, and `db` now exists with version 0 and no object stores for the later upgrade.
+                        Ok(None)
+                    }
+                    None => Ok(None),
+                })
+                .map_err(|error| {
+                    log::error!("failed to describe or create IndexedDB database: {error}");
+                    IdbError::new("UnknownError", &error)
+                });
             JobCompletion::DatabaseDescribed {
                 open_request,
                 result,
@@ -359,10 +379,9 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
         DatabaseJob::BeginUpgrade {
             open_request,
             path,
-            name,
             target_version,
         } => {
-            let result = begin_upgrade(&path, &name, target_version)
+            let result = begin_upgrade(&path, target_version)
                 .map(|(connection, description)| (Box::new(connection), description));
             JobCompletion::UpgradeStarted {
                 open_request,
@@ -533,31 +552,15 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
     }
 }
 
-/// Runs the SQLite side of step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and steps 2, 6, 7 and 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>.
+/// Runs the SQLite side of steps 2, 6, 7 and 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database> on the existing database file.
 fn begin_upgrade(
     path: &std::path::Path,
-    name: &IdbName,
     target_version: u64,
 ) -> Result<(Connection, IdbDatabaseDescription), IdbError> {
-    let created = !path.exists();
-    // Step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If db is null, let db be a new database with name name, version 0 (zero), and with no object stores. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
-    // Note: the database file is created when the upgrade job begins; describe_database_file returned null for the absent database.
-    if created {
-        sqlite::create_database_file(path, name).map_err(|error| {
-            log::error!("failed to create IndexedDB database: {error}");
-            IdbError::new("UnknownError", &error)
-        })?;
-    }
-    let cleanup = |path: &std::path::Path| {
-        if created && let Err(error) = sqlite::delete_database_file(path) {
-            log::error!("failed to clean up created IndexedDB database: {error}");
-        }
-    };
     let connection = match sqlite::open_connection(path) {
         Ok(connection) => connection,
         Err(error) => {
             log::error!("failed to open IndexedDB database: {error}");
-            cleanup(path);
             return Err(IdbError::new("UnknownError", &error));
         }
     };
@@ -571,7 +574,6 @@ fn begin_upgrade(
         Err(error) => {
             log::error!("failed to read IndexedDB database: {error}");
             drop(connection);
-            cleanup(path);
             return Err(IdbError::new("UnknownError", &error));
         }
     };
@@ -582,13 +584,11 @@ fn begin_upgrade(
     ) {
         log::error!("failed to begin upgrade transaction: {error}");
         drop(connection);
-        cleanup(path);
         return Err(IdbError::new("UnknownError", &error));
     }
     if let Err(error) = sqlite::set_database_version(&connection, target_version) {
         log::error!("failed to set upgrade version: {error}");
         drop(connection);
-        cleanup(path);
         return Err(IdbError::new("UnknownError", &error));
     }
     Ok((connection, old_description))

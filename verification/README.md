@@ -182,8 +182,9 @@ read/write transaction followed by two empty read-only transactions (whose
 upgrade (which must fail the open request with `AbortError`), and runs two
 `about:srcdoc` environments that open a shared database.  `IndexedDB.tla`'s
 `WriteOutstandingChanges` requires `CanCommit(tx)`, so an event where a later
-transaction commits before an earlier live transaction on the same database
-has finished fails trace validation.  Content traces the
+transaction commits before an earlier live overlapping transaction on the same
+database has finished fails trace validation; disjoint-scope transactions
+complete independently.  Content traces the
 script calls and the task and handler-return actions, recording each
 environment by its document id; net traces the parallel steps and message
 processing. Script-call events, task-dispatch events, handler-return events
@@ -208,8 +209,10 @@ processes do not collide; the trace consumer then renumbers each kind's code
 ids into the model's id universes in trace order, and carries `tx_alias`, the
 set of `<<code id, model id>>` pairs populated when the model's
 `UpgradeADatabase` or `IDBDatabaseTransaction` action creates a transaction.
-Content sends `TransactionCommitted` after dispatching a transaction's complete
-event, so net records the commit and then runs `WaitForUpgradeTransactionToFinish`.
+Content sends `TransactionCommitted` when step 2.5.2 sets a transaction's state to
+finished and before firing its `complete` event, so net records the commit and
+runs `WaitForUpgradeTransactionToFinish` before a `complete` handler's new
+transaction can reach the parallel side.
 The trace consumer also accepts the `IDBFactoryDatabases`, `IDBDatabaseClose`,
 `IDBObjectStoreDeleteIndex`, `IDBTransactionAbort`,
 `AsynchronouslyExecuteRequestAgain`, `FinishDeletingADatabase`,

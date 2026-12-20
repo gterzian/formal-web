@@ -594,7 +594,8 @@ Init ==
     \*                 "undefined"
     \*   step          where the steps have reached: "queued" is before the
     \*                 describe job starts, "describing" is while that job
-    \*                 reads step 4 while the request waits at the head of the
+    \*                 reads step 4 and, for an open request, creates a null
+    \*                 db for step 6 while the request waits at the head of the
     \*                 queue, "awaitingEvents" is "Wait for all of the events
     \*                 to be fired", "awaitingClose" is "Wait until all
     \*                 connections in openConnections are closed",
@@ -604,13 +605,14 @@ Init ==
     \*   awaitingEventsFrom  the connections whose versionchange task has not
     \*                 yet been dispatched
     \*   upgradeTransaction  the transaction that "upgrade a database" made
+    \*   databaseWasNull  step 4 found no database, so step 5 treats db as null
     \*   processed     the open request's processed flag
     \*                 (#request-processed-flag)
     /\ openRequests = [open \in OpenRequestIds |->
           [used |-> FALSE, type |-> "open", env |-> AnyEnvironment,
            name |-> AnyName, version |-> 0, step |-> "done",
            awaitingEventsFrom |-> {}, upgradeTransaction |-> 0,
-           processed |-> FALSE]]
+           databaseWasNull |-> FALSE, processed |-> FALSE]]
 
     \* A connection queue, https://w3c.github.io/IndexedDB/#connection-queues
     \* holds the open requests for one storage key and name.
@@ -815,7 +817,8 @@ AddToConnectionQueue(message) ==
           [used |-> TRUE, type |-> message.type, env |-> message.env,
            name |-> message.name, version |-> message.version,
            step |-> "queued", awaitingEventsFrom |-> {},
-           upgradeTransaction |-> 0, processed |-> FALSE]]
+           upgradeTransaction |-> 0, databaseWasNull |-> FALSE,
+           processed |-> FALSE]]
     /\ connectionQueues' = [connectionQueues EXCEPT
           ![<<storageKeyOf[message.env], message.name>>] = Append(@, open)]
     /\ UNCHANGED << databases, connections, transactions, requests,
@@ -1043,40 +1046,48 @@ VersionChangeTaskQueues(targets) ==
 \* standard then runs step 4, "Let db be the database named name in
 \* storageKey, or null otherwise." (delete step 4: "Let db be the database
 \* named name in storageKey, if one exists. Otherwise, return 0 (zero)."),
-\* synchronously. This implementation runs that read in an asynchronous
-\* describe job: the request enters "describing" at the head of the queue,
-\* and OpenADatabaseConnection or DeleteADatabase starts only after the job
-\* returns. Step 3 therefore lasts through every asynchronous describe step:
-\* while the head is "describing", no other request in the queue can be
-\* processed.
+\* and for open step 6, "If db is null, let db be a new database with name
+\* name, version 0 (zero), and with no object stores." synchronously. This
+\* implementation runs that read, and the creation of a new database file,
+\* in an asynchronous describe job: the request enters "describing" at the
+\* head of the queue, and OpenADatabaseConnection or DeleteADatabase starts
+\* only after the job returns. Step 3 therefore lasts through every
+\* asynchronous describe step: while the head is "describing", no other
+\* request in the queue can be processed.
 DescribeDatabase(open) ==
+    LET dbId == RequestedDatabase(open)
+        isOpen == openRequests[open].type = "open"
+        absent == ~databases[dbId].exists
+    IN
     /\ IsAtHeadOfQueue(open) /\ openRequests[open].step = "queued"
-    /\ openRequests' = [openRequests EXCEPT ![open].step = "describing"]
-    /\ UNCHANGED << connectionQueues, databases, connections, transactions,
-                    requests, taskQueues, parallelQueue >>
+    /\ openRequests' = [openRequests EXCEPT
+          ![open].step = "describing",
+          ![open].databaseWasNull = isOpen /\ absent]
+    /\ IF isOpen /\ absent
+       THEN databases' = [databases EXCEPT
+                  ![dbId] = [AbsentDatabase EXCEPT !.exists = TRUE]]
+       ELSE UNCHANGED databases
+    /\ UNCHANGED << connectionQueues, connections, transactions, requests,
+                    taskQueues, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#open-a-database-connection
-\* The steps after the describe job for step 4, up to the wait of step 10.3.
-\* The steps that follow are WaitForAllEventsToBeFired, UpgradeADatabase and
-\* WaitForUpgradeTransactionToFinish.
+\* The steps after the describe job for steps 4 and 6, from step 5 up to the
+\* wait of step 10.3. The steps that follow are WaitForAllEventsToBeFired,
+\* UpgradeADatabase and WaitForUpgradeTransactionToFinish.
 OpenADatabaseConnection(open) ==
     LET dbId == RequestedDatabase(open)
         env == openRequests[open].env
-        \* Step 4: "Let db be the database named name in storageKey, or null
-        \* otherwise." Step 6: "If db is null, let db be a new database with
-        \* name name, version 0 (zero), and with no object stores."
-        database == IF databases[dbId].exists THEN databases[dbId]
-                    ELSE [AbsentDatabase EXCEPT !.exists = TRUE]
+        database == databases[dbId]
         \* Step 5: "If version is undefined, let version be 1 if db is null,
         \* or db's version otherwise."
         version ==
             IF openRequests[open].version # 0 THEN openRequests[open].version
-            ELSE IF databases[dbId].exists THEN database.version ELSE 1
+            ELSE IF openRequests[open].databaseWasNull THEN 1
+            ELSE database.version
         others == OpenConnectionsTo(dbId) \ {open}
         targets == { conn \in others : ~connections[conn].closePending }
     IN
     /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "open", "describing")
-    /\ databases' = [databases EXCEPT ![dbId] = database]
     \* Step 7: "If db's version is greater than version, return a newly
     \* created VersionError DOMException and abort these steps." The result
     \* is delivered by the task that IDBFactory.open() queues.
@@ -1102,7 +1113,7 @@ OpenADatabaseConnection(open) ==
                \* Step 11: "Return connection."
                ELSE SetProcessedFlagAndQueueTask(open,
                         SuccessTask(open, Description(version, database)))
-    /\ UNCHANGED << transactions, requests, parallelQueue >>
+    /\ UNCHANGED << databases, transactions, requests, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#delete-a-database
 \* Steps 4 to 6 and the wait of step 7.
@@ -1146,77 +1157,77 @@ WaitForAllEventsToBeFired(open) ==
 \* "Wait until all connections in openConnections are closed." followed by
 \* step 10.6, "Run upgrade a database using connection, version and request",
 \* https://w3c.github.io/IndexedDB/#upgrade-a-database
-\* A connection closed by the user agent during the wait gets an error: step
-\* 10.7, "If connection was closed, return a newly created AbortError
-\* DOMException and abort these steps."
+\* The upgrade transaction starts even when the connection is already closed;
+\* step 10.7 is checked by WaitForUpgradeTransactionToFinish after the wait of
+\* step 11 of upgrade a database.
 UpgradeADatabase(open) ==
     LET dbId == RequestedDatabase(open)
         env == openRequests[open].env
         old == databases[dbId]
         version == connections[open].version
+        tx == transactionCount + 1
     IN
     /\ IsAtStep(open, "open", "awaitingClose")
     /\ OtherConnections(open) = {}
-    /\ IF connections[open].closePending
-       THEN /\ SetProcessedFlagAndQueueTask(open,
-                   OpenErrorTask(open, "AbortError"))
-            /\ UNCHANGED << databases, transactions, transactionCount >>
-       ELSE LET tx == transactionCount + 1 IN
-            /\ tx \in TransactionIds
-            /\ transactionCount' = tx
-            \* Steps 2, 3 and 6: "Let transaction be a new upgrade
-            \* transaction with connection used as connection." "Set
-            \* transaction's scope to connection's object store set."
-            \* "Start transaction." Step 5 sets the state to inactive. The script
-            \* object is created later, by the task of step 10, in the state of step
-            \* 10.4.
-            /\ transactions' = [transactions EXCEPT ![tx] =
-                  [NewTransaction(open, "versionchange", old.stores)
-                      EXCEPT !.started = TRUE, !.oldVersion = old.version,
-                             !.oldStores = old.stores,
-                             !.oldIndexes = old.indexes]]
-            \* Step 4: "Set db's upgrade transaction to transaction." Step 8:
-            \* "Set db's version to version. This change is considered part
-            \* of the transaction, and so if the transaction is aborted,
-            \* this change is reverted."
-            /\ databases' = [databases EXCEPT
-                  ![dbId].version = version, ![dbId].upgradeTransaction = tx]
-            \* Step 9: "Set request's processed flag to true."
-            /\ openRequests' = [openRequests EXCEPT
-                  ![open].step = "upgrading",
-                  ![open].upgradeTransaction = tx,
-                  ![open].processed = TRUE]
-            \* Step 10: "Queue a database task to run these steps:" see
-            \* FireUpgradeNeededEvent.
-            /\ QueueTask(env,
-                  [type |-> "upgradeneeded", id |-> open, succeeded |-> TRUE,
-                   transaction |-> tx, oldVersion |-> old.version,
-                   connection |-> Description(version, old)])
-            /\ UNCHANGED connectionQueues
-    /\ UNCHANGED << connections, requests, parallelQueue >>
+    /\ tx \in TransactionIds
+    /\ transactionCount' = tx
+    \* Steps 2, 3 and 6: "Let transaction be a new upgrade
+    \* transaction with connection used as connection." "Set
+    \* transaction's scope to connection's object store set."
+    \* "Start transaction." Step 5 sets the state to inactive. The script
+    \* object is created later, by the task of step 10, in the state of step
+    \* 10.4.
+    /\ transactions' = [transactions EXCEPT ![tx] =
+          [NewTransaction(open, "versionchange", old.stores)
+              EXCEPT !.started = TRUE, !.oldVersion = old.version,
+                     !.oldStores = old.stores,
+                     !.oldIndexes = old.indexes]]
+    \* Step 4: "Set db's upgrade transaction to transaction." Step 8:
+    \* "Set db's version to version. This change is considered part
+    \* of the transaction, and so if the transaction is aborted,
+    \* this change is reverted."
+    /\ databases' = [databases EXCEPT
+          ![dbId].version = version, ![dbId].upgradeTransaction = tx]
+    \* Step 9: "Set request's processed flag to true."
+    /\ openRequests' = [openRequests EXCEPT
+          ![open].step = "upgrading",
+          ![open].upgradeTransaction = tx,
+          ![open].processed = TRUE]
+    \* Step 10: "Queue a database task to run these steps:" see
+    \* FireUpgradeNeededEvent.
+    /\ QueueTask(env,
+          [type |-> "upgradeneeded", id |-> open, succeeded |-> TRUE,
+           transaction |-> tx, oldVersion |-> old.version,
+           connection |-> Description(version, old)])
+    /\ UNCHANGED << connectionQueues, connections, requests, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#upgrade-a-database step 11: "Wait for
 \* transaction to finish." The wait ends when the transaction is finished,
-\* that is committed or aborted. Then step 10.8 of "open a database
-\* connection" applies: "If request's error is set, run the steps to close a
-\* database connection with connection, return a newly created AbortError
-\* DOMException and abort these steps." Whether the
-\* transaction aborted is tested instead, because that error is never set by
-\* the abort algorithms.
+\* that is committed or aborted. Then step 10.7 of "open a database
+\* connection" applies: "If connection was closed, return a newly created
+\* AbortError DOMException and abort these steps." Then step 10.8 applies:
+\* "If request's error is set, run the steps to close a database connection
+\* with connection, return a newly created AbortError DOMException and abort
+\* these steps." Whether the transaction aborted is tested instead of the
+\* request error, because that error is never set by the abort algorithms.
 \* Step 11 of "open a database connection": "Return connection."
 WaitForUpgradeTransactionToFinish(open) ==
     LET tx == openRequests[open].upgradeTransaction
         dbId == RequestedDatabase(open)
     IN
     /\ openRequests[open].step = "upgrading" /\ IsFinished(tx)
-    /\ IF transactions[tx].aborted \/ connections[open].closePending
-       THEN /\ connections' =
-                  [connections EXCEPT ![open].closePending = TRUE]
-            /\ SetProcessedFlagAndQueueTask(open,
+    /\ IF connections[open].closePending
+       THEN /\ SetProcessedFlagAndQueueTask(open,
                    OpenErrorTask(open, "AbortError"))
-       ELSE /\ SetProcessedFlagAndQueueTask(open, SuccessTask(open,
-                  Description(connections[open].version, databases[dbId])))
             /\ UNCHANGED connections
+       ELSE /\ IF transactions[tx].aborted
+               THEN /\ connections' =
+                          [connections EXCEPT ![open].closePending = TRUE]
+                    /\ SetProcessedFlagAndQueueTask(open,
+                           OpenErrorTask(open, "AbortError"))
+               ELSE /\ SetProcessedFlagAndQueueTask(open, SuccessTask(open,
+                          Description(connections[open].version, databases[dbId])))
+                    /\ UNCHANGED connections
     /\ UNCHANGED << databases, transactions, requests, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#delete-a-database
@@ -1339,13 +1350,20 @@ ExecuteRequest(tx) ==
 \* occurs while writing the changes to the database, then run abort a
 \* transaction ... and terminate these steps." Step 2.5: "Queue a database
 \* task to run these steps", which FireCompleteEvent runs.
-\* Commits on one database finish in creation order: no later transaction
-\* writes its changes while an earlier transaction on it is live.
+\* Overlapping commits on one database finish in creation order: no later
+\* transaction writes its changes while an earlier transaction with an
+\* overlapping scope is live. Disjoint-scope transactions complete
+\* independently.
 CanCommit(tx) ==
     /\ \A earlier \in TransactionIds :
         ( /\ earlier < tx /\ IsLive(earlier)
           /\ DatabaseOf(transactions[earlier].connection)
-                = DatabaseOf(transactions[tx].connection) )
+                = DatabaseOf(transactions[tx].connection)
+          /\ \/ \E store \in StoreNames :
+                    store \in transactions[earlier].scope
+                    /\ store \in transactions[tx].scope
+             \/ transactions[earlier].mode = "versionchange"
+             \/ transactions[tx].mode = "versionchange" )
         => FALSE
 
 WriteOutstandingChanges(tx) ==
@@ -1545,12 +1563,16 @@ AbortTransactionSteps(env, task) ==
 \*         connection's associated database's upgrade transaction to null."
 \*   2.5.2 "Set transaction's state to finished."
 \*   2.5.3 "Fire an event named complete at transaction."
-\* The parallel side is told by message that the transaction committed.
+\* Step 2.5.2 sets the state to finished and tells the parallel side the
+\* transaction committed before the complete event fires, so a complete
+\* handler may create a transaction while the old one is no longer live.
 \* Step 2.5.4 is taken in ReturnFromCompleteHandler.
 FireCompleteEvent(env, task) ==
     LET tx == task.id IN
     /\ BecomeEventLoopState([WithoutHead(env) EXCEPT
-          !.idbTransactions[tx].state = "finished"])
+          !.idbTransactions[tx].state = "finished",
+          !.parallelQueue =
+              Append(@, Message("transaction_committed", tx))])
     /\ DispatchEvent(env, task)
     /\ UNCHANGED << idbOpenRequests, idbRequests, promises >>
 
@@ -1634,6 +1656,10 @@ ReturnFromUpgradeNeededHandler(env, task) ==
 
 \* The handler of versionchange returned, so this event counts as fired for
 \* step 10.3 of "open a database connection".
+\* This operator is used only inside ReturnFromHandler, whose IsDispatching
+\* guard and dispatchingTasks' = [dispatchingTasks EXCEPT ![env] = Idle]
+\* clear the dispatch in the same action, so the same event cannot return
+\* twice; another return needs a later RunNextTask dispatch.
 ReturnFromVersionChangeHandler(env, task) ==
     /\ BecomeEventLoopState(
           [EventLoopState EXCEPT !.parallelQueue =
@@ -1701,8 +1727,7 @@ ReturnFromErrorHandler(env, task) ==
 \* associated with transaction and set request's transaction to null."
 ReturnFromCompleteHandler(env, task) ==
     LET tx == task.id IN
-    /\ BecomeEventLoopState([EventLoopState EXCEPT
-          !.parallelQueue = Append(@, Message("transaction_committed", tx))])
+    /\ BecomeEventLoopState(EventLoopState)
     /\ idbOpenRequests' = [open \in OpenRequestIds |->
           IF idbOpenRequests[open].transaction = tx
           THEN [idbOpenRequests[open] EXCEPT !.transaction = 0]
@@ -1749,6 +1774,8 @@ ReturnFromHandler(env) ==
        \/ /\ task.type \notin {"upgradeneeded", "versionchange", "request",
                                "complete_event", "abort_event"}
           /\ ReturnFromOtherHandler(env, task)
+    \* Clearing the dispatched task disables every ReturnFrom*Handler branch
+    \* until RunNextTask dispatches another task on this event loop.
     /\ dispatchingTasks' = [dispatchingTasks EXCEPT ![env] = Idle]
 
 EventLoopStep ==

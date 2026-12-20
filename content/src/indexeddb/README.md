@@ -34,10 +34,11 @@ success/error task.  Storage keys come from `content/src/storage/`.
   `dom/dispatch.rs`), and that checkpoint runs cleanup Indexed Database
   transactions (HTML "perform a microtask checkpoint" step 5), so handler
   microtasks still see the transaction active and transactions created by a
-  handler are deactivated before the next listener runs.  When a transaction's
-  complete event has been dispatched, content sends `TransactionCommitted` to
-  net so the parallel side marks it committed and can release the next
-  connection-queue request.
+  handler are deactivated before the next listener runs.  Content sends
+  `TransactionCommitted` after step 2.5.2 sets the transaction's state to
+  finished and before firing the `complete` event, so the parallel side sees
+  the old transaction as finished while a `complete` handler can create a new
+  transaction on the same connection.
 - Names are `IdbName` (UTF-16 code units), never Rust `String`: DOMString
   conversion is lossy for lone surrogates, which the standard treats as
   distinct names.
