@@ -526,8 +526,9 @@ embedder finds them by default.
 Formal-web supports three testing interfaces. See `automation/README.md`
 for detailed documentation.
 
-Frame latency benchmarking and its CodSpeed workflow are documented in
-`webview/README.md` ("Frame latency benchmark").
+Benchmarking and its CodSpeed workflows are documented in `webview/README.md`
+("Frame latency benchmark") and `tests/wpt_runner/README.md` ("CodSpeed
+benchmark").
 
 # Naming Conventions
 

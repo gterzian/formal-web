@@ -8110,6 +8110,7 @@ name = "wpt_runner"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "codspeed",
  "env_logger",
  "libc",
  "log",

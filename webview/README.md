@@ -42,11 +42,10 @@ frame re-renders no root layer. Frames over the display budget, missed
 refreshes, and deadline compositions are printed after each run and asserted
 only when `FORMAL_WEB_BENCH_STRICT_TIMING` is set, for dedicated hardware.
 p50/p95/p99/max latencies are printed too. `FORMAL_WEB_BENCH_MAX_MISSED_PERCENT`
-and `FORMAL_WEB_BENCH_MAX_P99_MS` set failure thresholds for shared runners;
-the workflow uses 50% and 100 ms, so a hosted runner's scheduling spikes pass
-and only a stall (most refreshes missed, or a p99 past several display
-periods) fails. p99 and max are also published as separate CodSpeed
-benchmarks, because the walltime instrument only uploads timings.
+and `FORMAL_WEB_BENCH_MAX_P99_MS` set optional failure thresholds for dedicated
+runners. p99 and max are also published as separate CodSpeed benchmarks,
+because the walltime instrument only uploads timings. The CodSpeed workflow
+leaves the timing thresholds unset: the run succeeds once all frames complete.
 Build the helper executables in release mode first, then run the benchmark;
 `cargo bench` does not rebuild them.
 
@@ -60,4 +59,4 @@ The CodSpeed walltime path compiles the benchmark with its patched Criterion
 runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
 Only the `run` command starts the engine and its helper processes.  The
 `frame-latency` job in `.github/workflows/codspeed.yml` runs both on every
-push to `main` and every pull request.
+push to `main` and every pull request, without timing gates.
