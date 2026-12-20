@@ -31,23 +31,6 @@ The WPT runner is also re-executable directly after the initial build:
 target/release/formal-web-wpt dom/nodes/Element-hasAttribute.html
 ```
 
-## CodSpeed benchmark
-
-`benches/wpt_run.rs` runs the default WPT selection through
-`target/release/formal-web-wpt` once and reports the elapsed time to CodSpeed.
-Build the runner, embedder, and helper processes first; the benchmark launches
-them from `target/release`. It succeeds once the runner reaches its summary
-line, so reported WPT failures do not gate the benchmark.
-
-```bash
-cargo build --release -p content -p graphics -p net -p embedder -p wpt_runner
-cargo bench -p wpt_runner --bench wpt_run
-```
-
-The `wpt` job in `.github/workflows/codspeed.yml` builds and runs it with
-`cargo codspeed build/run -m walltime -p wpt_runner --bench wpt_run` on every
-push to `main` and every pull request.
-
 ## Architecture
 
 `wpt_runner::run` loads the selection (`tests/wpt/include.ini`) and the

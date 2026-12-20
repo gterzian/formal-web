@@ -43,20 +43,13 @@ refreshes, and deadline compositions are printed after each run and asserted
 only when `FORMAL_WEB_BENCH_STRICT_TIMING` is set, for dedicated hardware.
 p50/p95/p99/max latencies are printed too. `FORMAL_WEB_BENCH_MAX_MISSED_PERCENT`
 and `FORMAL_WEB_BENCH_MAX_P99_MS` set optional failure thresholds for dedicated
-runners. p99 and max are also published as separate CodSpeed benchmarks,
-because the walltime instrument only uploads timings. The CodSpeed workflow
-leaves the timing thresholds unset: the run succeeds once all frames complete.
-Build the helper executables in release mode first, then run the benchmark;
-`cargo bench` does not rebuild them.
+runners. Build the helper executables in release mode first, then run the
+benchmark; `cargo bench` does not rebuild them.
 
 ```bash
 cargo build --release -p content -p graphics -p net
 cargo bench -p webview --bench frame_latency
 ```
 
-The CodSpeed walltime path compiles the benchmark with its patched Criterion
-(`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
-runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
-Only the `run` command starts the engine and its helper processes.  The
-`frame-latency` job in `.github/workflows/codspeed.yml` runs both on every
-push to `main` and every pull request, without timing gates.
+The `frame-latency` job in `.github/workflows/ci.yml` runs the benchmark on
+every push to `main` and every pull request.

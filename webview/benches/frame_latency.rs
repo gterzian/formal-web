@@ -5,8 +5,6 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError, channel, syn
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use codspeed::walltime_results::WalltimeBenchmark;
-use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 use log::{error, warn};
 use webview::{
     ColorScheme, CompositionKind, Embedder, EmbedderConfig, EmbedderSchemeRequest, LayerFrame,
@@ -26,7 +24,6 @@ const STRICT_TIMING_ENV: &str = "FORMAL_WEB_BENCH_STRICT_TIMING";
 const MAX_MISSED_PERCENT_ENV: &str = "FORMAL_WEB_BENCH_MAX_MISSED_PERCENT";
 /// CI fails when the p99 frame latency exceeds this many milliseconds.
 const MAX_P99_MS_ENV: &str = "FORMAL_WEB_BENCH_MAX_P99_MS";
-const METRIC_NAME: &str = "frame_needed/60_frame_animation";
 
 struct Frame {
     received_at: Instant,
@@ -534,7 +531,7 @@ fn warm_up(provider: &WebviewProvider, events: &Receiver<Event>) -> (WebviewId, 
     (id, pacer)
 }
 
-fn frame_latency(criterion: &mut Criterion) {
+fn main() {
     let page = must(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("benches/frame_latency.html")
@@ -570,72 +567,53 @@ fn frame_latency(criterion: &mut Criterion) {
     let mut unrendered_frames = 0_u64;
     let mut stale_frames = 0_u64;
     let mut worst = Duration::ZERO;
-    let mut group = criterion.benchmark_group("frame_needed");
-    group
-        .sampling_mode(SamplingMode::Flat)
-        // The page is warmed before Criterion starts, and Criterion rejects a
-        // zero warm-up time; this keeps its warm-up to one paced iteration.
-        .warm_up_time(Duration::from_millis(1))
-        .sample_size(10)
-        .measurement_time(Duration::from_secs(10))
-        .throughput(Throughput::Elements(u64::from(FRAMES)));
-    group.bench_function("60_frame_animation", |bencher| {
-        bencher.iter_custom(|iterations| {
-            let mut total = Duration::ZERO;
-            for _ in 0..iterations * u64::from(FRAMES) {
-                let tick = pacer.next_tick(TIMEOUT);
-                let start = Instant::now();
-                must(
-                    provider.frame_needed(id, Some(tick.deadline)),
-                    "frame_needed",
-                );
-                let (frame, stale_before) = next_cycle_frame(&events, start);
-                stale_frames += stale_before;
-                if frame.kind != CompositionKind::ContentUpdate {
-                    deadline_frames += 1;
-                    println!("[bench] deadline composition at sample {}", samples.len());
-                    let late = wait_for_content_update(&events);
-                    pacer.drain_stale(late.received_at);
-                    missed_ticks += pacer.take_missed();
-                    stale_frames += drain_frames(&events);
-                    pacer.resync();
-                    missed_ticks += pacer.take_missed();
-                    continue;
-                }
-                let latency = frame.received_at.duration_since(start);
-                if !frame.animating {
-                    static_frames += 1;
-                }
-                if !frame
-                    .layers
-                    .iter()
-                    .any(|layer| layer.topology.parent.is_none() && layer.frame.is_some())
-                {
-                    unrendered_frames += 1;
-                }
-                worst = worst.max(latency);
-                if latency > budget {
-                    println!(
-                        "[bench] over budget at sample {}: {latency:?}",
-                        samples.len()
-                    );
-                    over_budget += 1;
-                }
-                samples.push(latency);
-                total += latency;
-                pacer.drain_stale(frame.received_at);
-                missed_ticks += pacer.take_missed();
-                stale_frames += drain_frames(&events);
-            }
-            total
-        })
-    });
-    group.finish();
+    for _ in 0..FRAMES {
+        let tick = pacer.next_tick(TIMEOUT);
+        let start = Instant::now();
+        must(
+            provider.frame_needed(id, Some(tick.deadline)),
+            "frame_needed",
+        );
+        let (frame, stale_before) = next_cycle_frame(&events, start);
+        stale_frames += stale_before;
+        if frame.kind != CompositionKind::ContentUpdate {
+            deadline_frames += 1;
+            println!("[bench] deadline composition at sample {}", samples.len());
+            let late = wait_for_content_update(&events);
+            pacer.drain_stale(late.received_at);
+            missed_ticks += pacer.take_missed();
+            stale_frames += drain_frames(&events);
+            pacer.resync();
+            missed_ticks += pacer.take_missed();
+            continue;
+        }
+        let latency = frame.received_at.duration_since(start);
+        if !frame.animating {
+            static_frames += 1;
+        }
+        if !frame
+            .layers
+            .iter()
+            .any(|layer| layer.topology.parent.is_none() && layer.frame.is_some())
+        {
+            unrendered_frames += 1;
+        }
+        worst = worst.max(latency);
+        if latency > budget {
+            println!(
+                "[bench] over budget at sample {}: {latency:?}",
+                samples.len()
+            );
+            over_budget += 1;
+        }
+        samples.push(latency);
+        pacer.drain_stale(frame.received_at);
+        missed_ticks += pacer.take_missed();
+        stale_frames += drain_frames(&events);
+    }
     assert!(!samples.is_empty(), "the benchmark measured no frames");
     let total_frames = samples.len() as u64;
     let distribution = report_distribution(samples);
-    emit_latency_metric(&format!("{METRIC_NAME}/p99"), distribution.p99);
-    emit_latency_metric(&format!("{METRIC_NAME}/max"), distribution.max);
     println!(
         "frames over budget: {over_budget}, missed display ticks: {missed_ticks}, deadline compositions: {deadline_frames}, stale compositions: {stale_frames}, static frames: {static_frames}, unrendered frames: {unrendered_frames}, worst frame: {worst:?}, strict timing: {strict_timing}"
     );
@@ -709,19 +687,6 @@ fn report_distribution(mut samples: Vec<Duration>) -> Distribution {
     distribution
 }
 
-/// CodSpeed's walltime UI only shows benchmark timings, so publish the tail
-/// latencies as their own benchmarks next to the summed latency benchmark.
-fn emit_latency_metric(name: &str, value: Duration) {
-    WalltimeBenchmark::collect_raw_walltime_results(
-        "criterion",
-        name.to_owned(),
-        name.to_owned(),
-        vec![1],
-        vec![value.as_nanos()],
-        None,
-    );
-}
-
 fn optional_env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().map(|value| {
         value
@@ -737,6 +702,3 @@ fn optional_env_f64(name: &str) -> Option<f64> {
             .unwrap_or_else(|error| panic!("{name} must be a number: {error}"))
     })
 }
-
-criterion_group!(benches, frame_latency);
-criterion_main!(benches);
