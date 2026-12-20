@@ -592,14 +592,15 @@ Init ==
     \*                 the storageKey argument of the algorithms
     \*   name, version the name and version arguments, version 0 for
     \*                 "undefined"
-    \*   step          where the steps have reached: "queued" is "Wait until
-    \*                 all previous requests in queue have been processed",
-    \*                 "queueingEvents" follows step 9 before the versionchange
-    \*                 tasks are queued, "awaitingEvents" is "Wait for all of the events to be
-    \*                 fired", "awaitingClose" is "Wait until all connections
-    \*                 in openConnections are closed", "upgrading" is "Wait
-    \*                 for transaction to finish" in "upgrade a database",
-    \*                 and "done" follows the open request's processed flag
+    \*   step          where the steps have reached: "queued" is before the
+    \*                 describe job starts, "describing" is while that job
+    \*                 reads step 4 while the request waits at the head of the
+    \*                 queue, "awaitingEvents" is "Wait for all of the events
+    \*                 to be fired", "awaitingClose" is "Wait until all
+    \*                 connections in openConnections are closed",
+    \*                 "upgrading" is "Wait for transaction to finish" in
+    \*                 "upgrade a database", and "done" follows the open
+    \*                 request's processed flag
     \*   awaitingEventsFrom  the connections whose versionchange task has not
     \*                 yet been dispatched
     \*   upgradeTransaction  the transaction that "upgrade a database" made
@@ -1026,31 +1027,37 @@ SuccessTask(open, description) ==
 \* database": "For each entry of openConnections that does not have its close
 \* pending flag set to true, queue a database task to fire a version change
 \* event named versionchange at entry". The tasks are queued on the event
-\* loop of each connection.
-QueueVersionChangeEvents(open) ==
-    LET dbId == RequestedDatabase(open)
-        others == OpenConnectionsTo(dbId) \ {open}
-        targets == { conn \in others : ~connections[conn].closePending }
-        TargetsIn(env) ==
+\* loop of each connection by the same action that handles the rest of the
+\* synchronous continuation.
+VersionChangeTaskQueues(targets) ==
+    LET TargetsIn(env) ==
             Ascending({ conn \in targets : connections[conn].env = env })
-        VersionChanges(env) ==
-            [i \in 1..Len(TargetsIn(env)) |->
-                Task("versionchange", TargetsIn(env)[i], TRUE)]
-    IN
-    /\ IsAtHeadOfQueue(open)
-    /\ openRequests[open].step = "queueingEvents"
-    /\ openRequests' = [openRequests EXCEPT
-          ![open].step = "awaitingEvents",
-          ![open].awaitingEventsFrom = targets]
-    /\ taskQueues' = [env \in Environments |->
-          taskQueues[env] \o VersionChanges(env)]
+    IN [env \in Environments |->
+          taskQueues[env] \o
+              [i \in 1..Len(TargetsIn(env)) |->
+                  Task("versionchange", TargetsIn(env)[i], TRUE)]]
+
+\* https://w3c.github.io/IndexedDB/#open-a-database-connection step 3 and
+\* https://w3c.github.io/IndexedDB/#delete-a-database step 3.
+\* "Wait until all previous requests in queue have been processed." The
+\* standard then runs step 4, "Let db be the database named name in
+\* storageKey, or null otherwise." (delete step 4: "Let db be the database
+\* named name in storageKey, if one exists. Otherwise, return 0 (zero)."),
+\* synchronously. This implementation runs that read in an asynchronous
+\* describe job: the request enters "describing" at the head of the queue,
+\* and OpenADatabaseConnection or DeleteADatabase starts only after the job
+\* returns. Step 3 therefore lasts through every asynchronous describe step:
+\* while the head is "describing", no other request in the queue can be
+\* processed.
+DescribeDatabase(open) ==
+    /\ IsAtHeadOfQueue(open) /\ openRequests[open].step = "queued"
+    /\ openRequests' = [openRequests EXCEPT ![open].step = "describing"]
     /\ UNCHANGED << connectionQueues, databases, connections, transactions,
-                    requests, parallelQueue >>
+                    requests, taskQueues, parallelQueue >>
 
 \* https://w3c.github.io/IndexedDB/#open-a-database-connection
-\* The steps after step 3, "Wait until all previous requests in queue have
-\* been processed", up to the wait of step 10.3. The steps that follow are
-\* WaitForAllEventsToBeFired, UpgradeADatabase and
+\* The steps after the describe job for step 4, up to the wait of step 10.3.
+\* The steps that follow are WaitForAllEventsToBeFired, UpgradeADatabase and
 \* WaitForUpgradeTransactionToFinish.
 OpenADatabaseConnection(open) ==
     LET dbId == RequestedDatabase(open)
@@ -1065,8 +1072,10 @@ OpenADatabaseConnection(open) ==
         version ==
             IF openRequests[open].version # 0 THEN openRequests[open].version
             ELSE IF databases[dbId].exists THEN database.version ELSE 1
+        others == OpenConnectionsTo(dbId) \ {open}
+        targets == { conn \in others : ~connections[conn].closePending }
     IN
-    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "open", "queued")
+    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "open", "describing")
     /\ databases' = [databases EXCEPT ![dbId] = database]
     \* Step 7: "If db's version is greater than version, return a newly
     \* created VersionError DOMException and abort these steps." The result
@@ -1086,8 +1095,10 @@ OpenADatabaseConnection(open) ==
             \* versionchange events are queued (10.1 and 10.2), then the wait begins.
             /\ IF database.version < version
                THEN /\ openRequests' = [openRequests EXCEPT
-                          ![open].step = "queueingEvents"]
-                    /\ UNCHANGED << connectionQueues, taskQueues >>
+                          ![open].step = "awaitingEvents",
+                          ![open].awaitingEventsFrom = targets]
+                    /\ taskQueues' = VersionChangeTaskQueues(targets)
+                    /\ UNCHANGED connectionQueues
                \* Step 11: "Return connection."
                ELSE SetProcessedFlagAndQueueTask(open,
                         SuccessTask(open, Description(version, database)))
@@ -1096,14 +1107,19 @@ OpenADatabaseConnection(open) ==
 \* https://w3c.github.io/IndexedDB/#delete-a-database
 \* Steps 4 to 6 and the wait of step 7.
 DeleteADatabase(open) ==
-    LET dbId == RequestedDatabase(open) IN
-    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "delete", "queued")
+    LET dbId == RequestedDatabase(open)
+        others == OpenConnectionsTo(dbId) \ {open}
+        targets == { conn \in others : ~connections[conn].closePending }
+    IN
+    /\ IsAtHeadOfQueue(open) /\ IsAtStep(open, "delete", "describing")
     \* Step 4: "Let db be the database named name in storageKey, if one
     \* exists. Otherwise, return 0 (zero)."
     /\ IF databases[dbId].exists
        THEN /\ openRequests' = [openRequests EXCEPT
-                  ![open].step = "queueingEvents"]
-            /\ UNCHANGED << connectionQueues, taskQueues >>
+                  ![open].step = "awaitingEvents",
+                  ![open].awaitingEventsFrom = targets]
+            /\ taskQueues' = VersionChangeTaskQueues(targets)
+            /\ UNCHANGED connectionQueues
        ELSE SetProcessedFlagAndQueueTask(open, Task("delete_success", open, TRUE))
     /\ UNCHANGED << databases, connections, transactions, requests,
                     parallelQueue >>
@@ -1349,10 +1365,10 @@ WriteOutstandingChanges(tx) ==
 ParallelStep ==
     /\ \/ /\ ProcessParallelQueue
           /\ UNCHANGED transactionCount
+       \/ \E open \in OpenRequestIds : DescribeDatabase(open)
        \/ \E open \in OpenRequestIds : UpgradeADatabase(open)
        \/ /\ \/ \E open \in OpenRequestIds :
                   \/ OpenADatabaseConnection(open)
-                  \/ QueueVersionChangeEvents(open)
                   \/ WaitForAllEventsToBeFired(open)
                   \/ WaitForUpgradeTransactionToFinish(open)
                   \/ DeleteADatabase(open) \/ FinishDeletingADatabase(open)
@@ -1764,8 +1780,8 @@ FairUpgrade(action) ==
 Fairness ==
     /\ WF_vars(FairParallelStep(ProcessParallelQueue))
     /\ \A open \in OpenRequestIds :
+          /\ WF_vars(FairParallelStep(DescribeDatabase(open)))
           /\ WF_vars(FairParallelStep(OpenADatabaseConnection(open)))
-          /\ WF_vars(FairParallelStep(QueueVersionChangeEvents(open)))
           /\ WF_vars(FairParallelStep(WaitForAllEventsToBeFired(open)))
           /\ WF_vars(FairUpgrade(UpgradeADatabase(open)))
           /\ WF_vars(FairParallelStep(WaitForUpgradeTransactionToFinish(open)))
@@ -1797,8 +1813,8 @@ LivenessNext ==
               IDBTransactionCommit(tx) \/ IDBTransactionAbort(tx)
        \/ FairParallelStep(ProcessParallelQueue)
        \/ \E open \in OpenRequestIds :
+              \/ FairParallelStep(DescribeDatabase(open))
               \/ FairParallelStep(OpenADatabaseConnection(open))
-              \/ FairParallelStep(QueueVersionChangeEvents(open))
               \/ FairParallelStep(WaitForAllEventsToBeFired(open))
               \/ FairUpgrade(UpgradeADatabase(open))
               \/ FairParallelStep(WaitForUpgradeTransactionToFinish(open))
@@ -1824,8 +1840,8 @@ TypeOK ==
           /\ databases[dbId].stores \subseteq StoreNames
     /\ \A open \in OpenRequestIds :
           /\ openRequests[open].step \in
-                {"queued", "queueingEvents", "awaitingEvents", "awaitingClose",
-                 "upgrading", "done"}
+                {"queued", "describing", "awaitingEvents",
+                 "awaitingClose", "upgrading", "done"}
           /\ idbOpenRequests[open].error \in
                 {"none", "VersionError", "AbortError"}
     /\ \A tx \in TransactionIds : TransactionState(tx) \in
@@ -1841,6 +1857,9 @@ DatabasesWellFormed ==
         /\ ~databases[dbId].exists => databases[dbId] = AbsentDatabase
 
 \* A queue holds requests for its own database, and only its head advances.
+\* The head may be in any state, including "describing", while every later
+\* request stays "queued", so no request in the queue is processed while the
+\* head waits on an asynchronous step.
 QueuesWellFormed ==
     \A dbId \in DatabaseIds :
         \A i \in 1..Len(connectionQueues[dbId]) :

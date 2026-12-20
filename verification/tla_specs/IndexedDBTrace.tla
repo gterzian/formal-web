@@ -354,6 +354,17 @@ ReturnFromOtherHandlerTrace ==
                       {"open_success", "open_error", "delete_success", "blocked",
                        "abort_request", "close_event", "settle_promise"})
 
+DescribeDatabaseTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DescribeDatabase"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!DescribeDatabase(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
 OpenADatabaseConnectionTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "OpenADatabaseConnection"
@@ -371,17 +382,6 @@ DeleteADatabaseTrace ==
     /\ CurrentEvent = "DeleteADatabase"
     /\ Len(CurrentArgs) = 1
     /\ Base!DeleteADatabase(EventArg(1))
-    /\ Advance
-    /\ UNCHANGED tx_alias
-    /\ UNCHANGED storageKeyOf
-    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
-                    promises, dispatchingTasks, transactionCount >>
-
-QueueVersionChangeEventsTrace ==
-    /\ trace_index \in 1..TraceLength
-    /\ CurrentEvent = "QueueVersionChangeEvents"
-    /\ Len(CurrentArgs) = 1
-    /\ Base!QueueVersionChangeEvents(EventArg(1))
     /\ Advance
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
@@ -623,9 +623,9 @@ Next ==
     \/ SetClosePendingFlagTrace
     \/ RecordDispatchedVersionChangeEventTrace
     \/ SnapshotTheSetOfDatabasesTrace
+    \/ DescribeDatabaseTrace
     \/ OpenADatabaseConnectionTrace
     \/ DeleteADatabaseTrace
-    \/ QueueVersionChangeEventsTrace
     \/ WaitForAllEventsToBeFiredTrace
     \/ UpgradeADatabaseTrace
     \/ WaitForUpgradeTransactionToFinishTrace

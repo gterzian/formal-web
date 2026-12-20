@@ -1198,9 +1198,9 @@ fn translate_indexeddb_trace_ids(trace_events: &[TraceEvent]) -> Vec<TraceEvent>
                 "AsynchronouslyExecuteRequestAgain" => {
                     map_indexeddb_trace_arg(&mut args, 0, &mut request_ids, &mut next_request)
                 }
-                "OpenADatabaseConnection"
+                "DescribeDatabase"
+                | "OpenADatabaseConnection"
                 | "DeleteADatabase"
-                | "QueueVersionChangeEvents"
                 | "WaitForAllEventsToBeFired"
                 | "WaitForUpgradeTransactionToFinish"
                 | "FinishDeletingADatabase" => {
@@ -1258,9 +1258,9 @@ fn render_indexeddb_trace_event(event: &TraceEvent) -> String {
         "AsynchronouslyExecuteRequest" => &[0, 1],
         "AsynchronouslyExecuteRequestAgain" => &[0],
         "ExecuteRequest" => &[0],
-        "OpenADatabaseConnection"
+        "DescribeDatabase"
+        | "OpenADatabaseConnection"
         | "DeleteADatabase"
-        | "QueueVersionChangeEvents"
         | "WaitForAllEventsToBeFired"
         | "WaitForUpgradeTransactionToFinish"
         | "FinishDeletingADatabase"
