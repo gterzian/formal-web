@@ -19,7 +19,7 @@ use verification::TLATracer;
 
 use super::operations::{CursorState, OperationOutcome, SchemaChange};
 use super::pool::{DatabaseJob, DbThreadPool, JobCompletion};
-use super::storage as store;
+use super::sqlite;
 
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
 
@@ -365,8 +365,9 @@ impl IndexedDbManager {
         self.tracer = tracer;
     }
 
+    /// Returns the SQLite file path for the database named name in storageKey.
     fn database_path(&self, storage_key: &str, name: &IdbName) -> PathBuf {
-        store::database_path(&self.root, storage_key, name)
+        sqlite::database_path(&self.root, storage_key, name)
     }
 
     fn send_task(&self, reply: &IdbReplyTarget, task: IdbTask) {
@@ -415,13 +416,9 @@ impl IndexedDbManager {
                 connection,
             } => {
                 self.force_close_a_database_connection(IdbStateId::new(factory, connection));
-                self.drive();
-                return;
             }
             IndexedDbRequest::ForceCloseEventLoop { env } => {
                 self.force_close_event_loop_connections(env);
-                self.drive();
-                return;
             }
             IndexedDbRequest::Open {
                 env,
@@ -588,6 +585,7 @@ impl IndexedDbManager {
             ),
         }
         self.drive();
+        self.assert_parallel_state_invariants();
     }
 
     /// Adds an open or delete request to its connection queue (steps 1 and 2 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and <https://w3c.github.io/IndexedDB/#delete-a-database>).
@@ -631,7 +629,7 @@ impl IndexedDbManager {
         // Step 2: Add request to queue.
         self.add_to_connection_queue(id, request);
         // Step 3: Wait until all previous requests in queue have been processed.
-        // Note: advance_connection_queues starts the describe job when the request reaches the head; continue_open_a_database_connection runs steps 4-11.
+        // Note: advance_connection_queues starts the describe job at the head of the queue (dispatch_describe_database runs step 4); continue_open_a_database_connection runs steps 5-11.
     }
 
     /// <https://w3c.github.io/IndexedDB/#delete-a-database>
@@ -662,9 +660,10 @@ impl IndexedDbManager {
         // Step 2: Add request to queue.
         self.add_to_connection_queue(id, request);
         // Step 3: Wait until all previous requests in queue have been processed.
-        // Note: advance_connection_queues starts the describe job when the request reaches the head; continue_delete_a_database runs steps 4-12.
+        // Note: advance_connection_queues starts the describe job at the head of the queue (dispatch_describe_database runs step 4); continue_delete_a_database runs step 4’s result and steps 5-12.
     }
 
+    /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>
     fn snapshot_the_set_of_databases(
         &mut self,
         reply: IdbReplyTarget,
@@ -676,6 +675,9 @@ impl IndexedDbManager {
             trace_state_id(IdbStateId::new(reply.factory, promise))
         );
         verification::tla_log!(self.tracer, -> "IndexedDB", "SnapshotTheSetOfDatabases", label);
+        // Step 4: Run these steps in parallel:
+        // Step 4.1: Let databases be the set of databases in storageKey. If this cannot be determined for any reason, then queue a database task to reject p with an appropriate error (e.g. an "UnknownError" DOMException) and terminate these steps.
+        // Note: sqlite::list_databases reads the database directory for step 4.1 and filters version 0 for step 4.3.1; handle_settle_databases runs steps 4.3.2-4.4.
         self.pool.submit(DatabaseJob::ListDatabases {
             reply,
             promise,
@@ -684,6 +686,7 @@ impl IndexedDbManager {
         });
     }
 
+    /// Sets the close pending flag of step 1 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>.
     fn set_close_pending_flag(&mut self, reply: IdbReplyTarget, connection: u64) {
         let id = IdbStateId::new(reply.factory, connection);
         let label = format!("close {}", trace_state_id(id));
@@ -693,6 +696,7 @@ impl IndexedDbManager {
         }
     }
 
+    /// Creates the parallel transaction construct of step 7 of <https://w3c.github.io/IndexedDB/#dom-idbdatabase-transaction>.
     fn create_transaction(
         &mut self,
         reply: IdbReplyTarget,
@@ -742,6 +746,7 @@ impl IndexedDbManager {
         self.transactions.insert(transaction_id, state);
     }
 
+    /// Records the request in the parallel request list for step 5 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request> after content sends the ExecuteRequest message.
     fn add_to_parallel_request_list(
         &mut self,
         reply: IdbReplyTarget,
@@ -809,6 +814,7 @@ impl IndexedDbManager {
         }
     }
 
+    /// Records the commit request that begins step 2 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>.
     fn begin_commit_a_transaction(&mut self, reply: IdbReplyTarget, transaction: u64) {
         let id = IdbStateId::new(reply.factory, transaction);
         let label = format!("commit {}", trace_state_id(id));
@@ -820,6 +826,7 @@ impl IndexedDbManager {
         }
     }
 
+    /// Releases the transaction after content dispatches the complete event of step 2.5 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>.
     fn record_transaction_committed(&mut self, reply: IdbReplyTarget, transaction: u64) {
         let id = IdbStateId::new(reply.factory, transaction);
         let label = format!("transaction_committed {}", trace_state_id(id));
@@ -827,6 +834,7 @@ impl IndexedDbManager {
         self.complete_transaction_committed_message(id);
     }
 
+    /// Runs the parallel side of <https://w3c.github.io/IndexedDB/#abort-a-transaction> after content sends the abort message.
     fn abort_a_transaction(
         &mut self,
         reply: IdbReplyTarget,
@@ -842,6 +850,7 @@ impl IndexedDbManager {
         self.request_abort(id, error);
     }
 
+    /// Records one fired versionchange event for step 10.3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and step 7 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
     fn record_dispatched_version_change_event(
         &mut self,
         reply: IdbReplyTarget,
@@ -862,6 +871,7 @@ impl IndexedDbManager {
         }
     }
 
+    /// Queues one schema change of the upgrade transaction methods for SQLite.
     fn update_parallel_store_and_index_sets(
         &mut self,
         transaction: IdbStateId,
@@ -931,8 +941,10 @@ impl IndexedDbManager {
             } => self.complete_transaction_aborted(transaction, description, error),
         }
         self.drive();
+        self.assert_parallel_state_invariants();
     }
 
+    /// Applies the start constraints of <https://w3c.github.io/IndexedDB/#transaction-scheduling> for one transaction.
     fn can_start(&self, transaction: &TransactionState, same_database: &[IdbStateId]) -> bool {
         // Note: SQLite admits one writer per database, so a read-write or versionchange transaction also waits while another writer on the same database is starting or started; the scheduling constraints alone permit disjoint-scope writers to start together.
         if transaction.mode != IdbTransactionMode::Readonly
@@ -974,6 +986,8 @@ impl IndexedDbManager {
     }
 
     /// Whether the transaction can write its changes without overtaking an earlier live transaction on the same database.
+    ///
+    /// Orders <https://w3c.github.io/IndexedDB/#commit-a-transaction> step 2.5 tasks by transaction creation order.
     fn can_commit(&self, transaction: &TransactionState, same_database: &[IdbStateId]) -> bool {
         !same_database.iter().any(|other_id| {
             let Some(other) = self.transactions.get(other_id) else {
@@ -983,6 +997,284 @@ impl IndexedDbManager {
         })
     }
 
+    /// Asserts the parallel-state invariants of `verification/tla_specs/IndexedDB.tla`.
+    ///
+    /// The checks map to the model's invariants:
+    /// - `QueuesWellFormed`: connection queues name their own database, contain
+    ///   only known open requests, have only their head past `Queued`, and every
+    ///   open request is queued once.
+    /// - `ClosedConnectionHasNoLiveTransaction`: every live transaction names a
+    ///   connection still in `connections`.
+    /// - `UpgradeIsExclusive` and `UpgradeTransactionIsLive`: a live upgrade
+    ///   transaction is the only connection and transaction for its database,
+    ///   and its open request is `Upgrading` with `upgrade_transaction` set to
+    ///   it.
+    /// - `OverlappingStartedTransactionsAreReadOnly`: overlapping transactions
+    ///   whose start job has been dispatched are both read-only (which also
+    ///   keeps SQLite to one writer start per database).
+    /// - `TypeOK` (parallel-state shape): no finished transaction or done open
+    ///   request remains in the manager, and the start/job flags agree with
+    ///   the model's `transactions` lifecycle fields and SQLite connection
+    ///   ownership.
+    /// - part of `RequestObjectsAgree`: a pending operation has request state.
+    ///
+    /// `TransactionCreationIsSent`, `TransactionsHaveTheSameIdentity`,
+    /// `CommitIsSent`, `FinishIsSent`, `ParallelAbortReachesScript`,
+    /// `CloseIsSent`, `HandlerCanAlwaysReturn`, `SidesAgreeWhenSettled`,
+    /// `RequestObjectsAgree` and `NoStuckWork` relate the manager to the
+    /// content event loop's messages and tasks; each message handler checks
+    /// its part where a message arrives.
+    fn assert_parallel_state_invariants(&self) {
+        // QueuesWellFormed
+        let mut queued = HashSet::new();
+        for ((storage_key, name), queue) in &self.connection_queues {
+            assert!(
+                !queue.is_empty(),
+                "QueuesWellFormed: empty connection queue for {storage_key}/{name:?}"
+            );
+            for (index, id) in queue.iter().enumerate() {
+                assert!(
+                    queued.insert(*id),
+                    "QueuesWellFormed: open request {} is in more than one queue",
+                    trace_state_id(*id)
+                );
+                let Some(request) = self.open_requests.get(id) else {
+                    panic!(
+                        "QueuesWellFormed: queue entry {} has no open request",
+                        trace_state_id(*id)
+                    );
+                };
+                assert!(
+                    &request.storage_key == storage_key && &request.name == name,
+                    "QueuesWellFormed: open request {} is in the wrong connection queue",
+                    trace_state_id(*id)
+                );
+                if index > 0 {
+                    assert_eq!(
+                        request.step,
+                        OpenStep::Queued,
+                        "QueuesWellFormed: non-head open request {} left Queued",
+                        trace_state_id(*id)
+                    );
+                }
+            }
+        }
+
+        // QueuesWellFormed, UpgradeTransactionIsLive and TypeOK for open requests.
+        for (id, request) in &self.open_requests {
+            assert!(
+                queued.contains(id),
+                "QueuesWellFormed: open request {} is not in its connection queue",
+                trace_state_id(*id)
+            );
+            assert_ne!(
+                request.step,
+                OpenStep::Done,
+                "TypeOK: done open request {} remains in parallel state",
+                trace_state_id(*id)
+            );
+            if request.kind == OpenKind::Delete {
+                assert!(
+                    !matches!(
+                        request.step,
+                        OpenStep::BeginningUpgrade | OpenStep::Upgrading
+                    ),
+                    "TypeOK: delete request {} reached an upgrade step",
+                    trace_state_id(*id)
+                );
+                assert!(
+                    request.upgrade_transaction.is_none(),
+                    "UpgradeTransactionIsLive: delete request {} has an upgrade transaction",
+                    trace_state_id(*id)
+                );
+            } else {
+                assert_ne!(
+                    request.step,
+                    OpenStep::Deleting,
+                    "TypeOK: open request {} reached Deleting",
+                    trace_state_id(*id)
+                );
+            }
+            if request.step == OpenStep::Upgrading {
+                assert!(
+                    request.upgrade_transaction.is_some(),
+                    "UpgradeTransactionIsLive: upgrading request {} has no upgrade transaction",
+                    trace_state_id(*id)
+                );
+            }
+            if !request.awaiting_events_from.is_empty() {
+                assert_eq!(
+                    request.step,
+                    OpenStep::AwaitingEvents,
+                    "TypeOK: open request {} waits on events outside AwaitingEvents",
+                    trace_state_id(*id)
+                );
+            }
+            if let Some(transaction_id) = request.upgrade_transaction {
+                let Some(tx) = self.transactions.get(&transaction_id) else {
+                    panic!(
+                        "UpgradeTransactionIsLive: open request {} names missing transaction {}",
+                        trace_state_id(*id),
+                        trace_state_id(transaction_id)
+                    );
+                };
+                assert_eq!(
+                    tx.mode,
+                    IdbTransactionMode::Versionchange,
+                    "UpgradeTransactionIsLive: transaction {} is not an upgrade transaction",
+                    trace_state_id(transaction_id)
+                );
+                assert_eq!(
+                    tx.id,
+                    *id,
+                    "UpgradeTransactionIsLive: upgrade transaction {} belongs to request {}",
+                    trace_state_id(transaction_id),
+                    trace_state_id(*id)
+                );
+                assert_eq!(
+                    tx.connection,
+                    *id,
+                    "UpgradeTransactionIsLive: upgrade transaction {} is on connection {}",
+                    trace_state_id(transaction_id),
+                    trace_state_id(*id)
+                );
+                assert_eq!(
+                    request.step,
+                    OpenStep::Upgrading,
+                    "UpgradeTransactionIsLive: request {} has an upgrade transaction without Upgrading",
+                    trace_state_id(*id)
+                );
+            }
+        }
+
+        // TypeOK, TransactionsHaveTheSameIdentity, ClosedConnectionHasNoLiveTransaction,
+        // UpgradeIsExclusive and the lifecycle part of TypeOK.
+        for (id, tx) in &self.transactions {
+            assert!(
+                !tx.finished,
+                "TypeOK: finished transaction {} remains in parallel state",
+                trace_state_id(*id)
+            );
+            assert_eq!(
+                tx.id,
+                *id,
+                "TransactionsHaveTheSameIdentity: transaction is keyed as {} but names {}",
+                trace_state_id(*id),
+                trace_state_id(tx.id)
+            );
+            assert!(
+                self.connections.contains_key(&tx.connection),
+                "ClosedConnectionHasNoLiveTransaction: transaction {} references missing connection {}",
+                trace_state_id(*id),
+                trace_state_id(tx.connection)
+            );
+            if tx.starting {
+                assert!(
+                    !tx.started,
+                    "TypeOK: transaction {} is starting and started",
+                    trace_state_id(*id)
+                );
+                assert!(
+                    !tx.job_in_flight,
+                    "TypeOK: transaction {} is starting with a job in flight",
+                    trace_state_id(*id)
+                );
+                assert!(
+                    tx.sqlite.is_none(),
+                    "TypeOK: transaction {} is starting with a SQLite connection",
+                    trace_state_id(*id)
+                );
+            }
+            if tx.job_in_flight {
+                assert!(
+                    !tx.starting,
+                    "TypeOK: transaction {} is starting with a job in flight",
+                    trace_state_id(*id)
+                );
+                assert!(
+                    tx.sqlite.is_none(),
+                    "TypeOK: transaction {} has a job in flight and a SQLite connection",
+                    trace_state_id(*id)
+                );
+            }
+            if tx.started && !tx.aborted && !tx.changes_written {
+                assert!(
+                    tx.sqlite.is_some() || tx.job_in_flight,
+                    "TypeOK: started transaction {} owns neither its SQLite connection nor a job",
+                    trace_state_id(*id)
+                );
+            }
+            if tx.mode == IdbTransactionMode::Versionchange {
+                assert_eq!(
+                    tx.connection,
+                    *id,
+                    "UpgradeIsExclusive: upgrade transaction {} is on connection {}",
+                    trace_state_id(*id),
+                    trace_state_id(tx.connection)
+                );
+                for (connection_id, connection) in &self.connections {
+                    if *connection_id == tx.connection {
+                        continue;
+                    }
+                    assert!(
+                        connection.storage_key != tx.database_key.0
+                            || connection.name != tx.database_key.1,
+                        "UpgradeIsExclusive: connection {} remains open for the database of upgrade transaction {}",
+                        trace_state_id(*connection_id),
+                        trace_state_id(*id)
+                    );
+                }
+                for (other_id, other) in &self.transactions {
+                    if *other_id == *id {
+                        continue;
+                    }
+                    assert!(
+                        other.database_key != tx.database_key,
+                        "UpgradeIsExclusive: transaction {} is live on the database of upgrade transaction {}",
+                        trace_state_id(*other_id),
+                        trace_state_id(*id)
+                    );
+                }
+            }
+        }
+
+        // OverlappingStartedTransactionsAreReadOnly.
+        for (first_id, first) in &self.transactions {
+            for (second_id, second) in &self.transactions {
+                if first_id >= second_id || first.database_key != second.database_key {
+                    continue;
+                }
+                if !(first.started || first.starting) || !(second.started || second.starting) {
+                    continue;
+                }
+                let overlap = first.scope.iter().any(|name| second.scope.contains(name))
+                    || first.mode == IdbTransactionMode::Versionchange
+                    || second.mode == IdbTransactionMode::Versionchange;
+                if overlap {
+                    assert!(
+                        first.mode == IdbTransactionMode::Readonly
+                            && second.mode == IdbTransactionMode::Readonly,
+                        "OverlappingStartedTransactionsAreReadOnly: transactions {} ({:?}) and {} ({:?}) overlap",
+                        trace_state_id(*first_id),
+                        first.mode,
+                        trace_state_id(*second_id),
+                        second.mode
+                    );
+                }
+            }
+        }
+
+        // Part of RequestObjectsAgree.
+        for request in self.pending_operations.keys() {
+            assert!(
+                self.requests.contains_key(request),
+                "RequestObjectsAgree: pending operation {} has no request state",
+                trace_state_id(*request)
+            );
+        }
+    }
+
+    /// Advances the connection queues, close steps, and transaction jobs until no more work is ready.
     fn drive(&mut self) {
         self.advance_connection_queues();
         self.close_a_database_connection();
@@ -991,31 +1283,43 @@ impl IndexedDbManager {
         self.advance_connection_queues();
     }
 
+    /// Runs requests that reached the head of their connection queue: step 3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and <https://w3c.github.io/IndexedDB/#delete-a-database>.
     fn advance_connection_queues(&mut self) {
         loop {
             let mut progressed = false;
             let keys: Vec<(String, IdbName)> = self.connection_queues.keys().cloned().collect();
             for key in keys {
                 let Some(queue) = self.connection_queues.get(&key) else {
-                    continue;
+                    panic!("QueuesWellFormed: connection queue for {key:?} disappeared");
                 };
                 let Some(&head) = queue.front() else {
-                    continue;
+                    panic!("QueuesWellFormed: connection queue for {key:?} is empty");
                 };
                 let Some(request) = self.open_requests.get(&head) else {
-                    continue;
+                    panic!(
+                        "QueuesWellFormed: queue head {} has no open request",
+                        trace_state_id(head)
+                    );
                 };
+                // Step 3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Wait until all previous requests in queue have been processed.
+                // Step 3 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Wait until all previous requests in queue have been processed.
                 match request.step {
                     OpenStep::Queued => {
                         progressed |= self.dispatch_describe_database(head);
                     }
                     OpenStep::Describing => {}
                     OpenStep::AwaitingEvents => {
-                        if self
+                        let awaiting_events_from_empty = self
                             .open_requests
                             .get(&head)
-                            .is_some_and(|request| request.awaiting_events_from.is_empty())
-                        {
+                            .map(|request| request.awaiting_events_from.is_empty())
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "QueuesWellFormed: queue head {} has no open request",
+                                    trace_state_id(head)
+                                )
+                            });
+                        if awaiting_events_from_empty {
                             progressed |= self.wait_for_all_events_to_be_fired(head);
                         }
                     }
@@ -1032,15 +1336,25 @@ impl IndexedDbManager {
         }
     }
 
+    /// Starts the describe job for step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database> once the request reaches the head of its connection queue.
     fn dispatch_describe_database(&mut self, id: IdbStateId) -> bool {
         let Some(request) = self.open_requests.get_mut(&id) else {
-            return false;
+            panic!(
+                "QueuesWellFormed: queue head {} has no open request",
+                trace_state_id(id)
+            );
         };
-        if request.step != OpenStep::Queued {
-            return false;
-        }
+        assert_eq!(
+            request.step,
+            OpenStep::Queued,
+            "QueuesWellFormed: queue head {} is not Queued",
+            trace_state_id(id)
+        );
         request.step = OpenStep::Describing;
-        let path = store::database_path(&self.root, &request.storage_key, &request.name);
+        // Step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Let db be the database named name in storageKey, or null otherwise.
+        // Step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
+        // Note: the describe job reads the database file on a worker thread; complete_database_described continues the algorithm with the description or null.
+        let path = sqlite::database_path(&self.root, &request.storage_key, &request.name);
         self.pool.submit(DatabaseJob::DescribeDatabase {
             open_request: id,
             path,
@@ -1048,17 +1362,24 @@ impl IndexedDbManager {
         true
     }
 
+    /// Continues step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> or <https://w3c.github.io/IndexedDB/#delete-a-database> after the describe job returns the database description or null.
     fn complete_database_described(
         &mut self,
         id: IdbStateId,
         result: Result<Option<IdbDatabaseDescription>, IdbError>,
     ) {
         let Some(request) = self.open_requests.get(&id).cloned() else {
-            return;
+            panic!(
+                "QueuesWellFormed: describe completion for unknown open request {}",
+                trace_state_id(id)
+            );
         };
-        if request.step != OpenStep::Describing {
-            return;
-        }
+        assert_eq!(
+            request.step,
+            OpenStep::Describing,
+            "QueuesWellFormed: describe completion for open request {} outside Describing",
+            trace_state_id(id)
+        );
         let description = match result {
             Ok(description) => description,
             Err(error) => {
@@ -1072,15 +1393,24 @@ impl IndexedDbManager {
         }
     }
 
-    /// Runs steps 4-11 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>.
+    /// <https://w3c.github.io/IndexedDB/#open-a-database-connection>
     fn continue_open_a_database_connection(
         &mut self,
         id: IdbStateId,
         description: Option<IdbDatabaseDescription>,
     ) {
         let Some(request) = self.open_requests.get(&id).cloned() else {
-            return;
+            panic!(
+                "QueuesWellFormed: open continuation for unknown open request {}",
+                trace_state_id(id)
+            );
         };
+        assert_eq!(
+            request.step,
+            OpenStep::Describing,
+            "QueuesWellFormed: open continuation for request {} outside Describing",
+            trace_state_id(id)
+        );
         verification::tla_log!(
             self.tracer, -> "IndexedDB",
             "OpenADatabaseConnection",
@@ -1092,16 +1422,16 @@ impl IndexedDbManager {
             return;
         };
         let current_version = description.as_ref().map(|d| d.version).unwrap_or(0);
-        // Step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Let db be the database named name in storageKey, or null otherwise.
-        // Step 5 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If version is undefined, let version be 1 if db is null, or db’s version otherwise.
+        // Note: step 4 ran in the describe job; description is db or null.
+        // Step 5: If version is undefined, let version be 1 if db is null, or db’s version otherwise.
         let target_version = request.version.unwrap_or(if current_version > 0 {
             current_version
         } else {
             1
         });
-        // Step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If db is null, let db be a new database with name name, version 0 (zero), and with no object stores. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
+        // Step 6: If db is null, let db be a new database with name name, version 0 (zero), and with no object stores. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
         // Note: The database file is created when the upgrade job begins; the description is null for an absent database.
-        // Step 7 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If db’s version is greater than version, return a newly created "VersionError" DOMException and abort these steps.
+        // Step 7: If db’s version is greater than version, return a newly created "VersionError" DOMException and abort these steps.
         if target_version == 0 || target_version > MAX_VERSION {
             self.finish_open_with_error(id, IdbError::new("TypeError", "invalid version"));
             return;
@@ -1116,12 +1446,18 @@ impl IndexedDbManager {
             );
             return;
         }
-        if let Some(request) = self.open_requests.get_mut(&id) {
-            request.target_version = target_version;
-            request.old_version = current_version;
+        {
+            let Some(open_request) = self.open_requests.get_mut(&id) else {
+                panic!(
+                    "QueuesWellFormed: open request {} disappeared during step 5",
+                    trace_state_id(id)
+                );
+            };
+            open_request.target_version = target_version;
+            open_request.old_version = current_version;
         }
-        // Step 8 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Let connection be a new connection to db.
-        // Step 9 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Set connection’s version to version.
+        // Step 8: Let connection be a new connection to db.
+        // Step 9: Set connection’s version to version.
         self.connections.insert(
             id,
             ConnectionState {
@@ -1134,7 +1470,7 @@ impl IndexedDbManager {
             },
         );
         if current_version == target_version {
-            // Step 11 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Return connection.
+            // Step 11: Return connection.
             let description = description.unwrap_or(IdbDatabaseDescription {
                 version: target_version,
                 stores: Vec::new(),
@@ -1142,8 +1478,8 @@ impl IndexedDbManager {
             self.finish_open_success(id, description);
             return;
         }
-        // Step 10 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If db’s version is less than version, then:
-        // Step 10.1 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Let openConnections be the set of all connections, except connection, associated with db.
+        // Step 10: If db’s version is less than version, then:
+        // Step 10.1: Let openConnections be the set of all connections, except connection, associated with db.
         let others = self.open_connections_to(&request.storage_key, &request.name, Some(id));
         let targets: Vec<IdbStateId> = others
             .into_iter()
@@ -1158,14 +1494,18 @@ impl IndexedDbManager {
             "QueueVersionChangeEvents",
             trace_state_id(id)
         );
-        if let Some(request) = self.open_requests.get_mut(&id) {
-            request.awaiting_events_from = targets.iter().copied().collect();
-            // Step 10.3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Wait for all of the events to be fired.
-            request.step = OpenStep::AwaitingEvents;
-        }
+        let Some(request) = self.open_requests.get_mut(&id) else {
+            panic!(
+                "QueuesWellFormed: open request {} disappeared in step 10.3",
+                trace_state_id(id)
+            );
+        };
+        request.awaiting_events_from = targets.iter().copied().collect();
+        // Step 10.3: Wait for all of the events to be fired.
+        request.step = OpenStep::AwaitingEvents;
         for connection in targets {
             if let Some(state) = self.connections.get(&connection) {
-                // Step 10.2 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and version.
+                // Step 10.2: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and version.
                 self.send_task(
                     &state.reply.clone(),
                     IdbTask::VersionChange {
@@ -1180,32 +1520,47 @@ impl IndexedDbManager {
         }
     }
 
-    /// Runs steps 4-12 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
+    /// <https://w3c.github.io/IndexedDB/#delete-a-database>
     fn continue_delete_a_database(
         &mut self,
         id: IdbStateId,
         description: Option<IdbDatabaseDescription>,
     ) {
         let Some(request) = self.open_requests.get(&id).cloned() else {
-            return;
+            panic!(
+                "QueuesWellFormed: delete continuation for unknown open request {}",
+                trace_state_id(id)
+            );
         };
+        assert_eq!(
+            request.step,
+            OpenStep::Describing,
+            "QueuesWellFormed: delete continuation for request {} outside Describing",
+            trace_state_id(id)
+        );
         verification::tla_log!(
             self.tracer, -> "IndexedDB",
             "DeleteADatabase",
             trace_state_id(id)
         );
         let current_version = description.as_ref().map(|d| d.version).unwrap_or(0);
-        // Step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
-        if let Some(request) = self.open_requests.get_mut(&id) {
-            request.old_version = current_version;
-            request.target_version = current_version;
+        // Note: step 4 ran in the describe job; its "Otherwise, return 0 (zero)." branch runs here.
+        {
+            let Some(open_request) = self.open_requests.get_mut(&id) else {
+                panic!(
+                    "QueuesWellFormed: delete request {} disappeared after step 4",
+                    trace_state_id(id)
+                );
+            };
+            open_request.old_version = current_version;
+            open_request.target_version = current_version;
         }
         if current_version == 0 {
-            // Step 12 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Return version.
+            // Step 12: Return version.
             self.finish_delete_success(id, 0);
             return;
         }
-        // Step 5 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Let openConnections be the set of all connections associated with db.
+        // Step 5: Let openConnections be the set of all connections associated with db.
         let others = self.open_connections_to(&request.storage_key, &request.name, None);
         let targets: Vec<IdbStateId> = others
             .into_iter()
@@ -1220,14 +1575,18 @@ impl IndexedDbManager {
             "QueueVersionChangeEvents",
             trace_state_id(id)
         );
-        if let Some(request) = self.open_requests.get_mut(&id) {
-            request.awaiting_events_from = targets.iter().copied().collect();
-            // Step 7 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Wait for all of the events to be fired.
-            request.step = OpenStep::AwaitingEvents;
-        }
+        let Some(request) = self.open_requests.get_mut(&id) else {
+            panic!(
+                "QueuesWellFormed: delete request {} disappeared in step 7",
+                trace_state_id(id)
+            );
+        };
+        request.awaiting_events_from = targets.iter().copied().collect();
+        // Step 7: Wait for all of the events to be fired.
+        request.step = OpenStep::AwaitingEvents;
         for connection in targets {
             if let Some(state) = self.connections.get(&connection) {
-                // Step 6 of <https://w3c.github.io/IndexedDB/#delete-a-database>: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and null.
+                // Step 6: For each entry of openConnections that does not have its close pending flag set to true, queue a database task to fire a version change event named versionchange at entry with db’s version and null.
                 self.send_task(
                     &state.reply.clone(),
                     IdbTask::VersionChange {
@@ -1242,7 +1601,7 @@ impl IndexedDbManager {
         }
     }
 
-    /// Runs step 10.3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> or step 7 of <https://w3c.github.io/IndexedDB/#delete-a-database> once all versionchange events are dispatched.
+    /// Runs steps 10.3-10.4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> or steps 7-8 of <https://w3c.github.io/IndexedDB/#delete-a-database> once all versionchange events are dispatched.
     fn wait_for_all_events_to_be_fired(&mut self, id: IdbStateId) -> bool {
         // Step 10.3 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Wait for all of the events to be fired.
         // Step 7 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Wait for all of the events to be fired.
@@ -1252,8 +1611,17 @@ impl IndexedDbManager {
             trace_state_id(id)
         );
         let Some(request) = self.open_requests.get_mut(&id) else {
-            return false;
+            panic!(
+                "QueuesWellFormed: open request {} disappeared in WaitForAllEventsToBeFired",
+                trace_state_id(id)
+            );
         };
+        assert_eq!(
+            request.step,
+            OpenStep::AwaitingEvents,
+            "QueuesWellFormed: open request {} left AwaitingEvents before all events fired",
+            trace_state_id(id)
+        );
         request.step = OpenStep::AwaitingClose;
         let storage_key = request.storage_key.clone();
         let name = request.name.clone();
@@ -1299,11 +1667,17 @@ impl IndexedDbManager {
     /// Runs the wait/delete/upgrade steps of <https://w3c.github.io/IndexedDB/#open-a-database-connection> steps 10.5-10.7 or <https://w3c.github.io/IndexedDB/#delete-a-database> steps 9-11 once the connection queue reaches its head again.
     fn advance_awaiting_close(&mut self, id: IdbStateId) -> bool {
         let Some(request) = self.open_requests.get(&id) else {
-            return false;
+            panic!(
+                "QueuesWellFormed: queue head {} has no open request",
+                trace_state_id(id)
+            );
         };
-        if request.step != OpenStep::AwaitingClose {
-            return false;
-        }
+        assert_eq!(
+            request.step,
+            OpenStep::AwaitingClose,
+            "QueuesWellFormed: request {} is not AwaitingClose",
+            trace_state_id(id)
+        );
         let storage_key = request.storage_key.clone();
         let name = request.name.clone();
         let kind = request.kind;
@@ -1323,9 +1697,13 @@ impl IndexedDbManager {
             OpenKind::Delete => {
                 // Step 9 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Wait until all connections in openConnections are closed.
                 let path = self.database_path(&storage_key, &name);
-                if let Some(request) = self.open_requests.get_mut(&id) {
-                    request.step = OpenStep::Deleting;
-                }
+                let Some(request) = self.open_requests.get_mut(&id) else {
+                    panic!(
+                        "QueuesWellFormed: delete request {} disappeared before step 11",
+                        trace_state_id(id)
+                    );
+                };
+                request.step = OpenStep::Deleting;
                 // Step 11 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Delete db. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
                 self.pool.submit(DatabaseJob::DeleteDatabaseFile {
                     open_request: id,
@@ -1339,7 +1717,9 @@ impl IndexedDbManager {
                     .connections
                     .get(&id)
                     .is_none_or(|state| state.close_pending);
+                // Step 10.6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Run upgrade a database using connection, version and request.
                 // Step 10.7 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If connection was closed, return a newly created "AbortError" DOMException and abort these steps.
+                // Note: close_pending is checked before the BeginUpgrade job starts step 10.6; a closed connection aborts without starting the upgrade.
                 if close_pending {
                     verification::tla_log!(
                         self.tracer, -> "IndexedDB",
@@ -1353,11 +1733,13 @@ impl IndexedDbManager {
                     return true;
                 }
                 let Some(request) = self.open_requests.get_mut(&id) else {
-                    return false;
+                    panic!(
+                        "QueuesWellFormed: open request {} disappeared before step 10.6",
+                        trace_state_id(id)
+                    );
                 };
                 request.step = OpenStep::BeginningUpgrade;
-                // Step 10.6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Run upgrade a database using connection, version and request.
-                let path = store::database_path(&self.root, &storage_key, &name);
+                let path = sqlite::database_path(&self.root, &storage_key, &name);
                 self.pool.submit(DatabaseJob::BeginUpgrade {
                     open_request: id,
                     path,
@@ -1371,11 +1753,19 @@ impl IndexedDbManager {
 
     /// Continues <https://w3c.github.io/IndexedDB/#delete-a-database> steps 10 and 12 after the file deletion job completes.
     fn complete_database_deleted(&mut self, id: IdbStateId, result: Result<(), IdbError>) {
-        let Some(old_version) = self.open_requests.get(&id).and_then(|request| {
-            (request.step == OpenStep::Deleting).then_some(request.old_version)
-        }) else {
-            return;
+        let Some(request) = self.open_requests.get(&id) else {
+            panic!(
+                "QueuesWellFormed: delete completion for unknown open request {}",
+                trace_state_id(id)
+            );
         };
+        assert_eq!(
+            request.step,
+            OpenStep::Deleting,
+            "QueuesWellFormed: delete completion for request {} outside Deleting",
+            trace_state_id(id)
+        );
+        let old_version = request.old_version;
         match result {
             Ok(()) => {
                 verification::tla_log!(
@@ -1388,6 +1778,7 @@ impl IndexedDbManager {
                 self.finish_delete_success(id, old_version);
             }
             Err(error) => {
+                // Note: step 11 failed; return the deletion error.
                 self.finish_open_with_error(id, error);
             }
         }
@@ -1400,11 +1791,17 @@ impl IndexedDbManager {
         result: Result<(Box<Connection>, IdbDatabaseDescription), IdbError>,
     ) {
         let Some(request) = self.open_requests.get(&id).cloned() else {
-            return;
+            panic!(
+                "QueuesWellFormed: upgrade completion for unknown open request {}",
+                trace_state_id(id)
+            );
         };
-        if request.step != OpenStep::BeginningUpgrade {
-            return;
-        }
+        assert_eq!(
+            request.step,
+            OpenStep::BeginningUpgrade,
+            "QueuesWellFormed: upgrade completion for request {} outside BeginningUpgrade",
+            trace_state_id(id)
+        );
         let (connection, old_description) = match result {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1437,6 +1834,7 @@ impl IndexedDbManager {
         // Step 5: Set transaction’s state to inactive.
         // Note: The upgrade transaction starts directly on the parallel side.
         // Step 6: Start transaction.
+        // Note: The BeginUpgrade job in pool.rs created the database file if absent (step 6 of open a database connection) and began the SQLite transaction; begin_upgrade also read the old version (step 7) and set db’s version to version (step 8).
         let transaction_id = id;
         let order = self.next_transaction_order;
         self.next_transaction_order += 1;
@@ -1484,11 +1882,15 @@ impl IndexedDbManager {
             trace_state_id(transaction_id)
         );
         // Step 9: Set request’s processed flag to true.
-        if let Some(open_request) = self.open_requests.get_mut(&id) {
-            open_request.step = OpenStep::Upgrading;
-            open_request.upgrade_transaction = Some(transaction_id);
-            open_request.processed = true;
-        }
+        let Some(open_request) = self.open_requests.get_mut(&id) else {
+            panic!(
+                "UpgradeTransactionIsLive: open request {} disappeared in upgrade step 9",
+                trace_state_id(id)
+            );
+        };
+        open_request.step = OpenStep::Upgrading;
+        open_request.upgrade_transaction = Some(transaction_id);
+        open_request.processed = true;
         // Step 10: Queue a database task to run these steps:
         // Note: Steps 10.1-10.6 run in content when the UpgradeNeeded task and its post-event continuation run.
         self.send_task(
@@ -1506,7 +1908,10 @@ impl IndexedDbManager {
     /// Delivers the open error task of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open> step 5.3.1 or the delete error task of <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase> step 4.3.1.
     fn finish_open_with_error(&mut self, id: IdbStateId, error: IdbError) {
         let Some(request) = self.open_requests.get_mut(&id) else {
-            return;
+            panic!(
+                "QueuesWellFormed: error completion for unknown open request {}",
+                trace_state_id(id)
+            );
         };
         let reply = request.reply.clone();
         request.step = OpenStep::Done;
@@ -1530,7 +1935,10 @@ impl IndexedDbManager {
     /// Delivers the open success task of <https://w3c.github.io/IndexedDB/#dom-idbfactory-open> step 5.3.2.
     fn finish_open_success(&mut self, id: IdbStateId, description: IdbDatabaseDescription) {
         let Some(request) = self.open_requests.get_mut(&id) else {
-            return;
+            panic!(
+                "QueuesWellFormed: success completion for unknown open request {}",
+                trace_state_id(id)
+            );
         };
         let reply = request.reply.clone();
         request.step = OpenStep::Done;
@@ -1552,7 +1960,10 @@ impl IndexedDbManager {
     /// Delivers the delete success task of <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase> step 4.3.2.
     fn finish_delete_success(&mut self, id: IdbStateId, old_version: u64) {
         let Some(request) = self.open_requests.get_mut(&id) else {
-            return;
+            panic!(
+                "QueuesWellFormed: delete success completion for unknown open request {}",
+                trace_state_id(id)
+            );
         };
         let reply = request.reply.clone();
         request.step = OpenStep::Done;
@@ -1573,17 +1984,26 @@ impl IndexedDbManager {
     /// Removes a completed open request from its connection queue.
     fn remove_from_queue(&mut self, id: IdbStateId) {
         let Some(request) = self.open_requests.get(&id) else {
-            return;
+            panic!(
+                "QueuesWellFormed: removal for unknown open request {}",
+                trace_state_id(id)
+            );
         };
         let key = (request.storage_key.clone(), request.name.clone());
-        let mut remove_queue = false;
-        if let Some(queue) = self.connection_queues.get_mut(&key) {
-            if let Some(position) = queue.iter().position(|candidate| *candidate == id) {
-                queue.remove(position);
-            }
-            remove_queue = queue.is_empty();
-        }
-        if remove_queue {
+        let Some(queue) = self.connection_queues.get_mut(&key) else {
+            panic!(
+                "QueuesWellFormed: open request {} has no connection queue",
+                trace_state_id(id)
+            );
+        };
+        let Some(position) = queue.iter().position(|candidate| *candidate == id) else {
+            panic!(
+                "QueuesWellFormed: open request {} is not in its connection queue",
+                trace_state_id(id)
+            );
+        };
+        queue.remove(position);
+        if queue.is_empty() {
             self.connection_queues.remove(&key);
         }
     }
@@ -1632,7 +2052,10 @@ impl IndexedDbManager {
                 continue;
             }
             let Some(state) = self.connections.get_mut(&connection) else {
-                continue;
+                panic!(
+                    "ClosedConnectionHasNoLiveTransaction: connection {} disappeared while closing",
+                    trace_state_id(connection)
+                );
             };
             let reply = state.reply.clone();
             let forced = state.forced;
@@ -1674,11 +2097,16 @@ impl IndexedDbManager {
         }
         for id in ids {
             let Some(tx) = self.transactions.get(&id) else {
-                continue;
+                panic!(
+                    "TypeOK: transaction {} disappeared during scheduling",
+                    trace_state_id(id)
+                );
             };
-            if tx.finished {
-                continue;
-            }
+            assert!(
+                !tx.finished,
+                "TypeOK: finished transaction {} remains during scheduling",
+                trace_state_id(id)
+            );
             let same_database = by_database
                 .get(&tx.database_key)
                 .cloned()
@@ -1723,14 +2151,23 @@ impl IndexedDbManager {
     /// <https://w3c.github.io/IndexedDB/#transaction-start>
     fn dispatch_start_transaction(&mut self, id: IdbStateId) {
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: start dispatch for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
-        if tx.started || tx.starting || tx.finished || tx.aborted {
-            return;
-        }
+        assert!(
+            !tx.started && !tx.starting && !tx.finished && !tx.aborted,
+            "TypeOK: transaction {} cannot start (started={}, starting={}, finished={}, aborted={})",
+            trace_state_id(id),
+            tx.started,
+            tx.starting,
+            tx.finished,
+            tx.aborted
+        );
         // When an implementation is able to enforce the constraints for the transaction’s scope and mode, defined below, the implementation must queue a database task to start the transaction asynchronously.
         tx.starting = true;
-        let path = store::database_path(&self.root, &tx.database_key.0, &tx.database_key.1);
+        let path = sqlite::database_path(&self.root, &tx.database_key.0, &tx.database_key.1);
         let name = tx.database_key.1.clone();
         let mode = tx.mode;
         let durability = tx.durability;
@@ -1743,14 +2180,23 @@ impl IndexedDbManager {
         });
     }
 
+    /// Continues transaction-start (<https://w3c.github.io/IndexedDB/#transaction-start>) after the StartTransaction job opens the SQLite connection.
     fn complete_transaction_started(
         &mut self,
         id: IdbStateId,
         result: Result<Box<Connection>, IdbError>,
     ) {
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: start completion for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
+        assert!(
+            tx.starting,
+            "TypeOK: start completion for transaction {} without a start job in flight",
+            trace_state_id(id)
+        );
         tx.starting = false;
         match result {
             Ok(connection) => {
@@ -1774,21 +2220,20 @@ impl IndexedDbManager {
         }
     }
 
+    /// Starts the worker job performing the operation of step 5.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>.
     fn dispatch_execute_request(&mut self, id: IdbStateId, request: IdbStateId) {
         let Some(operation) = self.pending_operations.remove(&request) else {
-            if let Some(tx) = self.transactions.get_mut(&id) {
-                if tx.pending_requests.front().copied() == Some(request) {
-                    tx.pending_requests.pop_front();
-                }
-                if matches!(tx.work_queue.front(), Some(TransactionWork::Request(r)) if *r == request)
-                {
-                    tx.work_queue.pop_front();
-                }
-            }
-            return;
+            panic!(
+                "TypeOK: transaction {} queued request {} without an operation",
+                trace_state_id(id),
+                trace_state_id(request)
+            );
         };
         let Some(request_state) = self.requests.get(&request) else {
-            return;
+            panic!(
+                "RequestObjectsAgree: request {} has an operation but no request state",
+                trace_state_id(request)
+            );
         };
         let source = request_state.source.clone();
         let cursor = match &operation {
@@ -1800,10 +2245,24 @@ impl IndexedDbManager {
             _ => request_state.cursor.clone(),
         };
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: execute request dispatch for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
+        assert!(
+            tx.started && !tx.job_in_flight && !tx.aborted,
+            "TypeOK: transaction {} cannot execute a request (started={}, job_in_flight={}, aborted={})",
+            trace_state_id(id),
+            tx.started,
+            tx.job_in_flight,
+            tx.aborted
+        );
         let Some(connection) = tx.sqlite.take() else {
-            return;
+            panic!(
+                "TypeOK: started transaction {} has no SQLite connection to execute a request",
+                trace_state_id(id)
+            );
         };
         tx.job_in_flight = true;
         self.pool.submit(DatabaseJob::ExecuteRequest {
@@ -1834,15 +2293,32 @@ impl IndexedDbManager {
                 Err(error) => error,
                 Ok(_) => IdbError::new("UnknownError", "the database connection was lost"),
             };
-            if let Some(tx) = self.transactions.get_mut(&transaction) {
-                tx.job_in_flight = false;
-            }
+            let Some(tx) = self.transactions.get_mut(&transaction) else {
+                panic!(
+                    "TypeOK: request completion for unknown transaction {}",
+                    trace_state_id(transaction)
+                );
+            };
+            assert!(
+                tx.job_in_flight,
+                "TypeOK: request completion for transaction {} without a job in flight",
+                trace_state_id(transaction)
+            );
+            tx.job_in_flight = false;
             self.request_abort(transaction, Some(error));
             return;
         };
         let Some(tx) = self.transactions.get_mut(&transaction) else {
-            return;
+            panic!(
+                "TypeOK: request completion for unknown transaction {}",
+                trace_state_id(transaction)
+            );
         };
+        assert!(
+            tx.job_in_flight,
+            "TypeOK: request completion for transaction {} without a job in flight",
+            trace_state_id(transaction)
+        );
         tx.sqlite = Some(*connection);
         tx.job_in_flight = false;
         if tx.abort_requested.is_some() || tx.aborted {
@@ -1854,27 +2330,46 @@ impl IndexedDbManager {
             trace_state_id(transaction)
         );
         let Some(tx) = self.transactions.get_mut(&transaction) else {
-            return;
+            panic!(
+                "TypeOK: transaction {} disappeared while completing a request",
+                trace_state_id(transaction)
+            );
         };
         // Step 5.1: Wait until request is the first item in transaction’s request list that is not processed.
-        if tx.pending_requests.front().copied() == Some(request) {
-            tx.pending_requests.pop_front();
-        }
-        if matches!(tx.work_queue.front(), Some(TransactionWork::Request(r)) if *r == request) {
-            tx.work_queue.pop_front();
-        }
-        let reply = match self.requests.get(&request) {
-            Some(state) => state.reply.clone(),
-            None => return,
+        assert_eq!(
+            tx.pending_requests.front().copied(),
+            Some(request),
+            "request {} is not the first unprocessed request of transaction {}",
+            trace_state_id(request),
+            trace_state_id(transaction)
+        );
+        tx.pending_requests.pop_front();
+        assert!(
+            matches!(tx.work_queue.front(), Some(TransactionWork::Request(r)) if *r == request),
+            "TypeOK: transaction {} work queue does not start with request {}",
+            trace_state_id(transaction),
+            trace_state_id(request)
+        );
+        tx.work_queue.pop_front();
+        let Some(request_state) = self.requests.get(&request) else {
+            panic!(
+                "RequestObjectsAgree: completed request {} has no request state",
+                trace_state_id(request)
+            );
         };
+        let reply = request_state.reply.clone();
         match result {
             Ok(outcome) => {
                 // Step 5.2: Let result be the result of performing operation.
                 // Note: The operation ran on a database worker thread.
                 // Step 5.5: Set request’s processed flag to true.
-                if let Some(cursor) = outcome.cursor
-                    && let Some(state) = self.requests.get_mut(&request)
-                {
+                if let Some(cursor) = outcome.cursor {
+                    let Some(state) = self.requests.get_mut(&request) else {
+                        panic!(
+                            "RequestObjectsAgree: completed request {} disappeared",
+                            trace_state_id(request)
+                        );
+                    };
                     state.cursor = Some(cursor);
                 }
                 // Step 5.6: Queue a database task to run these steps:
@@ -1913,15 +2408,33 @@ impl IndexedDbManager {
         }
     }
 
+    /// Starts the SQLite schema-change job for the upgrade transaction methods.
     fn dispatch_schema_change(&mut self, id: IdbStateId) {
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: schema change dispatch for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
+        assert!(
+            tx.started && !tx.job_in_flight && !tx.aborted,
+            "TypeOK: transaction {} cannot apply a schema change (started={}, job_in_flight={}, aborted={})",
+            trace_state_id(id),
+            tx.started,
+            tx.job_in_flight,
+            tx.aborted
+        );
         let Some(TransactionWork::SchemaChange(change)) = tx.work_queue.front().cloned() else {
-            return;
+            panic!(
+                "TypeOK: transaction {} has no schema change at the front of its work queue",
+                trace_state_id(id)
+            );
         };
         let Some(connection) = tx.sqlite.take() else {
-            return;
+            panic!(
+                "TypeOK: started transaction {} has no SQLite connection for a schema change",
+                trace_state_id(id)
+            );
         };
         tx.job_in_flight = true;
         self.pool.submit(DatabaseJob::ApplySchemaChange {
@@ -1931,6 +2444,7 @@ impl IndexedDbManager {
         });
     }
 
+    /// Continues the upgrade transaction after the schema-change job updates SQLite and the transaction scope.
     fn complete_schema_changed(
         &mut self,
         transaction: IdbStateId,
@@ -1942,17 +2456,42 @@ impl IndexedDbManager {
                 Err(error) => error,
                 Ok(_) => IdbError::new("UnknownError", "the database connection was lost"),
             };
-            if let Some(tx) = self.transactions.get_mut(&transaction) {
-                tx.job_in_flight = false;
-            }
+            let Some(tx) = self.transactions.get_mut(&transaction) else {
+                panic!(
+                    "TypeOK: schema change completion for unknown transaction {}",
+                    trace_state_id(transaction)
+                );
+            };
+            assert!(
+                tx.job_in_flight,
+                "TypeOK: schema change completion for transaction {} without a job in flight",
+                trace_state_id(transaction)
+            );
+            tx.job_in_flight = false;
             self.request_abort(transaction, Some(error));
             return;
         };
         let Some(tx) = self.transactions.get_mut(&transaction) else {
-            return;
+            panic!(
+                "TypeOK: schema change completion for unknown transaction {}",
+                trace_state_id(transaction)
+            );
         };
+        assert!(
+            tx.job_in_flight,
+            "TypeOK: schema change completion for transaction {} without a job in flight",
+            trace_state_id(transaction)
+        );
         tx.sqlite = Some(*connection);
         tx.job_in_flight = false;
+        assert!(
+            matches!(
+                tx.work_queue.front(),
+                Some(TransactionWork::SchemaChange(_))
+            ),
+            "TypeOK: transaction {} has no schema change at the front of its work queue on completion",
+            trace_state_id(transaction)
+        );
         let work = tx.work_queue.pop_front();
         if tx.abort_requested.is_some() || tx.aborted {
             return;
@@ -1991,11 +2530,19 @@ impl IndexedDbManager {
     /// <https://w3c.github.io/IndexedDB/#commit-a-transaction>
     fn dispatch_commit(&mut self, id: IdbStateId) {
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: commit dispatch for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
-        if tx.finished || !tx.commit_requested || tx.job_in_flight {
-            return;
-        }
+        assert!(
+            !tx.finished && tx.commit_requested && !tx.job_in_flight,
+            "TypeOK: transaction {} cannot dispatch commit (finished={}, commit_requested={}, job_in_flight={})",
+            trace_state_id(id),
+            tx.finished,
+            tx.commit_requested,
+            tx.job_in_flight
+        );
         // Step 1: Set transaction’s state to committing.
         // Note: Content already set the script-side state and sent the commit message; the parallel side records commit_requested.
         // Step 2: Run the following steps in parallel:
@@ -2006,10 +2553,15 @@ impl IndexedDbManager {
         // Step 2.4: If an error occurs while writing the changes to the database, then run abort a transaction with transaction and an appropriate type for the error, for example a QuotaExceededError or an "UnknownError" DOMException, and terminate these steps.
         // Step 2.5: Queue a database task to run these steps:
         // Note: Steps 2.3-2.5 complete in the worker job and in complete_transaction_committed; step 2.5's task runs in content handle_transaction_complete.
+        let Some(connection) = tx.sqlite.take() else {
+            panic!(
+                "TypeOK: started transaction {} has no SQLite connection to commit",
+                trace_state_id(id)
+            );
+        };
         tx.job_in_flight = true;
-        let connection = tx.sqlite.take();
         let upgrade_path = if tx.mode == IdbTransactionMode::Versionchange {
-            Some(store::database_path(
+            Some(sqlite::database_path(
                 &self.root,
                 &tx.database_key.0,
                 &tx.database_key.1,
@@ -2019,7 +2571,7 @@ impl IndexedDbManager {
         };
         self.pool.submit(DatabaseJob::CommitTransaction {
             transaction: id,
-            connection: connection.map(Box::new),
+            connection: Some(Box::new(connection)),
             upgrade_path,
         });
     }
@@ -2031,17 +2583,25 @@ impl IndexedDbManager {
         connection: Option<Box<Connection>>,
         result: Result<Option<IdbDatabaseDescription>, String>,
     ) {
-        if !self.transactions.contains_key(&transaction) {
-            return;
-        }
+        let Some(tx) = self.transactions.get(&transaction) else {
+            panic!(
+                "TypeOK: commit completion for unknown transaction {}",
+                trace_state_id(transaction)
+            );
+        };
+        assert!(
+            tx.job_in_flight,
+            "TypeOK: commit completion for transaction {} without a job in flight",
+            trace_state_id(transaction)
+        );
         match result {
             Ok(description) => {
-                // Step 1: Set transaction’s state to committing.
-                // Step 2: Run the following steps in parallel:
-                // Step 2.1: Wait until every item in transaction’s request list is processed.
-                // Step 2.2: If transaction’s state is no longer committing, then terminate these steps.
+                // Step 1 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Set transaction’s state to committing.
+                // Step 2 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Run the following steps in parallel:
+                // Step 2.1 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Wait until every item in transaction’s request list is processed.
+                // Step 2.2 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: If transaction’s state is no longer committing, then terminate these steps.
                 // Note: Steps 1-2.2 ran in content and dispatch_commit.
-                // Step 2.3: Attempt to write any outstanding changes made by transaction to the database, considering transaction’s durability hint.
+                // Step 2.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Attempt to write any outstanding changes made by transaction to the database, considering transaction’s durability hint.
                 // Note: The database worker executed COMMIT.
                 let aborted = self
                     .transactions
@@ -2063,17 +2623,21 @@ impl IndexedDbManager {
                     .get(&transaction)
                     .and_then(|tx| self.connections.get(&tx.connection))
                     .is_some_and(|connection| connection.forced);
-                if let Some(tx) = self.transactions.get_mut(&transaction) {
-                    tx.job_in_flight = false;
-                    tx.changes_written = true;
-                    tx.committed_description = description.clone();
-                    tx.sqlite = None;
-                }
+                let Some(tx) = self.transactions.get_mut(&transaction) else {
+                    panic!(
+                        "TypeOK: transaction {} disappeared while completing commit",
+                        trace_state_id(transaction)
+                    );
+                };
+                tx.job_in_flight = false;
+                tx.changes_written = true;
+                tx.committed_description = description.clone();
+                tx.sqlite = None;
                 if forced {
                     self.finish_transaction(transaction, false, true, description);
                     return;
                 }
-                // Step 2.5: Queue a database task to run these steps:
+                // Step 2.5 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Queue a database task to run these steps:
                 // Note: Steps 2.5.1-2.5.4 run in content in handle_transaction_complete.
                 if let Some(reply) = reply {
                     self.send_task(
@@ -2086,7 +2650,7 @@ impl IndexedDbManager {
             }
             Err(error) => {
                 log::error!("failed to commit IndexedDB transaction: {error}");
-                // Step 2.4: If an error occurs while writing the changes to the database, then run abort a transaction with transaction and an appropriate type for the error, for example a QuotaExceededError or an "UnknownError" DOMException, and terminate these steps.
+                // Step 2.4 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: If an error occurs while writing the changes to the database, then run abort a transaction with transaction and an appropriate type for the error, for example a QuotaExceededError or an "UnknownError" DOMException, and terminate these steps.
                 let aborted = self
                     .transactions
                     .get(&transaction)
@@ -2098,11 +2662,15 @@ impl IndexedDbManager {
                         trace_state_id(transaction)
                     );
                 }
-                if let Some(tx) = self.transactions.get_mut(&transaction) {
-                    tx.job_in_flight = false;
-                    if let Some(connection) = connection {
-                        tx.sqlite = Some(*connection);
-                    }
+                let Some(tx) = self.transactions.get_mut(&transaction) else {
+                    panic!(
+                        "TypeOK: transaction {} disappeared while handling commit error",
+                        trace_state_id(transaction)
+                    );
+                };
+                tx.job_in_flight = false;
+                if let Some(connection) = connection {
+                    tx.sqlite = Some(*connection);
                 }
                 self.request_abort(
                     transaction,
@@ -2117,6 +2685,9 @@ impl IndexedDbManager {
 
     /// <https://w3c.github.io/IndexedDB/#abort-a-transaction>
     fn request_abort(&mut self, id: IdbStateId, error: Option<IdbError>) {
+        // Note: a forced close or a parallel abort can finish a transaction before
+        // a late abort message arrives; the model keeps finished slots, so no
+        // transaction is present here in that case.
         let Some(tx) = self.transactions.get_mut(&id) else {
             return;
         };
@@ -2155,7 +2726,7 @@ impl IndexedDbManager {
             .get(&id)
             .map(|tx| tx.request_list.clone())
             .unwrap_or_default();
-        // Step 6: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
+        // Step 6 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
         for request in requests {
             self.send_task(
                 reply,
@@ -2164,7 +2735,7 @@ impl IndexedDbManager {
                 },
             );
         }
-        // Step 7: Queue a database task to run these steps:
+        // Step 7 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Queue a database task to run these steps:
         self.send_task(
             reply,
             IdbTask::TransactionAborted {
@@ -2176,19 +2747,30 @@ impl IndexedDbManager {
     /// Dispatches the worker job that rolls back the aborted transaction (<https://w3c.github.io/IndexedDB/#abort-a-transaction> step 2).
     fn dispatch_abort(&mut self, id: IdbStateId) {
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: abort dispatch for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
-        if tx.finished || !tx.aborted || tx.job_in_flight {
-            return;
-        }
+        assert!(
+            !tx.finished && tx.aborted && !tx.job_in_flight,
+            "TypeOK: transaction {} cannot dispatch abort (finished={}, aborted={}, job_in_flight={})",
+            trace_state_id(id),
+            tx.finished,
+            tx.aborted,
+            tx.job_in_flight
+        );
         let Some(abort_requested) = tx.abort_requested.take() else {
-            return;
+            panic!(
+                "TypeOK: aborted transaction {} has no requested abort",
+                trace_state_id(id)
+            );
         };
         if let Some(connection) = tx.sqlite.take() {
             tx.job_in_flight = true;
             tx.abort_requested = Some(abort_requested);
             let upgrade_path = if tx.mode == IdbTransactionMode::Versionchange {
-                Some(store::database_path(
+                Some(sqlite::database_path(
                     &self.root,
                     &tx.database_key.0,
                     &tx.database_key.1,
@@ -2221,8 +2803,16 @@ impl IndexedDbManager {
             log::error!("IndexedDB abort rollback failed: {error}");
         }
         let Some(tx) = self.transactions.get_mut(&transaction) else {
-            return;
+            panic!(
+                "TypeOK: abort completion for unknown transaction {}",
+                trace_state_id(transaction)
+            );
         };
+        assert!(
+            tx.job_in_flight,
+            "TypeOK: abort completion for transaction {} without a job in flight",
+            trace_state_id(transaction)
+        );
         tx.job_in_flight = false;
         tx.sqlite = None;
         let abort_error = tx.abort_requested.take().flatten();
@@ -2241,15 +2831,19 @@ impl IndexedDbManager {
         self.finish_transaction(transaction, false, false, description);
     }
 
-    /// Releases the transaction after content reports its complete event was dispatched.
+    /// Releases the transaction after content reports its complete event of step 2.5.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction> was dispatched.
     fn complete_transaction_committed_message(&mut self, id: IdbStateId) {
-        let Some(description) = self
-            .transactions
-            .get(&id)
-            .map(|tx| tx.committed_description.clone())
-        else {
+        // Note: a forced close finishes a committed transaction before content
+        // sends its complete-event message; the model keeps the finished slot.
+        let Some(tx) = self.transactions.get(&id) else {
             return;
         };
+        assert!(
+            tx.changes_written,
+            "CommitIsSent: complete event reported for transaction {} before its changes were written",
+            trace_state_id(id)
+        );
+        let description = tx.committed_description.clone();
         self.finish_transaction(id, false, true, description);
     }
 
@@ -2262,11 +2856,16 @@ impl IndexedDbManager {
         description: Option<IdbDatabaseDescription>,
     ) {
         let Some(tx) = self.transactions.get_mut(&id) else {
-            return;
+            panic!(
+                "TypeOK: finish for unknown transaction {}",
+                trace_state_id(id)
+            );
         };
-        if tx.finished {
-            return;
-        }
+        assert!(
+            !tx.finished,
+            "TypeOK: transaction {} finished twice",
+            trace_state_id(id)
+        );
         tx.finished = true;
         let connection_id = tx.connection;
         let is_upgrade = tx.mode == IdbTransactionMode::Versionchange;
@@ -2318,18 +2917,22 @@ impl IndexedDbManager {
             "WaitForUpgradeTransactionToFinish",
             trace_state_id(open_id)
         );
-        let close_pending = self
-            .connections
-            .get(&connection_id)
-            .is_some_and(|state| state.close_pending);
+        let Some(open_request) = self.open_requests.get(&open_id) else {
+            panic!(
+                "UpgradeTransactionIsLive: open request {} disappeared while waiting for its upgrade transaction",
+                trace_state_id(open_id)
+            );
+        };
+        let Some(connection) = self.connections.get(&connection_id) else {
+            panic!(
+                "ClosedConnectionHasNoLiveTransaction: upgrade connection {} disappeared while waiting for its transaction",
+                trace_state_id(connection_id)
+            );
+        };
+        let close_pending = connection.close_pending;
         if committed && !close_pending {
-            let fallback_version = self
-                .open_requests
-                .get(&open_id)
-                .map(|request| request.target_version)
-                .unwrap_or(0);
             let description = description.unwrap_or(IdbDatabaseDescription {
-                version: fallback_version,
+                version: open_request.target_version,
                 stores: Vec::new(),
             });
             self.finish_open_success(open_id, description);
@@ -2344,6 +2947,7 @@ impl IndexedDbManager {
         }
     }
 
+    /// Force-closes every connection and open request owned by a destroyed event loop using <https://w3c.github.io/IndexedDB/#close-a-database-connection>.
     fn force_close_event_loop_connections(&mut self, env: EventLoopId) {
         let mut ids: HashSet<IdbStateId> = self
             .connections
@@ -2363,24 +2967,28 @@ impl IndexedDbManager {
         }
     }
 
-    /// <https://w3c.github.io/IndexedDB/#close-a-database-connection>
+    /// Force-closes a connection owned by a destroyed event loop using the forced flag of <https://w3c.github.io/IndexedDB/#close-a-database-connection>.
     fn force_close_a_database_connection(&mut self, id: IdbStateId) {
         let connection = self.connections.get(&id).cloned();
         let is_open = connection.as_ref().is_some_and(|state| !state.forced);
         if is_open {
-            // Step 1: Set connection’s close pending flag to true.
-            // Step 2: If the forced flag is true, then for each transaction created using connection run abort a transaction with transaction and a newly created "AbortError" DOMException.
-            // Step 3: Wait for all transactions created using connection to complete. Once they are complete, connection is closed.
-            // Step 4: If the forced flag is true, then fire an event named close at connection.
+            // Step 1 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>: Set connection’s close pending flag to true.
+            // Step 2 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>: If the forced flag is true, then for each transaction created using connection run abort a transaction with transaction and a newly created "AbortError" DOMException.
+            // Step 3 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>: Wait for all transactions created using connection to complete. Once they are complete, connection is closed.
+            // Step 4 of <https://w3c.github.io/IndexedDB/#close-a-database-connection>: If the forced flag is true, then fire an event named close at connection.
             verification::tla_log!(
                 self.tracer, -> "IndexedDB",
                 "ForceCloseADatabaseConnection",
                 trace_state_id(id)
             );
-            if let Some(state) = self.connections.get_mut(&id) {
-                state.close_pending = true;
-                state.forced = true;
-            }
+            let Some(state) = self.connections.get_mut(&id) else {
+                panic!(
+                    "ClosedConnectionHasNoLiveTransaction: connection {} disappeared during forced close",
+                    trace_state_id(id)
+                );
+            };
+            state.close_pending = true;
+            state.forced = true;
             if let Some(request) = self.open_requests.get_mut(&id) {
                 request.reply = None;
             }

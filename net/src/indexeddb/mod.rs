@@ -6,7 +6,7 @@ mod key;
 mod manager;
 mod operations;
 mod pool;
-mod storage;
+mod sqlite;
 
 pub(crate) use manager::IndexedDbHandle;
 

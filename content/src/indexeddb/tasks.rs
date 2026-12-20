@@ -1096,23 +1096,30 @@ fn handle_settle_databases(
     };
     match result {
         Ok(databases) => {
-            // Step 4.4 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Queue a database task to resolve p with result.
-            // Note: steps 4.1-4.3 ran in the network process's Databases job.
+            // Step 4.2 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Let result be a new list.
             let array = ec.create_empty_array();
             let length_key = ec.property_key_from_str("length");
             let length_value = ec.value_from_number(databases.len() as f64);
             ec.create_data_property(array.clone(), length_key, length_value)?;
+            // Step 4.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: For each db of databases:
+            // Note: sqlite::list_databases ran step 4.1 and skipped version 0 for step 4.3.1.
             for (index, (name, version)) in databases.iter().enumerate() {
+                // Step 4.3.2 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Let info be a new IDBDatabaseInfo dictionary.
                 let info = ec.create_plain_object(None);
+                // Step 4.3.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Set info’s name dictionary member to db’s name.
                 let name_key = ec.property_key_from_str("name");
                 let name_value = ec.value_from_string(ec.js_string_from_utf16(&name.0));
                 ec.set(info.clone(), name_key, name_value, true)?;
+                // Step 4.3.4 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Set info’s version dictionary member to db’s version.
                 let version_key = ec.property_key_from_str("version");
                 let version_value = ec.value_from_number(*version as f64);
                 ec.set(info.clone(), version_key, version_value, true)?;
+                // Step 4.3.5 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Append info to result.
                 let key = ec.property_key_from_index(index as u32);
                 ec.create_data_property(array.clone(), key, Types::value_from_object(info))?;
             }
+            // Step 4.4 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Queue a database task to resolve p with result.
+            // Note: this handler runs in the queued database task and resolves p with result.
             resolvers.resolve(Types::value_from_object(array), ec)?;
         }
         Err(error) => {

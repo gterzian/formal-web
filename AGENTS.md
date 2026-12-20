@@ -130,7 +130,9 @@ Every Web-exposed feature (DOM, HTML, Streams, WebAssembly) follows the same
 three-layer split (domain → Web IDL infra → JS bindings glue), with code
 placement dictated by which spec the algorithm comes from.  See
 `content/src/js/bindings/README.md` for the three layers, the binding-side
-rules, and worked examples.
+rules, and worked examples.  These spec-mapping and documentation conventions
+apply to every component that implements a web standard — content, net,
+graphics, embedder, and user agent — not only to content.
 
 When implementing a spec algorithm, every changed file must satisfy these checks
 before the task is considered done.
@@ -164,8 +166,10 @@ before the task is considered done.
    `// Note:` below it naming where the substeps run; do not list the
    substeps that did not execute here.
    **Another algorithm's step carries that algorithm's anchor URL.**  A step
-   comment that quotes a step of an algorithm other than the one the enclosing
-   item implements writes the link inline — `// Step 9 of
+   of the algorithm named by the function's own top anchor is written
+   `// Step N: …` with no URL.  A step comment that quotes a step of an
+   algorithm other than the one the enclosing item implements writes the link
+   inline — `// Step 9 of
    <https://html.spec.whatwg.org/#creating-a-new-browsing-context>: Let agent
    be the result of …` — never a prose name, and a note that names such a
    step cites the same link.  That is what tells `spec.mjs verify` which
@@ -260,6 +264,17 @@ before the task is considered done.
 
 See the "Spec-mapping review" step under "End-of-Task Flow" for the full
 review checklist.
+
+## State-machine invariants
+
+When a component owns state modeled by a TLA+ specification under
+`verification/tla_specs/`, the state-machine code documents each invariant it
+relies on and names the TLA+ invariant it maps to — or the part of that
+invariant the check covers.  Hard assertions (`assert!`/`assert_eq!`, never
+`debug_assert!`) enforce them: a transition, completion, or message handler
+that would break an invariant panics with the model invariant's name instead
+of silently returning.  A no-op handler for a message that can arrive after
+the model's finished object was removed says why in a comment.
 
 # Process Boundaries
 

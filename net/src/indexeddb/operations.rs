@@ -10,7 +10,7 @@ use super::key::{
     ExtractKeyPathResult, compare_keys, extract_a_key_from_a_value_using_a_key_path,
     inject_a_key_into_a_value_using_a_key_path,
 };
-use super::storage::{self as store, IndexCursorPosition};
+use super::sqlite::{self, IndexCursorPosition};
 
 /// Which cursor record a lookup starts after or at (<https://w3c.github.io/IndexedDB/#cursor-position>).
 #[derive(Clone)]
@@ -236,13 +236,13 @@ pub(crate) fn execute_operation(
                 .and_then(|cursor| cursor.current.clone())
                 .ok_or_else(|| IdbError::new("InvalidStateError", "cursor has no value"))?;
             let store_row = match source {
-                IdbSource::ObjectStore { store } => store::load_store_row(connection, store),
-                IdbSource::Index { store, .. } => store::load_store_row(connection, store),
+                IdbSource::ObjectStore { store } => sqlite::load_store_row(connection, store),
+                IdbSource::Index { store, .. } => sqlite::load_store_row(connection, store),
             }
             .map_err(internal_error)?
             .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
             // Step 1 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store>: Remove all records, if any, from store’s list of records with key in range.
-            store::delete_record(connection, &store_row, &current.primary_key)
+            sqlite::delete_record(connection, &store_row, &current.primary_key)
                 .map_err(operation_error)?;
             // Step 3 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store>: Return undefined.
             outcome.result = IdbRequestResult::Undefined;
@@ -252,8 +252,8 @@ pub(crate) fn execute_operation(
                 .and_then(|cursor| cursor.current.clone())
                 .ok_or_else(|| IdbError::new("InvalidStateError", "cursor has no value"))?;
             let store_row = match source {
-                IdbSource::ObjectStore { store } => store::load_store_row(connection, store),
-                IdbSource::Index { store, .. } => store::load_store_row(connection, store),
+                IdbSource::ObjectStore { store } => sqlite::load_store_row(connection, store),
+                IdbSource::Index { store, .. } => sqlite::load_store_row(connection, store),
             }
             .map_err(internal_error)?
             .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
@@ -280,7 +280,7 @@ pub(crate) fn execute_operation(
             // Step 10 of <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>: Let operation be an algorithm to run store a record into an object store with this’s effective object store, clone, this’s effective key, and false.
             // Step 2 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If the no-overwrite flag was given to these steps and is true, and a record already exists in store with its key equal to key, then this operation failed with a "ConstraintError" DOMException. Abort this algorithm without taking any further steps.
             // Step 4 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: Store a record in store containing key as its key and ! StructuredSerializeForStorage(value) as its value. The record is stored in the object store’s list of records such that the list is sorted according to the key of the records in ascending order.
-            store::store_record(connection, &store_row, &current.primary_key, value, false)
+            sqlite::store_record(connection, &store_row, &current.primary_key, value, false)
                 .map_err(operation_error)?;
             outcome.result = IdbRequestResult::Key(Some(current.primary_key));
         }
@@ -288,19 +288,20 @@ pub(crate) fn execute_operation(
     Ok(outcome)
 }
 
-/// Applies one schema change of an upgrade transaction to the SQLite metadata tables.
+/// Persists one schema change of an upgrade transaction to the SQLite metadata tables.
 pub(crate) fn apply_schema_change(
     connection: &Connection,
     change: &SchemaChange,
 ) -> Result<(), String> {
-    let mut description = store::load_database_description(connection)?;
+    let mut description = sqlite::load_database_description(connection)?;
     match change {
         SchemaChange::CreateObjectStore {
             name,
             key_path,
             auto_increment,
         } => {
-            store::create_object_store(connection, name, key_path, *auto_increment)?;
+            // Step 9 of <https://w3c.github.io/IndexedDB/#dom-idbdatabase-createobjectstore>: Let store be a new object store in database. Set the created object store’s name to name. If autoIncrement is true, then the created object store uses a key generator. If keyPath is not null, set the created object store’s key path to keyPath.
+            sqlite::create_object_store(connection, name, key_path, *auto_increment)?;
             description.stores.push(IdbObjectStoreSchema {
                 name: name.clone(),
                 key_path: key_path.clone(),
@@ -312,7 +313,8 @@ pub(crate) fn apply_schema_change(
                 .sort_by(|left, right| left.name.cmp(&right.name));
         }
         SchemaChange::DeleteObjectStore { name } => {
-            store::delete_object_store(connection, name)?;
+            // Step 7 of <https://w3c.github.io/IndexedDB/#dom-idbdatabase-deleteobjectstore>: Destroy store.
+            sqlite::delete_object_store(connection, name)?;
             description.stores.retain(|store| store.name != *name);
         }
         SchemaChange::CreateIndex {
@@ -322,7 +324,8 @@ pub(crate) fn apply_schema_change(
             unique,
             multi_entry,
         } => {
-            store::create_index(
+            // Step 11 of <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-createindex>: Let index be a new index in store. Set index’s name to name, key path to keyPath, unique flag to unique, and multiEntry flag to multiEntry.
+            sqlite::create_index(
                 connection,
                 store_name,
                 name,
@@ -350,7 +353,8 @@ pub(crate) fn apply_schema_change(
             store: store_name,
             index: index_name,
         } => {
-            store::delete_index(connection, store_name, index_name)?;
+            // Step 8 of <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-deleteindex>: Destroy index.
+            sqlite::delete_index(connection, store_name, index_name)?;
             if let Some(store_schema) = description
                 .stores
                 .iter_mut()
@@ -362,7 +366,8 @@ pub(crate) fn apply_schema_change(
             }
         }
         SchemaChange::RenameObjectStore { old_name, new_name } => {
-            store::rename_object_store(connection, old_name, new_name)?;
+            // Step 9 of <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-name>: Set store’s name to name.
+            sqlite::rename_object_store(connection, old_name, new_name)?;
             if let Some(store_schema) = description
                 .stores
                 .iter_mut()
@@ -379,7 +384,8 @@ pub(crate) fn apply_schema_change(
             old_name,
             new_name,
         } => {
-            store::rename_index(connection, store_name, old_name, new_name)?;
+            // Step 9 of <https://w3c.github.io/IndexedDB/#dom-idbindex-name>: Set index’s name to name.
+            sqlite::rename_index(connection, store_name, old_name, new_name)?;
             if let Some(store_schema) = description
                 .stores
                 .iter_mut()
@@ -416,7 +422,7 @@ fn store_a_record_into_an_object_store(
     // Step 1.1.3: If store also uses in-line keys, then run inject a key into a value using a key path with value, key and store’s key path.
     // Step 1.2: Otherwise, run possibly update the key generator for store with key.
     // Note: the in-line key resolution of add or put steps 6-11 is repeated here because content does not send the extracted key.
-    let store_row = store::load_store_row(connection, store_name)
+    let store_row = sqlite::load_store_row(connection, store_name)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
     let mut stored_value = value.clone();
@@ -430,7 +436,7 @@ fn store_a_record_into_an_object_store(
         match extract_a_key_from_a_value_using_a_key_path(&store_row.key_path, value, false) {
             ExtractKeyPathResult::Key(key) => {
                 if store_row.auto_increment {
-                    store::update_key_generator_for_explicit_key(connection, &store_row, &key)
+                    sqlite::possibly_update_the_key_generator(connection, &store_row, &key)
                         .map_err(internal_error)?;
                 }
                 key
@@ -445,7 +451,7 @@ fn store_a_record_into_an_object_store(
                 if !store_row.auto_increment {
                     return Err(IdbError::new("DataError", "the value does not yield a key"));
                 }
-                let generated = store::generate_key(connection, &store_row)
+                let generated = sqlite::generate_key(connection, &store_row)
                     .map_err(operation_error)?
                     .key;
                 if !inject_a_key_into_a_value_using_a_key_path(
@@ -463,12 +469,12 @@ fn store_a_record_into_an_object_store(
         }
     } else if let Some(key) = explicit_key {
         if store_row.auto_increment {
-            store::update_key_generator_for_explicit_key(connection, &store_row, key)
+            sqlite::possibly_update_the_key_generator(connection, &store_row, key)
                 .map_err(internal_error)?;
         }
         key.clone()
     } else if store_row.auto_increment {
-        store::generate_key(connection, &store_row)
+        sqlite::generate_key(connection, &store_row)
             .map_err(operation_error)?
             .key
     } else {
@@ -487,8 +493,8 @@ fn store_a_record_into_an_object_store(
     // Step 5.4: If index’s multiEntry flag is true and index key is an array key, and if index already contains a record with key equal to any of the subkeys of index key, and index’s unique flag is true, then this operation failed with a "ConstraintError" DOMException. Abort this algorithm without taking any further steps.
     // Step 5.5: If index’s multiEntry flag is false, or if index key is not an array key then store a record in index containing index key as its key and key as its value. The record is stored in index’s list of records such that the list is sorted primarily on the records keys, and secondarily on the records values, in ascending order.
     // Step 5.6: If index’s multiEntry flag is true and index key is an array key, then for each subkey of the subkeys of index key store a record in index containing subkey as its key and key as its value. The records are stored in index’s list of records such that the list is sorted primarily on the records keys, and secondarily on the records values, in ascending order.
-    // Note: steps 2-5 execute in storage::store_record on the same SQLite connection.
-    store::store_record(connection, &store_row, &key, &stored_value, no_overwrite)
+    // Note: steps 2-5 execute in sqlite::store_record on the same SQLite connection.
+    sqlite::store_record(connection, &store_row, &key, &stored_value, no_overwrite)
         .map_err(operation_error)?;
     // Step 6: Return key.
     Ok(IdbRequestResult::Key(Some(key)))
@@ -500,11 +506,11 @@ fn retrieve_a_value_from_an_object_store(
     store: &IdbName,
     range: &IdbKeyRange,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store)
+    let store_row = sqlite::load_store_row(connection, store)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
     // Step 1: Let record be the first record in store’s list of records whose key is in range, if any.
-    let record = store::get_record(connection, &store_row, range).map_err(operation_error)?;
+    let record = sqlite::get_record(connection, &store_row, range).map_err(operation_error)?;
     // Step 2: If record was not found, return undefined.
     // Step 3: Let serialized be record’s value. If an error occurs while reading the value from the underlying storage, return a newly created "NotReadableError" DOMException.
     // Step 4: Return ! StructuredDeserialize(serialized, targetRealm).
@@ -518,11 +524,11 @@ fn retrieve_a_key_from_an_object_store(
     store: &IdbName,
     range: &IdbKeyRange,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store)
+    let store_row = sqlite::load_store_row(connection, store)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
     // Step 1: Let record be the first record in store’s list of records whose key is in range, if any.
-    let record = store::get_record(connection, &store_row, range).map_err(operation_error)?;
+    let record = sqlite::get_record(connection, &store_row, range).map_err(operation_error)?;
     // Step 2: If record was not found, return undefined.
     // Step 3: Return the result of converting a key to a value with record’s key.
     // Note: the conversion runs in content in request_result_to_js; this returns the key.
@@ -536,14 +542,15 @@ fn retrieve_a_referenced_value_from_an_index(
     index: &IdbName,
     range: &IdbKeyRange,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store)
+    let store_row = sqlite::load_store_row(connection, store)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
-    let index_id = store::load_index_id(connection, store_row.id, index)
+    let index_id = sqlite::load_index_id(connection, store_row.id, index)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "index not found"))?;
     // Step 1: Let record be the first record in index’s list of records whose key is in range, if any.
-    let record = store::index_first(connection, index_id, range, false).map_err(operation_error)?;
+    let record =
+        sqlite::index_first(connection, index_id, range, false).map_err(operation_error)?;
     // Step 2: If record was not found, return undefined.
     // Step 3: Let serialized be record’s referenced value.
     // Step 4: Return ! StructuredDeserialize(serialized, targetRealm).
@@ -558,14 +565,15 @@ fn retrieve_a_value_from_an_index(
     index: &IdbName,
     range: &IdbKeyRange,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store)
+    let store_row = sqlite::load_store_row(connection, store)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
-    let index_id = store::load_index_id(connection, store_row.id, index)
+    let index_id = sqlite::load_index_id(connection, store_row.id, index)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "index not found"))?;
     // Step 1: Let record be the first record in index’s list of records whose key is in range, if any.
-    let record = store::index_first(connection, index_id, range, false).map_err(operation_error)?;
+    let record =
+        sqlite::index_first(connection, index_id, range, false).map_err(operation_error)?;
     // Step 2: If record was not found, return undefined.
     // Step 3: Return the result of converting a key to a value with record’s value.
     // Note: the conversion runs in content in request_result_to_js; this returns the key.
@@ -581,14 +589,14 @@ fn retrieve_multiple_items_from_an_object_store(
     direction: IdbCursorDirection,
     kind: IdbGetAllKind,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store)
+    let store_row = sqlite::load_store_row(connection, store)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
     // Step 1: If count is not given or is 0 (zero), let count be infinity.
     // Step 2: Let records be an empty list of records.
     // Step 3: If direction is "next" or "nextunique", set records to the first count of store’s list of records whose key is in range.
     // Step 4: If direction is "prev" or "prevunique", set records to the last count of store’s list of records whose key is in range.
-    let records = store::get_store_records(connection, &store_row, range, count, direction)
+    let records = sqlite::get_store_records(connection, &store_row, range, count, direction)
         .map_err(operation_error)?;
     // Step 5: Let list be an empty list.
     // Step 6: For each record of records, switching on kind:
@@ -640,10 +648,10 @@ fn retrieve_multiple_items_from_an_index(
     direction: IdbCursorDirection,
     kind: IdbGetAllKind,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store)
+    let store_row = sqlite::load_store_row(connection, store)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
-    let index_id = store::load_index_id(connection, store_row.id, index)
+    let index_id = sqlite::load_index_id(connection, store_row.id, index)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "index not found"))?;
     // Step 1: If count is not given or is 0 (zero), let count be infinity.
@@ -651,7 +659,7 @@ fn retrieve_multiple_items_from_an_index(
     // Step 3: Switching on direction:
     // Step 3.1: Set records to the first count of index’s list of records whose key is in range.
     // Step 3.6: Set records to the last count of index’s list of records whose key is in range.
-    let rows = store::index_records(connection, index_id, range, count, direction)
+    let rows = sqlite::index_records(connection, index_id, range, count, direction)
         .map_err(operation_error)?;
     // Step 4: Let list be an empty list.
     // Step 5: For each record of records, switching on kind:
@@ -698,12 +706,12 @@ fn delete_records_from_an_object_store(
     store_name: &IdbName,
     range: &IdbKeyRange,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store_name)
+    let store_row = sqlite::load_store_row(connection, store_name)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
     // Step 1: Remove all records, if any, from store’s list of records with key in range.
     // Step 2: For each index which references store, remove every record from index’s list of records whose value is in range, if any such records exist.
-    store::delete_records_in_range(connection, &store_row, range).map_err(operation_error)?;
+    sqlite::delete_records_in_range(connection, &store_row, range).map_err(operation_error)?;
     // Step 3: Return undefined.
     Ok(IdbRequestResult::Undefined)
 }
@@ -713,12 +721,12 @@ fn clear_an_object_store(
     connection: &Connection,
     store_name: &IdbName,
 ) -> Result<IdbRequestResult, IdbError> {
-    let store_row = store::load_store_row(connection, store_name)
+    let store_row = sqlite::load_store_row(connection, store_name)
         .map_err(internal_error)?
         .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
     // Step 1: Remove all records from store.
     // Step 2: In all indexes which reference store, remove all records.
-    store::clear_records(connection, &store_row).map_err(operation_error)?;
+    sqlite::clear_records(connection, &store_row).map_err(operation_error)?;
     // Step 3: Return undefined.
     Ok(IdbRequestResult::Undefined)
 }
@@ -731,24 +739,25 @@ fn count_the_records_in_a_range(
 ) -> Result<IdbRequestResult, IdbError> {
     match source {
         IdbSource::ObjectStore { store } => {
-            let store_row = store::load_store_row(connection, store)
+            let store_row = sqlite::load_store_row(connection, store)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
             // Step 1: Let count be the number of records, if any, in source’s list of records with key in range.
             let count =
-                store::count_records(connection, &store_row, range).map_err(operation_error)?;
+                sqlite::count_records(connection, &store_row, range).map_err(operation_error)?;
             // Step 2: Return count.
             Ok(IdbRequestResult::Count(count))
         }
         IdbSource::Index { store, index } => {
-            let store_row = store::load_store_row(connection, store)
+            let store_row = sqlite::load_store_row(connection, store)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
-            let index_id = store::load_index_id(connection, store_row.id, index)
+            let index_id = sqlite::load_index_id(connection, store_row.id, index)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "index not found"))?;
             // Step 1: Let count be the number of records, if any, in source’s list of records with key in range.
-            let count = store::index_count(connection, index_id, range).map_err(operation_error)?;
+            let count =
+                sqlite::index_count(connection, index_id, range).map_err(operation_error)?;
             // Step 2: Return count.
             Ok(IdbRequestResult::Count(count))
         }
@@ -779,7 +788,7 @@ fn iterate_a_cursor(
         IdbSource::ObjectStore { store } => {
             // Step 9: While count is greater than 0:
             // Step 9.1: Switch on direction:
-            let store_row = store::load_store_row(connection, store)
+            let store_row = sqlite::load_store_row(connection, store)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
             let store_position = match &search {
@@ -787,7 +796,7 @@ fn iterate_a_cursor(
                 Some(CursorSearch::PairInclusive(key, _)) => Some((key, true)),
                 None => position.as_ref().map(|(key, _)| (key, false)),
             };
-            let record = store::store_cursor_next(
+            let record = sqlite::store_cursor_next(
                 connection,
                 &store_row,
                 cursor.range.as_ref(),
@@ -808,10 +817,10 @@ fn iterate_a_cursor(
             }))
         }
         IdbSource::Index { store, index } => {
-            let store_row = store::load_store_row(connection, store)
+            let store_row = sqlite::load_store_row(connection, store)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "object store not found"))?;
-            let index_id = store::load_index_id(connection, store_row.id, index)
+            let index_id = sqlite::load_index_id(connection, store_row.id, index)
                 .map_err(internal_error)?
                 .ok_or_else(|| IdbError::new("NotFoundError", "index not found"))?;
             let unique = matches!(
@@ -833,7 +842,7 @@ fn iterate_a_cursor(
                     }
                 }),
             };
-            let row = store::index_cursor_next(
+            let row = sqlite::index_cursor_next(
                 connection,
                 index_id,
                 cursor.range.as_ref(),

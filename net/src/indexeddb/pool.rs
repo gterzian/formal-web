@@ -1,3 +1,5 @@
+//! Blocking SQLite jobs for the parallel side of <https://w3c.github.io/IndexedDB/>.
+
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
@@ -9,16 +11,18 @@ use ipc_messages::indexeddb::{
 use rusqlite::Connection;
 
 use super::operations::{self, CursorState, OperationOutcome, SchemaChange};
-use super::storage as store;
+use super::sqlite;
 
 /// One blocking SQLite job dispatched to a worker thread.
 pub(crate) enum DatabaseJob {
+    /// Reads the database description for step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
     DescribeDatabase {
         open_request: IdbStateId,
 
         path: PathBuf,
     },
 
+    /// Lists the databases in storageKey for steps 4.1-4.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>.
     ListDatabases {
         reply: IdbReplyTarget,
 
@@ -29,12 +33,14 @@ pub(crate) enum DatabaseJob {
         storage_key: String,
     },
 
+    /// Deletes the database file for step 11 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
     DeleteDatabaseFile {
         open_request: IdbStateId,
 
         path: PathBuf,
     },
 
+    /// Creates the database when needed (step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>) and starts the upgrade transaction (steps 2, 6, 7, 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>).
     BeginUpgrade {
         open_request: IdbStateId,
 
@@ -45,6 +51,7 @@ pub(crate) enum DatabaseJob {
         target_version: u64,
     },
 
+    /// Opens and begins the SQLite transaction for <https://w3c.github.io/IndexedDB/#transaction-start>.
     StartTransaction {
         transaction: IdbStateId,
 
@@ -57,6 +64,7 @@ pub(crate) enum DatabaseJob {
         durability: IdbTransactionDurability,
     },
 
+    /// Performs the operation of step 5.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request> inside a savepoint.
     ExecuteRequest {
         transaction: IdbStateId,
 
@@ -71,6 +79,7 @@ pub(crate) enum DatabaseJob {
         cursor: Option<Box<CursorState>>,
     },
 
+    /// Persists one schema change made by an upgrade transaction method.
     ApplySchemaChange {
         transaction: IdbStateId,
 
@@ -79,6 +88,7 @@ pub(crate) enum DatabaseJob {
         change: Box<SchemaChange>,
     },
 
+    /// Writes the transaction’s outstanding changes for step 2.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>.
     CommitTransaction {
         transaction: IdbStateId,
 
@@ -87,6 +97,7 @@ pub(crate) enum DatabaseJob {
         upgrade_path: Option<PathBuf>,
     },
 
+    /// Reverts the transaction’s changes for step 2 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>.
     AbortTransaction {
         transaction: IdbStateId,
 
@@ -166,8 +177,12 @@ pub(crate) enum JobCompletion {
 }
 
 /// The worker pool executing blocking SQLite database jobs.
+///
+/// Dropping the pool closes the job channel, which ends every worker's receive
+/// loop, then joins every worker.
 pub(crate) struct DbThreadPool {
-    /// Channel to the worker threads, or `None` if no worker spawned.
+    /// Channel to the worker threads, or `None` if no worker spawned; taking it
+    /// on drop closes the channel and ends the worker loops.
     sender: Option<Sender<DatabaseJob>>,
 
     /// Worker threads, joined on drop.
@@ -188,6 +203,8 @@ impl DbThreadPool {
             let worker = std::thread::Builder::new()
                 .name(format!("idb-db-worker-{index}"))
                 .spawn(move || {
+                    // Every worker's loop exits when the channel closes: DbThreadPool::drop
+                    // takes the sender, so receiver.recv() returns Err and the join completes.
                     while let Ok(job) = receiver.recv() {
                         let completion = execute_job(job);
                         if let Err(error) = completion_sender.send(completion) {
@@ -221,6 +238,8 @@ impl DbThreadPool {
 
 impl Drop for DbThreadPool {
     fn drop(&mut self) {
+        // Taking the sender drops the last job-channel sender, so every worker's
+        // receive loop exits before the joins below.
         self.sender.take();
         for worker in self.workers.drain(..) {
             if let Err(error) = worker.join() {
@@ -301,7 +320,9 @@ fn panic_completion(job: &DatabaseJob) -> JobCompletion {
 fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
     match job {
         DatabaseJob::DescribeDatabase { open_request, path } => {
-            let result = store::describe_database_file(&path)
+            // Step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: Let db be the database named name in storageKey, or null otherwise.
+            // Step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
+            let result = sqlite::describe_database_file(&path)
                 .map_err(|error| IdbError::new("UnknownError", &error));
             JobCompletion::DatabaseDescribed {
                 open_request,
@@ -314,7 +335,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
             root,
             storage_key,
         } => {
-            let result = store::list_databases(&root, &storage_key).map_err(|error| {
+            let result = sqlite::list_databases(&root, &storage_key).map_err(|error| {
                 log::error!("failed to list IndexedDB databases: {error}");
                 IdbError::new("UnknownError", &error)
             });
@@ -325,7 +346,8 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
             }
         }
         DatabaseJob::DeleteDatabaseFile { open_request, path } => {
-            let result = store::delete_database_file(&path).map_err(|error| {
+            // Step 11 of <https://w3c.github.io/IndexedDB/#delete-a-database>: Delete db. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
+            let result = sqlite::delete_database_file(&path).map_err(|error| {
                 log::error!("failed to delete IndexedDB database: {error}");
                 IdbError::new("UnknownError", &error)
             });
@@ -377,6 +399,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
                         "the request could not be started",
                     ))
                 } else {
+                    // Step 5.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Let result be the result of performing operation.
                     let result = operations::execute_operation(
                         &connection,
                         &source,
@@ -392,6 +415,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
                             }
                         }
                         Err(_) => {
+                            // Step 5.4 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: If result is an error, then revert all changes made by operation.
                             if let Err(error) = connection.execute_batch(&format!(
                                 "ROLLBACK TO {savepoint}; RELEASE {savepoint}"
                             )) {
@@ -433,6 +457,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
             upgrade_path,
         } => {
             let mut commit_error = None;
+            // Step 2.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Attempt to write any outstanding changes made by transaction to the database, considering transaction’s durability hint.
             if let Some(connection) = connection.as_deref()
                 && let Err(error) = connection.execute_batch("COMMIT")
             {
@@ -448,7 +473,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
             }
             drop(connection);
             let description = match upgrade_path.as_ref() {
-                Some(path) => match store::describe_database_file(path) {
+                Some(path) => match sqlite::describe_database_file(path) {
                     Ok(description) => description,
                     Err(error) => {
                         log::error!("failed to describe committed IndexedDB database: {error}");
@@ -469,6 +494,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
             upgrade_path,
         } => {
             let mut error = None;
+            // Step 2 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: All the changes made to the database by the transaction are reverted. For upgrade transactions this includes changes to the set of object stores and indexes, as well as the change to the version. Any object stores and indexes which were created during the transaction are now considered deleted for the purposes of other algorithms.
             if let Some(connection) = connection.as_deref()
                 && let Err(rollback_error) = connection.execute_batch("ROLLBACK")
             {
@@ -476,7 +502,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
                 log::error!("failed to roll back IndexedDB transaction: {rollback_error}");
             }
             let description = match upgrade_path.as_ref() {
-                Some(path) => match store::describe_database_file(path) {
+                Some(path) => match sqlite::describe_database_file(path) {
                     Ok(description) => description,
                     Err(describe_error) => {
                         log::error!(
@@ -493,7 +519,7 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
                 && description
                     .as_ref()
                     .is_some_and(|description| description.version == 0)
-                && let Err(delete_error) = store::delete_database_file(path)
+                && let Err(delete_error) = sqlite::delete_database_file(path)
             {
                 log::error!("failed to delete aborted first-upgrade database: {delete_error}");
                 error = error.or(Some(delete_error));
@@ -507,24 +533,27 @@ fn execute_job_inner(job: DatabaseJob) -> JobCompletion {
     }
 }
 
+/// Runs the SQLite side of step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and steps 2, 6, 7 and 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>.
 fn begin_upgrade(
     path: &std::path::Path,
     name: &IdbName,
     target_version: u64,
 ) -> Result<(Connection, IdbDatabaseDescription), IdbError> {
     let created = !path.exists();
+    // Step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection>: If db is null, let db be a new database with name name, version 0 (zero), and with no object stores. If this fails for any reason, return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
+    // Note: the database file is created when the upgrade job begins; describe_database_file returned null for the absent database.
     if created {
-        store::create_database_file(path, name).map_err(|error| {
+        sqlite::create_database_file(path, name).map_err(|error| {
             log::error!("failed to create IndexedDB database: {error}");
             IdbError::new("UnknownError", &error)
         })?;
     }
     let cleanup = |path: &std::path::Path| {
-        if created && let Err(error) = store::delete_database_file(path) {
+        if created && let Err(error) = sqlite::delete_database_file(path) {
             log::error!("failed to clean up created IndexedDB database: {error}");
         }
     };
-    let connection = match store::open_connection(path) {
+    let connection = match sqlite::open_connection(path) {
         Ok(connection) => connection,
         Err(error) => {
             log::error!("failed to open IndexedDB database: {error}");
@@ -532,7 +561,12 @@ fn begin_upgrade(
             return Err(IdbError::new("UnknownError", &error));
         }
     };
-    let old_description = match store::load_database_description(&connection) {
+    // Step 2 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Let transaction be a new upgrade transaction with connection used as connection.
+    // Step 6 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Start transaction.
+    // Step 7 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Let old version be db’s version.
+    // Step 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database>: Set db’s version to version. This change is considered part of the transaction, and so if the transaction is aborted, this change is reverted.
+    // Note: the old version is read from the committed database before prepare_connection starts the SQLite transaction; the transaction is started before the version is updated so ROLLBACK reverts it.
+    let old_description = match sqlite::load_database_description(&connection) {
         Ok(description) => description,
         Err(error) => {
             log::error!("failed to read IndexedDB database: {error}");
@@ -541,7 +575,7 @@ fn begin_upgrade(
             return Err(IdbError::new("UnknownError", &error));
         }
     };
-    if let Err(error) = store::prepare_connection(
+    if let Err(error) = sqlite::prepare_connection(
         &connection,
         IdbTransactionMode::Versionchange,
         IdbTransactionDurability::Default,
@@ -551,7 +585,7 @@ fn begin_upgrade(
         cleanup(path);
         return Err(IdbError::new("UnknownError", &error));
     }
-    if let Err(error) = store::set_database_version(&connection, target_version) {
+    if let Err(error) = sqlite::set_database_version(&connection, target_version) {
         log::error!("failed to set upgrade version: {error}");
         drop(connection);
         cleanup(path);
@@ -560,6 +594,7 @@ fn begin_upgrade(
     Ok((connection, old_description))
 }
 
+/// Opens the database file and begins the SQLite transaction for the transaction's mode and durability hint.
 fn start_transaction(
     path: &std::path::Path,
     name: &IdbName,
@@ -567,16 +602,16 @@ fn start_transaction(
     durability: IdbTransactionDurability,
 ) -> Result<Connection, IdbError> {
     if !path.exists() {
-        store::create_database_file(path, name).map_err(|error| {
+        sqlite::create_database_file(path, name).map_err(|error| {
             log::error!("failed to create database for transaction: {error}");
             IdbError::new("UnknownError", &error)
         })?;
     }
-    let connection = store::open_connection(path).map_err(|error| {
+    let connection = sqlite::open_connection(path).map_err(|error| {
         log::error!("failed to open database for transaction: {error}");
         IdbError::new("UnknownError", &error)
     })?;
-    if let Err(error) = store::prepare_connection(&connection, mode, durability) {
+    if let Err(error) = sqlite::prepare_connection(&connection, mode, durability) {
         log::error!("failed to begin transaction: {error}");
         return Err(IdbError::new("UnknownError", &error));
     }

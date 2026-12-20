@@ -44,11 +44,14 @@ the file uses and look it up as written.
 Look up any cross-reference by its exact URL fragment. Split a full URL before
 `#` as `<spec-url>` and after `#` as `<id>`.
 
-**Truncated dfn → scroll to section.** A `<dfn>` is inline inside a `<p>`, so
-`lookup` on it cannot reach the algorithm `<ol>` that is a sibling of the
-`<p>`. When the result looks incomplete, read the `Section:` line and look up
-that heading id next. For example, `queue-a-microtask` truncates; `queuing-tasks`
-renders the full algorithm.
+**Dfn inside an algorithm container.** A `<dfn>` inside a Bikeshed-style
+`<div class="algorithm" data-algorithm>` has its steps in the enclosing
+container's `<ol>`, so `lookup` renders that container's full step list.
+**Truncated dfn → scroll to section.** A `<dfn>` in plain prose is inline
+inside a `<p>`, so `lookup` on it cannot reach the algorithm `<ol>` that is a
+sibling of the `<p>`. When the result looks incomplete, read the `Section:` line
+and look up that heading id next. For example, `queue-a-microtask` truncates;
+`queuing-tasks` renders the full algorithm.
 
 **Truncated section → read the reference instead.** Some algorithms are
 rendered far from the heading they live under, so even `lookup` on the section

@@ -1,4 +1,5 @@
-//! <https://w3c.github.io/IndexedDB/#constructs>
+//! SQLite backing store for the constructs and database operations of
+//! <https://w3c.github.io/IndexedDB/>.
 
 use std::path::{Path, PathBuf};
 
@@ -65,6 +66,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS index_record_unique_keys
     ON index_record (index_id, key) WHERE is_unique = 1;
 "#;
 
+/// Encodes an Indexed Database name as UTF-16BE bytes for SQLite BLOB columns.
 pub(crate) fn name_blob(name: &IdbName) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(name.0.len() * 2);
     for unit in &name.0 {
@@ -73,6 +75,7 @@ pub(crate) fn name_blob(name: &IdbName) -> Vec<u8> {
     bytes
 }
 
+/// Decodes an Indexed Database name from its UTF-16BE BLOB column.
 pub(crate) fn name_from_blob(bytes: &[u8]) -> IdbName {
     IdbName(
         bytes
@@ -82,10 +85,12 @@ pub(crate) fn name_from_blob(bytes: &[u8]) -> IdbName {
     )
 }
 
+/// Serializes a record value for the `record` table.
 pub(crate) fn encode_value(record: &SerializedRecord) -> Result<Vec<u8>, String> {
     postcard::to_allocvec(record).map_err(|error| format!("failed to serialize record: {error}"))
 }
 
+/// Deserializes a record value from the `record` table.
 pub(crate) fn decode_value(bytes: &[u8]) -> Result<SerializedRecord, String> {
     match postcard::from_bytes(bytes) {
         Ok(record) => Ok(record),
@@ -101,12 +106,14 @@ pub(crate) fn decode_value(bytes: &[u8]) -> Result<SerializedRecord, String> {
 const STORAGE_PATH_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x1db5_7a9e_3f60_4c2d_9a11_6c7e_8d0f_2b31);
 
+/// Hashes a storage key or database name for a filesystem path.
 fn storage_key_hash(bytes: &[u8]) -> String {
     uuid::Uuid::new_v5(&STORAGE_PATH_NAMESPACE, bytes)
         .simple()
         .to_string()
 }
 
+/// Returns the SQLite file path for the database named name in storageKey.
 pub(crate) fn database_path(root: &Path, storage_key: &str, name: &IdbName) -> PathBuf {
     let key_bytes: Vec<u8> = storage_key
         .encode_utf16()
@@ -122,6 +129,7 @@ pub(crate) fn database_path(root: &Path, storage_key: &str, name: &IdbName) -> P
     root.join(key_name).join(format!("{db_name}.sqlite"))
 }
 
+/// Returns the directory holding all databases for storageKey.
 pub(crate) fn storage_key_directory(root: &Path, storage_key: &str) -> PathBuf {
     let key_bytes: Vec<u8> = storage_key
         .encode_utf16()
@@ -130,6 +138,7 @@ pub(crate) fn storage_key_directory(root: &Path, storage_key: &str) -> PathBuf {
     root.join(storage_key_hash(&key_bytes))
 }
 
+/// Creates the database file for step 6 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> with version 0 and no object stores.
 pub(crate) fn create_database_file(path: &Path, name: &IdbName) -> Result<Connection, String> {
     if let Some(parent) = path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
@@ -150,10 +159,12 @@ pub(crate) fn create_database_file(path: &Path, name: &IdbName) -> Result<Connec
     Ok(connection)
 }
 
+/// Opens the SQLite connection used by the database connection or transaction jobs.
 pub(crate) fn open_connection(path: &Path) -> Result<Connection, String> {
     Connection::open(path).map_err(|error| format!("failed to open database: {error}"))
 }
 
+/// Begins the SQLite transaction for a transaction construct's mode and durability hint.
 pub(crate) fn prepare_connection(
     connection: &Connection,
     mode: IdbTransactionMode,
@@ -178,6 +189,7 @@ pub(crate) fn prepare_connection(
     Ok(())
 }
 
+/// Persists step 8 of <https://w3c.github.io/IndexedDB/#upgrade-a-database> inside the upgrade transaction.
 pub(crate) fn set_database_version(connection: &Connection, version: u64) -> Result<(), String> {
     connection
         .execute(
@@ -188,6 +200,7 @@ pub(crate) fn set_database_version(connection: &Connection, version: u64) -> Res
         .map(|_| ())
 }
 
+/// Reads the database name, version and object stores for step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and <https://w3c.github.io/IndexedDB/#delete-a-database>.
 pub(crate) fn load_database_description(
     connection: &Connection,
 ) -> Result<IdbDatabaseDescription, String> {
@@ -230,6 +243,7 @@ pub(crate) fn load_database_description(
     })
 }
 
+/// Reads the indexes of one object store as part of the database description.
 pub(crate) fn load_indexes(
     connection: &Connection,
     store_id: i64,
@@ -258,6 +272,7 @@ pub(crate) fn load_indexes(
     Ok(indexes)
 }
 
+/// Reads the database named name in storageKey, or returns null, for step 4 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and step 4 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
 pub(crate) fn describe_database_file(
     path: &Path,
 ) -> Result<Option<IdbDatabaseDescription>, String> {
@@ -282,10 +297,12 @@ pub(crate) fn describe_database_file(
         })
 }
 
+/// Lists the databases in storageKey for steps 4.1-4.3 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>.
 pub(crate) fn list_databases(
     root: &Path,
     storage_key: &str,
 ) -> Result<Vec<(IdbName, u64)>, String> {
+    // Step 4.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: Let databases be the set of databases in storageKey. If this cannot be determined for any reason, then queue a database task to reject p with an appropriate error (e.g. an "UnknownError" DOMException) and terminate these steps.
     let directory = storage_key_directory(root, storage_key);
     let mut databases = Vec::new();
     let entries = match std::fs::read_dir(&directory) {
@@ -309,9 +326,11 @@ pub(crate) fn list_databases(
         let Ok(description) = load_database_description(&connection) else {
             continue;
         };
+        // Step 4.3.1 of <https://w3c.github.io/IndexedDB/#dom-idbfactory-databases>: If db’s version is 0, then continue.
         if description.version == 0 {
             continue;
         }
+        // Note: steps 4.3.2-4.3.5 build the IDBDatabaseInfo dictionaries in content in handle_settle_databases.
         let Ok(name) =
             connection.query_row("SELECT name FROM database_info WHERE id = 1", [], |row| {
                 row.get::<_, Vec<u8>>(0)
@@ -325,6 +344,7 @@ pub(crate) fn list_databases(
     Ok(databases)
 }
 
+/// Deletes the database file for step 11 of <https://w3c.github.io/IndexedDB/#delete-a-database>.
 pub(crate) fn delete_database_file(path: &Path) -> Result<(), String> {
     let mut paths = vec![path.to_path_buf()];
     let mut wal = path.as_os_str().to_os_string();
@@ -360,6 +380,7 @@ pub(crate) struct StoreRow {
     pub key_generator_current: i64,
 }
 
+/// Reads the object store named name for the object store algorithms.
 pub(crate) fn load_store_row(
     connection: &Connection,
     name: &IdbName,
@@ -383,6 +404,7 @@ pub(crate) fn load_store_row(
         .map_err(|error| format!("failed to read object store: {error}"))
 }
 
+/// Persists step 9 of <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-name> in SQLite.
 pub(crate) fn rename_object_store(
     connection: &Connection,
     old_name: &IdbName,
@@ -403,6 +425,7 @@ pub(crate) fn rename_object_store(
     Ok(())
 }
 
+/// Persists step 9 of <https://w3c.github.io/IndexedDB/#dom-idbindex-name> in SQLite.
 pub(crate) fn rename_index(
     connection: &Connection,
     store: &IdbName,
@@ -427,6 +450,7 @@ pub(crate) fn rename_index(
     Ok(())
 }
 
+/// Persists step 9 of <https://w3c.github.io/IndexedDB/#dom-idbdatabase-createobjectstore> in SQLite.
 pub(crate) fn create_object_store(
     connection: &Connection,
     name: &IdbName,
@@ -447,6 +471,7 @@ pub(crate) fn create_object_store(
     Ok(())
 }
 
+/// Persists step 7 of <https://w3c.github.io/IndexedDB/#dom-idbdatabase-deleteobjectstore> in SQLite.
 pub(crate) fn delete_object_store(connection: &Connection, name: &IdbName) -> Result<(), String> {
     connection
         .execute(
@@ -457,6 +482,7 @@ pub(crate) fn delete_object_store(connection: &Connection, name: &IdbName) -> Re
     Ok(())
 }
 
+/// Persists step 11 of <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-createindex> in SQLite and builds the index's records from the store's records.
 pub(crate) fn create_index(
     connection: &Connection,
     store: &IdbName,
@@ -531,6 +557,7 @@ pub(crate) fn create_index(
     Ok(())
 }
 
+/// Persists step 8 of <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-deleteindex> in SQLite.
 pub(crate) fn delete_index(
     connection: &Connection,
     store: &IdbName,
@@ -554,14 +581,19 @@ pub(crate) struct GeneratedKey {
     pub key: IdbKey,
 }
 
+/// <https://w3c.github.io/IndexedDB/#generate-a-key>
 pub(crate) fn generate_key(
     connection: &Connection,
     store_row: &StoreRow,
 ) -> Result<GeneratedKey, String> {
+    // Step 1: Let generator be store’s key generator.
+    // Step 2: Let key be generator’s current number.
     let current = store_row.key_generator_current;
+    // Step 3: If key is greater than 2^53 (9007199254740992), then return failure.
     if current > 9_007_199_254_740_992 {
         return Err(String::from("ConstraintError"));
     }
+    // Step 4: Increase generator’s current number by 1.
     connection
         .execute(
             "UPDATE object_store SET key_generator_current = key_generator_current + 1
@@ -569,37 +601,48 @@ pub(crate) fn generate_key(
             params![store_row.id],
         )
         .map_err(|error| format!("failed to generate key: {error}"))?;
+    // Step 5: Return key.
     Ok(GeneratedKey {
         key: IdbKey::Number(current as f64),
     })
 }
 
-pub(crate) fn update_key_generator_for_explicit_key(
+/// <https://w3c.github.io/IndexedDB/#possibly-update-the-key-generator>
+pub(crate) fn possibly_update_the_key_generator(
     connection: &Connection,
     store_row: &StoreRow,
     key: &IdbKey,
 ) -> Result<(), String> {
-    if let IdbKey::Number(value) = key {
-        let floored = value.floor().min(9_007_199_254_740_992.0);
-        if floored >= 0.0 {
-            let candidate = if floored >= 9_007_199_254_740_992.0 {
-                9_007_199_254_740_993_i64
-            } else {
-                floored as i64 + 1
-            };
-            connection
-                .execute(
-                    "UPDATE object_store SET key_generator_current =
-                        max(key_generator_current, ?1)
-                     WHERE id = ?2",
-                    params![candidate, store_row.id],
-                )
-                .map_err(|error| format!("failed to update key generator: {error}"))?;
-        }
+    // Step 1: If the type of key is not number, abort these steps.
+    let IdbKey::Number(number) = key else {
+        return Ok(());
+    };
+    // Step 2: Let value be the value of key.
+    // Step 3: Set value to the minimum of value and 2^53 (9007199254740992).
+    let value = number.min(9_007_199_254_740_992.0);
+    // Step 4: Set value to the largest integer not greater than value.
+    let value = value.floor();
+    // Step 5: Let generator be store’s key generator.
+    // Step 6: If value is greater than or equal to generator’s current number, then set generator’s current number to value + 1.
+    if value >= 0.0 {
+        let candidate = if value >= 9_007_199_254_740_992.0 {
+            9_007_199_254_740_993_i64
+        } else {
+            value as i64 + 1
+        };
+        connection
+            .execute(
+                "UPDATE object_store SET key_generator_current =
+                    max(key_generator_current, ?1)
+                 WHERE id = ?2",
+                params![candidate, store_row.id],
+            )
+            .map_err(|error| format!("failed to update key generator: {error}"))?;
     }
     Ok(())
 }
 
+/// Executes steps 5.1-5.6 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store> for every index referencing the store.
 pub(crate) fn insert_index_records(
     connection: &Connection,
     store_row_id: i64,
@@ -630,7 +673,15 @@ pub(crate) fn insert_index_records(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("failed to read index rows: {error}"))?;
     for (index_id, index) in indexes {
+        // Step 5.1 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: Let index key be the result of extracting a key from a value using a key path with value, index’s key path, and index’s multiEntry flag.
+        // Step 5.2 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If index key is an exception, or invalid, or failure, take no further actions for index, and continue these steps for the next index.
         for index_key in index_keys_for_record(&index, value) {
+            // Step 5.3 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If index’s multiEntry flag is false, or if index key is not an array key, and if index already contains a record with key equal to index key, and index’s unique flag is true, then this operation failed with a "ConstraintError" DOMException. Abort this algorithm without taking any further steps.
+            // Step 5.4 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If index’s multiEntry flag is true and index key is an array key, and if index already contains a record with key equal to any of the subkeys of index key, and index’s unique flag is true, then this operation failed with a "ConstraintError" DOMException. Abort this algorithm without taking any further steps.
+            // Note: the UNIQUE (index_id, key) constraint and is_unique flag enforce steps 5.3 and 5.4 on the INSERT below.
+            // Step 5.5 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If index’s multiEntry flag is false, or if index key is not an array key then store a record in index containing index key as its key and key as its value. The record is stored in index’s list of records such that the list is sorted primarily on the records keys, and secondarily on the records values, in ascending order.
+            // Step 5.6 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If index’s multiEntry flag is true and index key is an array key, then for each subkey of the subkeys of index key store a record in index containing subkey as its key and key as its value. The records are stored in index’s list of records such that the list is sorted primarily on the records keys, and secondarily on the records values, in ascending order.
+            // Note: index_keys_for_record yields the single key for step 5.5 or the subkeys for step 5.6 from the index’s multiEntry flag.
             if let Err(error) = connection.execute(
                 "INSERT INTO index_record
                     (index_id, key, primary_key, record_id, is_unique)
@@ -654,6 +705,7 @@ pub(crate) fn insert_index_records(
     Ok(())
 }
 
+/// Executes steps 2-5 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store> against SQLite.
 pub(crate) fn store_record(
     connection: &Connection,
     store_row: &StoreRow,
@@ -662,6 +714,7 @@ pub(crate) fn store_record(
     no_overwrite: bool,
 ) -> Result<(), String> {
     let key_blob = encode_key(key);
+    // Step 2 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If the no-overwrite flag was given to these steps and is true, and a record already exists in store with its key equal to key, then this operation failed with a "ConstraintError" DOMException. Abort this algorithm without taking any further steps.
     if no_overwrite {
         let exists: Option<i64> = connection
             .query_row(
@@ -675,6 +728,7 @@ pub(crate) fn store_record(
             return Err(String::from("ConstraintError"));
         }
     }
+    // Step 3 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: If a record already exists in store with its key equal to key, then remove the record from store using delete records from an object store.
     connection
         .execute(
             "DELETE FROM record WHERE object_store_id = ?1 AND key = ?2",
@@ -682,6 +736,7 @@ pub(crate) fn store_record(
         )
         .map_err(|error| format!("failed to delete existing record: {error}"))?;
     let value_blob = encode_value(value)?;
+    // Step 4 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: Store a record in store containing key as its key and ! StructuredSerializeForStorage(value) as its value. The record is stored in the object store’s list of records such that the list is sorted according to the key of the records in ascending order.
     connection
         .execute(
             "INSERT INTO record (object_store_id, key, value) VALUES (?1, ?2, ?3)",
@@ -695,9 +750,12 @@ pub(crate) fn store_record(
             |row| row.get(0),
         )
         .map_err(|error| format!("failed to read inserted record: {error}"))?;
+    // Step 5 of <https://w3c.github.io/IndexedDB/#store-a-record-into-an-object-store>: For each index which references store:
+    // Note: steps 5.1-5.6 execute in insert_index_records on the same SQLite connection.
     insert_index_records(connection, store_row.id, record_id, &key_blob, value)
 }
 
+/// Removes one record for step 1 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store>.
 pub(crate) fn delete_record(
     connection: &Connection,
     store_row: &StoreRow,
@@ -721,10 +779,12 @@ pub(crate) struct RecordRow {
     pub value: SerializedRecord,
 }
 
+/// Encodes a key range bound for a SQL comparison.
 fn encode_optional_key(key: &Option<IdbKey>) -> Option<Vec<u8>> {
     key.as_ref().map(encode_key)
 }
 
+/// Reads the first record in range for step 1 of <https://w3c.github.io/IndexedDB/#retrieve-a-value-from-an-object-store>, <https://w3c.github.io/IndexedDB/#retrieve-a-key-from-an-object-store>, and <https://w3c.github.io/IndexedDB/#iterate-a-cursor>.
 pub(crate) fn get_record(
     connection: &Connection,
     store_row: &StoreRow,
@@ -761,6 +821,7 @@ pub(crate) fn get_record(
     }
 }
 
+/// Reads the records selected by steps 1-4 of <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-object-store>.
 pub(crate) fn get_store_records(
     connection: &Connection,
     store_row: &StoreRow,
@@ -815,11 +876,15 @@ pub(crate) fn get_store_records(
     Ok(records)
 }
 
+/// Executes steps 1 and 2 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store> against SQLite.
 pub(crate) fn delete_records_in_range(
     connection: &Connection,
     store_row: &StoreRow,
     range: &IdbKeyRange,
 ) -> Result<(), String> {
+    // Step 1 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store>: Remove all records, if any, from store’s list of records with key in range.
+    // Step 2 of <https://w3c.github.io/IndexedDB/#delete-records-from-an-object-store>: For each index which references store, remove every record from index’s list of records whose value is in range, if any such records exist.
+    // Note: index_record rows cascade from their record row through record_id.
     let lower = encode_optional_key(&range.lower);
     let upper = encode_optional_key(&range.upper);
     let mut sql = String::from("DELETE FROM record WHERE object_store_id = ?1");
@@ -841,7 +906,11 @@ pub(crate) fn delete_records_in_range(
     Ok(())
 }
 
+/// Executes steps 1 and 2 of <https://w3c.github.io/IndexedDB/#clear-an-object-store> against SQLite.
 pub(crate) fn clear_records(connection: &Connection, store_row: &StoreRow) -> Result<(), String> {
+    // Step 1 of <https://w3c.github.io/IndexedDB/#clear-an-object-store>: Remove all records from store.
+    // Step 2 of <https://w3c.github.io/IndexedDB/#clear-an-object-store>: In all indexes which reference store, remove all records.
+    // Note: index_record rows cascade from their record row through record_id.
     connection
         .execute(
             "DELETE FROM record WHERE object_store_id = ?1",
@@ -851,6 +920,7 @@ pub(crate) fn clear_records(connection: &Connection, store_row: &StoreRow) -> Re
     Ok(())
 }
 
+/// Counts the records for step 1 of <https://w3c.github.io/IndexedDB/#count-the-records-in-a-range> for an object store.
 pub(crate) fn count_records(
     connection: &Connection,
     store_row: &StoreRow,
@@ -889,6 +959,7 @@ pub(crate) struct IndexRow {
     pub value: SerializedRecord,
 }
 
+/// Looks up the index named index_name in the object store.
 pub(crate) fn load_index_id(
     connection: &Connection,
     store_row_id: i64,
@@ -904,6 +975,7 @@ pub(crate) fn load_index_id(
         .map_err(|error| format!("failed to read index: {error}"))
 }
 
+/// Reads the first index record in range for step 1 of <https://w3c.github.io/IndexedDB/#retrieve-a-referenced-value-from-an-index> and <https://w3c.github.io/IndexedDB/#retrieve-a-value-from-an-index>.
 pub(crate) fn index_first(
     connection: &Connection,
     index_id: i64,
@@ -954,6 +1026,7 @@ pub(crate) fn index_first(
     }
 }
 
+/// Reads the index records selected by steps 1-3 of <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-index>.
 pub(crate) fn index_records(
     connection: &Connection,
     index_id: i64,
@@ -1035,6 +1108,7 @@ pub(crate) fn index_records(
     Ok(records)
 }
 
+/// Counts the index records for step 1 of <https://w3c.github.io/IndexedDB/#count-the-records-in-a-range> for an index.
 pub(crate) fn index_count(
     connection: &Connection,
     index_id: i64,
@@ -1072,6 +1146,7 @@ pub(crate) enum IndexCursorPosition<'a> {
     PairInclusive(&'a IdbKey, &'a IdbKey),
 }
 
+/// Selects the next index record for step 9.1 of <https://w3c.github.io/IndexedDB/#iterate-a-cursor>.
 pub(crate) fn index_cursor_next(
     connection: &Connection,
     index_id: i64,
@@ -1203,6 +1278,7 @@ pub(crate) fn index_cursor_next(
     Ok(None)
 }
 
+/// Selects the next object store record for step 9.1 of <https://w3c.github.io/IndexedDB/#iterate-a-cursor>.
 pub(crate) fn store_cursor_next(
     connection: &Connection,
     store_row: &StoreRow,

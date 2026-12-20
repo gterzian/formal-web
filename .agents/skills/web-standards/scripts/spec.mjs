@@ -57,6 +57,16 @@ async function lookupAnchor(url, id, options) {
     return { text: output + formatLinkTable(links) + DOC_REMINDER };
   }
 
+  // A <dfn> inside an algorithm container (e.g. a Bikeshed `div.algorithm`)
+  // has its steps in the container's sibling <ol>, not next to the <dfn>.
+  const algorithmContainer = findRenderableContainer($, element);
+  if (algorithmContainer?.type === "algorithm") {
+    const output = renderAlgorithmContainer($, algorithmContainer.container, links);
+    return {
+      text: `Element: <${tagName} id="${id}">\n\n${output}` + formatLinkTable(links) + DOC_REMINDER,
+    };
+  }
+
   // For any other element: show the element context, then walk siblings.
   const siblingParts = walkSiblingContent($, element, links);
   const parentSection = findParentSectionEl($, element);
