@@ -170,10 +170,15 @@ TLC checks the transaction scheduling liveness property `LiveTransactionsStart`
 over `LivenessSpec` with `IndexedDBLiveness.cfg`: a reduced action set
 (open/upgrade, transaction lifecycle, parallel-queue and task dispatch, without
 request or data branches) and minimal universes.  The `CanStart` constraints
-include the SQLite single-writer rule, so a read/write transaction waits only
-for another writer that has started; waiting for every unfinished writer would
+allow overlapping read-only transactions to start together while a
+read/write transaction waits for earlier overlapping transactions, and include
+the SQLite single-writer rule, so a read/write transaction waits only for
+another writer that has started; waiting for every unfinished writer would
 deadlock two read/write transactions and make `LiveTransactionsStart` fail.
-The recorded events are replayed against the model by `IndexedDBTrace.tla`;
+`CanDispatchRequest` orders request dispatch across overlapping transactions
+in creation order, so read-only transactions still run concurrently while an
+earlier transaction's unprocessed request dispatches first.  The recorded
+events are replayed against the model by `IndexedDBTrace.tla`;
 `verification/indexeddb-trace-page.html` opens database `d1`, creates object
 store `s1` and adds one record during `upgradeneeded`, lets the upgrade
 transaction commit, aborts a transaction, opens a database and runs a read/write
@@ -181,10 +186,12 @@ transaction followed by two empty read-only transactions (whose `complete`
 events must stay in creation order), closes a connection during an upgrade
 (which must fail the open request with `AbortError`), and runs two
 `about:srcdoc` environments that open a shared database.  `IndexedDB.tla`'s
+`DispatchExecuteRequest` requires `CanDispatchRequest(tx)` and
 `WriteOutstandingChanges` requires `CanCommit(tx)`, so trace validation rejects
-an event where a later transaction commits before an earlier live overlapping
-transaction on the same database has finished; disjoint-scope transactions
-complete independently.  Content records script calls and the task and
+an event where a later overlapping transaction dispatches a request or commits
+before an earlier live overlapping transaction on the same database has
+finished its corresponding step, including read-only transactions;
+disjoint-scope transactions start and complete independently.  Content records script calls and the task and
 handler-return actions, recording each environment by its document id; net
 records the parallel steps and message processing.  Script-call events,
 task-dispatch events, handler-return events and net events are named after the

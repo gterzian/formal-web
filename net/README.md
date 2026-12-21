@@ -85,9 +85,9 @@ transactions roll back and the connections can unblock later versionchange or
 delete requests.  Worker threads run
 one database job at a time and send job completions back to the manager, which
 advances its state machine when they arrive.  Transactions on different databases
-can execute in parallel; a single transaction's jobs are serialized in its
-creation order, and commits for one database are dispatched in transaction
-creation order so their completion tasks keep that order.
+can execute in parallel; overlapping read-only transactions run concurrently,
+while request dispatch and commit completion across overlapping transactions
+follow creation order so their events keep that order.
 
 Storage uses `rusqlite` linked against the system SQLite (the default
 `libsqlite3-sys` pkg-config build, not the bundled feature).  The schema, key

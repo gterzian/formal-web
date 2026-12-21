@@ -1188,6 +1188,30 @@ impl IndexedDbManager {
         true
     }
 
+    /// Whether the transaction can dispatch a request without overtaking an earlier live overlapping transaction's unprocessed requests.
+    fn can_dispatch_request(
+        &self,
+        transaction: &TransactionState,
+        same_database: &[IdbStateId],
+    ) -> bool {
+        // Note: Overlapping transactions dispatch requests in creation order while still allowing read-only transactions to run concurrently.
+        !same_database.iter().any(|other_id| {
+            let Some(other) = self.transactions.get(other_id) else {
+                return false;
+            };
+            if other.id == transaction.id || other.finished || other.order >= transaction.order {
+                return false;
+            }
+            let overlap = other
+                .scope
+                .iter()
+                .any(|name| transaction.scope.contains(name))
+                || other.mode == IdbTransactionMode::Versionchange
+                || transaction.mode == IdbTransactionMode::Versionchange;
+            overlap && !other.pending_requests.is_empty()
+        })
+    }
+
     /// Whether the transaction can write its changes without overtaking an earlier live overlapping transaction.
     ///
     /// Orders <https://w3c.github.io/IndexedDB/#commit-a-transaction> step 2.5 tasks by transaction creation order for overlapping scopes; disjoint-scope transactions complete independently.
@@ -1197,11 +1221,6 @@ impl IndexedDbManager {
                 return false;
             };
             if other.id == transaction.id || other.finished || other.order >= transaction.order {
-                return false;
-            }
-            if other.mode == IdbTransactionMode::Readonly
-                && transaction.mode == IdbTransactionMode::Readonly
-            {
                 return false;
             }
             other
@@ -2325,7 +2344,9 @@ impl IndexedDbManager {
                 match work {
                     TransactionWork::Request(request) => {
                         // Step 5.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Wait until request is the first item in transaction’s request list that is not processed.
-                        if tx.pending_requests.front().copied() == Some(request) {
+                        if tx.pending_requests.front().copied() == Some(request)
+                            && self.can_dispatch_request(tx, &same_database)
+                        {
                             self.dispatch_execute_request(id, request);
                         }
                     }

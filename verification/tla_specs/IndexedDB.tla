@@ -1359,12 +1359,30 @@ StartATransaction(tx) ==
 \* "Wait until request is the first item in transaction's request list that
 \* is not processed." The manager thread dispatches the operation of step 5.2
 \* to the database worker and records the request execution as in flight.
+\* Requests of overlapping transactions dispatch in creation order while
+\* read-only transactions still run concurrently: no later transaction
+\* dispatches a request while an earlier live overlapping transaction has an
+\* unprocessed request.
+CanDispatchRequest(tx) ==
+    /\ \A earlier \in TransactionIds :
+        ( /\ earlier < tx /\ IsLive(earlier)
+          /\ DatabaseOf(transactions[earlier].connection)
+                = DatabaseOf(transactions[tx].connection)
+          /\ \/ \E store \in StoreNames :
+                    store \in transactions[earlier].scope
+                    /\ store \in transactions[tx].scope
+             \/ transactions[earlier].mode = "versionchange"
+             \/ transactions[tx].mode = "versionchange"
+          /\ transactions[earlier].pendingRequests # <<>> )
+        => FALSE
+
 DispatchExecuteRequest(tx, req) ==
     /\ IsLive(tx) /\ transactions[tx].started
     /\ ~transactions[tx].aborted /\ ~transactions[tx].jobInFlight
     /\ transactions[tx].pendingRequests # <<>>
     /\ Head(transactions[tx].pendingRequests) = req
     /\ req # 0
+    /\ CanDispatchRequest(tx)
     /\ transactions' = [transactions EXCEPT ![tx].jobInFlight = TRUE]
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
                     requests, taskQueues, parallelQueue >>
@@ -1426,9 +1444,7 @@ CanCommit(tx) ==
                     store \in transactions[earlier].scope
                     /\ store \in transactions[tx].scope
              \/ transactions[earlier].mode = "versionchange"
-             \/ transactions[tx].mode = "versionchange"
-          /\ ~(/\ transactions[earlier].mode = "readonly"
-                /\ transactions[tx].mode = "readonly") )
+             \/ transactions[tx].mode = "versionchange" )
         => FALSE
 
 \* The transaction lifecycle, https://w3c.github.io/IndexedDB/#transaction-lifecycle

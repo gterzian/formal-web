@@ -902,4 +902,3 @@ At the end of each task, run the following steps **in order**:
 # Forbidden commands
 
 - Do not use Git except for reading history.
-- Do not use scripts to edit source code.
