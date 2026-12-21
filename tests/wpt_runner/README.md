@@ -45,8 +45,9 @@ cargo bench -p wpt_runner --bench wpt_run
 ```
 
 The `wpt` job in `.github/workflows/codspeed.yml` builds and runs it with
-`cargo codspeed build/run -m walltime -p wpt_runner --bench wpt_run` on a
-manual `workflow_dispatch`.
+`cargo codspeed build/run -m walltime -p wpt_runner --bench wpt_run` on push to
+`main`, on pull requests, and on manual `workflow_dispatch`.  The job fails only
+when the WPT run reports unexpected results, not on the timing comparison.
 
 ## Architecture
 

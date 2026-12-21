@@ -1,8 +1,9 @@
 name: CodSpeed
 
 on:
-  # Manual only: an instrumented run exists to inspect its flamegraph in
-  # CodSpeed, not to gate pull requests on benchmark comparisons.
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,6 +15,8 @@ jobs:
     name: Frame latency benchmark
     # CodSpeed macro runners are Ubuntu-only; formal-web requires macOS.
     # For low-variance walltime, use a dedicated self-hosted macOS runner.
+    # The job uploads timings to CodSpeed without failing on a timing
+    # comparison; only a benchmark that cannot complete fails the job.
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -38,6 +41,8 @@ jobs:
 
   wpt:
     name: WPT benchmark
+    # Fails only when the WPT run reports unexpected results, never on the
+    # timing comparison.
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

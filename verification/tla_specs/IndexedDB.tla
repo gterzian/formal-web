@@ -18,10 +18,10 @@
 (* requests) is what the standard works on "in parallel".                *)
 (*                                                                       *)
 (* The two sides share no state. Script objects are changed by script    *)
-(* calls and tasks, which also add messages to the parallel queue, a     *)
-(* single first-in first-out queue. Parallel state is changed by         *)
-(* parallel steps, which also add tasks to task queues. The values a     *)
-(* receiver needs are copied into the message or task.                   *)
+(* calls and tasks; messages are added to the parallel queue, a single   *)
+(* first-in first-out queue. Parallel state is changed by parallel        *)
+(* steps; tasks are added to task queues. Messages and tasks are plain    *)
+(* records with fields for their action and arguments.                    *)
 (*                                                                       *)
 (* A script call is enabled by conditions on script objects alone. It    *)
 (* can come from an event handler, a timer or any other script, and no   *)
@@ -107,7 +107,7 @@ AbsentDatabase ==
     [exists |-> FALSE, version |-> 0, stores |-> {}, indexes |-> {},
      upgradeTransaction |-> 0]
 
-\* The values its handler needs are stored in the task; type is the action name.
+\* Task fields: type is the action name, id is the target, succeeded is the outcome.
 Task(type, id, succeeded) == [type |-> type, id |-> id, succeeded |-> succeeded]
 Idle == Task("idle", 0, TRUE)
 Message(type, id) == [type |-> type, id |-> id]
@@ -746,7 +746,7 @@ EnvironmentOf(tx) == connections[transactions[tx].connection].env
 QueueTask(env, task) ==
     taskQueues' = [taskQueues EXCEPT ![env] = Append(@, task)]
 
-\* What a task needs to create or fill in an IDBDatabase.
+\* The fields used to create or fill in an IDBDatabase.
 Description(version, database) ==
     [version |-> version, stores |-> database.stores,
      indexes |-> database.indexes]
@@ -1766,7 +1766,7 @@ ReturnFromUpgradeNeededHandler(env, task) ==
 \* This operator is used only inside ReturnFromHandler, whose IsDispatching
 \* guard and dispatchingTasks' = [dispatchingTasks EXCEPT ![env] = Idle]
 \* clear the dispatch in the same action, so the same event cannot return
-\* twice; another return needs a later RunNextTask dispatch.
+\* twice; a later RunNextTask dispatch is required for another return.
 ReturnFromVersionChangeHandler(env, task) ==
     /\ BecomeEventLoopState(
           [EventLoopState EXCEPT !.parallelQueue =

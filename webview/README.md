@@ -54,6 +54,6 @@ The CodSpeed walltime path compiles the benchmark with its patched Criterion
 (`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
 runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
 Only the `run` command starts the engine and its helper processes.  The
-`frame-latency` job in `.github/workflows/codspeed.yml` runs both only on a
-manual `workflow_dispatch`, so the instrumented run provides a flamegraph to
-inspect without creating benchmark checks on pull requests.
+`frame-latency` job in `.github/workflows/codspeed.yml` runs both on push to
+`main`, on pull requests, and on manual `workflow_dispatch`.  The job fails only
+when the benchmark cannot complete, not on a timing comparison.

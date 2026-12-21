@@ -653,8 +653,8 @@ is an abstract noun and the verb names the action it is made from, an actor
 has been invented: rewrite the sentence with the code, handler, process, or
 test that performs the action, or in the passive voice ("both effects are
 recorded as one trace event", "each file's result is looked up in the
-coverage map", "the values a receiver needs are copied into the message or
-task").  One action, one verb, no invented agent.
+coverage map", "the action name and arguments are stored as fields of the
+message record").  One action, one verb, no invented agent.
 
 # Dead Code and Comments
 
