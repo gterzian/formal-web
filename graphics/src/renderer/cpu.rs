@@ -30,23 +30,47 @@ use objc2_core_video::CVPixelBuffer;
 
 use crate::ComposedScene;
 
-/// The number of readback buffers kept per renderer; must be >= the number
-/// of shared-memory surface buffers so each in-flight frame has its own
-/// staging buffer.
-pub const READBACK_SLOTS: usize = 2;
+/// The CPU backend's per-layer double-buffer payload: each of the two slots
+/// holds the shared-memory pixels delivered to the embedder and the GPU
+/// staging buffer the readback is copied into. Keeping the staging buffer
+/// beside the slot it reads extends the double-buffer alternation to the
+/// staging buffers: any number of layers in a cycle can be in flight at once,
+/// and a second cycle uses the other slot while the first completes.
+struct CpuLayerPayload {
+    regions: [ipc::IpcSharedRegion; 2],
+    readback_buffers: [Option<(wgpu::Buffer, u32, u32)>; 2],
+    /// Surface generation of the readback currently in flight on this slot.
+    inflight_generations: [Option<u64>; 2],
+}
 
-/// Per-frame data for the CPU readback path: delivered by the readback map
-/// callback when the GPU completes the copy. Each message is one layer's
+impl CpuLayerPayload {
+    /// Two shared-memory pixel buffers, sized for `width`×`height` RGBA8.
+    fn new(width: u32, height: u32) -> Result<Self, ipc::IpcError> {
+        let byte_count = (width as usize) * (height as usize) * 4;
+        let region_zero = ipc::IpcSharedRegion::allocate(byte_count)?;
+        let region_one = ipc::IpcSharedRegion::allocate(byte_count)?;
+        Ok(Self {
+            regions: [region_zero, region_one],
+            readback_buffers: [None, None],
+            inflight_generations: [None, None],
+        })
+    }
+}
+
+/// Per-layer render data for the CPU readback path: delivered by the readback
+/// map callback when the GPU completes the copy. Each message is one layer's
 /// readback; the renderer accumulates them per cycle and emits one
 /// `PixelFrameReady` when the last one lands.
 pub struct CpuRenderData {
     pub webview_id: WebviewId,
+    pub cycle: u64,
+    /// Unique surface generation (also the `shmem_key` of the delivered
+    /// surface) for this layer's readback.
     pub generation: u64,
     pub layer_id: CompositingLayerId,
     pub width: u32,
     pub height: u32,
-    pub shmem_index: usize,
-    pub readback_index: usize,
+    pub buffer_index: usize,
     pub result: Result<(), wgpu::BufferAsyncError>,
 }
 
@@ -69,25 +93,23 @@ struct CycleAccumulator {
 }
 
 /// The CPU readback renderer: a [`GpuContext`] plus the intermediate
-/// texture, the readback staging pool, the per-layer shared-memory rings,
-/// and the per-cycle accumulator.
+/// texture, the per-layer shared-memory rings and readback staging buffers,
+/// and the per-cycle accumulators.
 pub struct CpuRenderer {
     gpu: GpuContext,
     channels: ReadbackChannels<CpuRenderData>,
     /// Intermediate texture for Vello compute (has STORAGE_BINDING +
     /// COPY_SRC); the CPU readback source.
     render_tex: Option<(wgpu::Texture, u32, u32)>,
-    /// Staging buffers for GPU → CPU readback, one per in-flight frame.
-    readback_buffers: [Option<(wgpu::Buffer, u32, u32)>; READBACK_SLOTS],
-    /// Generation of the frame whose readback is in flight per slot.
-    inflight_readbacks: [Option<u64>; READBACK_SLOTS],
-    /// Per-layer shared-memory double buffers (two regions each), reallocated
-    /// on resize.
-    buffers: HashMap<CompositingLayerId, SurfaceBuffers<[ipc::IpcSharedRegion; 2]>>,
-    /// Per-cycle accumulation: outstanding layer readbacks and the topology
-    /// collected so far, flushed to one PixelFrameReady when the last layer
-    /// readback completes.
-    pending_cycle: Option<CycleAccumulator>,
+    /// Per-layer shared-memory double buffers and their readback staging
+    /// buffers, reallocated on resize.
+    buffers: HashMap<CompositingLayerId, SurfaceBuffers<CpuLayerPayload>>,
+    /// Cycle id of the most recent submit.
+    cycle_sequence: u64,
+    /// In-flight cycles: outstanding layer readbacks and the topology
+    /// collected so far, each flushed to one PixelFrameReady when its last
+    /// layer readback completes.
+    pending_cycles: HashMap<u64, CycleAccumulator>,
 }
 
 impl CpuRenderer {
@@ -125,61 +147,58 @@ impl CpuRenderer {
         self.render_tex = Some((tex, width, height));
     }
 
-    /// Two shared-memory pixel buffers for the double buffer, sized for
-    /// `width`×`height` RGBA8.
-    fn allocate_shmem(width: u32, height: u32) -> Result<[ipc::IpcSharedRegion; 2], ipc::IpcError> {
-        let byte_count = (width as usize) * (height as usize) * 4;
-        let region_zero = ipc::IpcSharedRegion::allocate(byte_count)?;
-        let region_one = ipc::IpcSharedRegion::allocate(byte_count)?;
-        Ok([region_zero, region_one])
-    }
-
-    /// Drop the in-flight marker for a readback slot and unmap its staging
-    /// buffer. The abort paths (unknown cycle, missing layer buffers, bad
-    /// shmem index, map failure) reach here without going through
-    /// `copy_readback`, which is the only other place the buffer is
-    /// unmapped; a slot freed with its buffer still mapped makes the next
-    /// `copy_texture_to_buffer` into that buffer fail with "buffer is still
-    /// mapped".
-    fn release_readback(
-        inflight_readbacks: &mut [Option<u64>; READBACK_SLOTS],
-        readback_buffers: &[Option<(wgpu::Buffer, u32, u32)>; READBACK_SLOTS],
-        readback_index: usize,
-    ) {
-        if let Some(generation) = inflight_readbacks[readback_index].take() {
-            if let Some((buffer, _, _)) = &readback_buffers[readback_index] {
-                buffer.unmap();
-            }
-            debug!(
-                "[gpu-renderer] released readback slot {} gen={}",
-                readback_index, generation
+    /// Release one slot's in-flight readback marker and unmap its staging
+    /// buffer. Every abort path reaches here without going through
+    /// `copy_readback`, which unmaps the buffer on its own paths; a slot
+    /// freed with its buffer still mapped would make the next copy into that
+    /// buffer fail with "buffer is still mapped".
+    fn release_readback(payload: &mut CpuLayerPayload, buffer_index: usize, generation: u64) {
+        if payload.inflight_generations[buffer_index] != Some(generation) {
+            error!(
+                "[gpu-renderer] readback slot {} gen={} is not in flight",
+                buffer_index, generation
             );
+            return;
         }
+        if let Some((buffer, _, _)) = payload.readback_buffers[buffer_index].as_ref() {
+            buffer.unmap();
+        }
+        payload.inflight_generations[buffer_index] = None;
+        debug!(
+            "[gpu-renderer] released readback slot {} gen={}",
+            buffer_index, generation
+        );
     }
 
-    /// Copy the completed readback's pixels into `pixels` (tightly packed,
-    /// `width * height * 4` bytes) and release the readback slot.
-    /// Returns false when the slot is not in flight.
+    /// Copy the completed readback's pixels into the slot's shared-memory
+    /// region (tightly packed, `width * height * 4` bytes), unmap the staging
+    /// buffer, and clear the in-flight marker. Returns false when the slot is
+    /// not in flight or the copy fails.
     fn copy_readback(
-        inflight_readbacks: &mut [Option<u64>; READBACK_SLOTS],
-        readback_buffers: &mut [Option<(wgpu::Buffer, u32, u32)>; READBACK_SLOTS],
-        readback_index: usize,
-        pixels: &mut [u8],
+        payload: &mut CpuLayerPayload,
+        buffer_index: usize,
+        generation: u64,
         width: u32,
         height: u32,
     ) -> bool {
-        let Some(generation) = inflight_readbacks[readback_index].take() else {
+        let CpuLayerPayload {
+            regions,
+            readback_buffers,
+            inflight_generations,
+        } = payload;
+        if inflight_generations[buffer_index] != Some(generation) {
             error!(
-                "[gpu-renderer] readback slot {} not in flight",
-                readback_index
+                "[gpu-renderer] readback slot {} gen={} is not in flight",
+                buffer_index, generation
             );
             return false;
-        };
-        let Some((buf, _, _)) = &readback_buffers[readback_index] else {
+        }
+        let Some((buf, _, _)) = readback_buffers[buffer_index].as_ref() else {
             error!(
                 "[gpu-renderer] readback slot {} has no buffer",
-                readback_index
+                buffer_index
             );
+            inflight_generations[buffer_index] = None;
             return false;
         };
         let data = match buf.slice(..).get_mapped_range() {
@@ -187,12 +206,27 @@ impl CpuRenderer {
             Err(error) => {
                 error!(
                     "[gpu-renderer] failed to map readback slot {} for reading: {error:?}",
-                    readback_index
+                    buffer_index
                 );
                 buf.unmap();
+                inflight_generations[buffer_index] = None;
                 return false;
             }
         };
+        let Some(region) = regions.get_mut(buffer_index) else {
+            error!(
+                "[gpu-renderer] no shared-memory region for readback slot {}",
+                buffer_index
+            );
+            drop(data);
+            buf.unmap();
+            inflight_generations[buffer_index] = None;
+            return false;
+        };
+        // SAFETY: this region was reserved at submit time and its pixels are
+        // delivered exactly once here, before it is marked pending; no other
+        // party reads or writes these pages in between.
+        let pixels = unsafe { region.as_mut_slice() };
         // Strip alignment padding — write only the actual pixel data into
         // the destination slice, which is tightly packed (width * 4 bytes
         // per row).
@@ -207,6 +241,7 @@ impl CpuRenderer {
             );
             drop(data);
             buf.unmap();
+            inflight_generations[buffer_index] = None;
             return false;
         }
         let padded_bytes_per_row = ((width * 4) as usize).div_ceil(256) * 256;
@@ -221,9 +256,10 @@ impl CpuRenderer {
         }
         drop(data);
         buf.unmap();
+        inflight_generations[buffer_index] = None;
         debug!(
             "[gpu-renderer] readback complete slot={} gen={} pixels={}B",
-            readback_index, generation, pixel_count
+            buffer_index, generation, pixel_count
         );
         true
     }
@@ -266,10 +302,9 @@ impl SurfaceRenderer for CpuRenderer {
             gpu: GpuContext::new(&channels.shared_gpu),
             channels,
             render_tex: None,
-            readback_buffers: [None, None],
-            inflight_readbacks: [None, None],
             buffers: HashMap::new(),
-            pending_cycle: None,
+            cycle_sequence: 0,
+            pending_cycles: HashMap::new(),
         })
     }
 
@@ -322,6 +357,8 @@ impl SurfaceRenderer for CpuRenderer {
         let mut rendered = Vec::new();
         let mut topology = Vec::with_capacity(layers.len());
         let mut total = 0;
+        self.cycle_sequence += 1;
+        let cycle = self.cycle_sequence;
 
         for layer in layers {
             debug_assert!(
@@ -342,10 +379,11 @@ impl SurfaceRenderer for CpuRenderer {
             self.ensure_render_tex(width, height);
 
             let needs_new = self.buffers.get(&layer_id).is_none_or(|buffers| {
-                buffers.ring().width != width || buffers.ring().height != height
+                let (buffer_width, buffer_height) = buffers.ring().size();
+                buffer_width != width || buffer_height != height
             });
             if needs_new {
-                let payload = Self::allocate_shmem(width, height).map_err(|error| {
+                let payload = CpuLayerPayload::new(width, height).map_err(|error| {
                     error!(
                         "[graphics] allocate surface shmem {}x{}: {error}",
                         width, height
@@ -370,24 +408,30 @@ impl SurfaceRenderer for CpuRenderer {
                 return Err(RenderError::Failed);
             }
 
-            // Submit the readback into a staging buffer.
+            // Submit the readback into this layer slot's staging buffer.
             let device_handle = &self.gpu.device_handle;
-            let Some(readback_index) =
-                (0..READBACK_SLOTS).find(|index| self.inflight_readbacks[*index].is_none())
-            else {
+            self.gpu.generation += 1;
+            let generation = self.gpu.generation;
+            let layer_buffers = self.buffers.get_mut(&layer_id).ok_or(RenderError::Failed)?;
+            let payload = layer_buffers.payload_mut();
+            if payload.inflight_generations[buffer_index].is_some() {
                 error!(
-                    "[gpu-renderer] no free readback slot for {}x{}",
-                    width, height
+                    "[gpu-renderer] readback slot {} for layer {:?} is still in flight",
+                    buffer_index, layer_id
                 );
                 return Err(RenderError::Failed);
+            }
+            let CpuLayerPayload {
+                readback_buffers,
+                inflight_generations,
+                ..
+            } = payload;
+            let readback_buffer = &mut readback_buffers[buffer_index];
+            let Some(readback_buf) =
+                Self::ensure_readback_buffer(readback_buffer, device_handle, width, height)
+            else {
+                return Err(RenderError::Failed);
             };
-            let readback_buf = Self::ensure_readback_buffer(
-                &mut self.readback_buffers[readback_index],
-                device_handle,
-                width,
-                height,
-            )
-            .ok_or(RenderError::Failed)?;
             let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let aligned_bytes_per_row = (width * 4).div_ceil(alignment) * alignment;
             let aligned_size = aligned_bytes_per_row * height;
@@ -420,13 +464,6 @@ impl SurfaceRenderer for CpuRenderer {
                     depth_or_array_layers: 1,
                 },
             );
-
-            self.gpu.generation += 1;
-            let generation = self.gpu.generation;
-            let shmem_index = buffer_index;
-            // The map is scheduled to complete after this submission finishes
-            // on the GPU; the callback fires on the poll thread and delivers
-            // this layer's completed readback to the main loop.
             let render_done_tx = self.channels.render_done_tx.clone();
             encoder.map_buffer_on_submit(
                 readback_buf,
@@ -435,18 +472,19 @@ impl SurfaceRenderer for CpuRenderer {
                 move |result| {
                     if let Err(send_error) = render_done_tx.send(CpuRenderData {
                         webview_id,
+                        cycle,
                         generation,
                         layer_id,
                         width,
                         height,
-                        shmem_index,
-                        readback_index,
+                        buffer_index,
                         result,
                     }) {
                         error!("[gpu-renderer] failed to deliver readback ready: {send_error}");
                     }
                 },
             );
+            inflight_generations[buffer_index] = Some(generation);
             let submission_index = self.gpu.device_handle.queue.submit([encoder.finish()]);
             // Ask the poll thread to block until this submission completes.
             if let Err(send_error) = self.channels.poll_tx.send(PollRequest {
@@ -456,7 +494,6 @@ impl SurfaceRenderer for CpuRenderer {
             }) {
                 error!("[gpu-renderer] failed to queue poll request: {send_error}");
             }
-            self.inflight_readbacks[readback_index] = Some(generation);
 
             topology.push(
                 layer.into_layer_topology_with_surface(SurfacePayload::CpuShmem {
@@ -467,16 +504,20 @@ impl SurfaceRenderer for CpuRenderer {
             total += 1;
         }
 
+        let frame_generation = self.gpu.generation;
         if total > 0 {
-            self.pending_cycle = Some(CycleAccumulator {
-                webview_id,
-                generation: self.gpu.generation,
-                total,
-                received: 0,
-                layers: topology,
-                shmem_regions: HashMap::new(),
-                metadata,
-            });
+            self.pending_cycles.insert(
+                cycle,
+                CycleAccumulator {
+                    webview_id,
+                    generation: frame_generation,
+                    total,
+                    received: 0,
+                    layers: topology,
+                    shmem_regions: HashMap::new(),
+                    metadata,
+                },
+            );
         } else {
             // Nothing was re-rendered this cycle (every layer clean): emit a
             // surface-less PixelFrameReady so the UA still learns the
@@ -488,7 +529,7 @@ impl SurfaceRenderer for CpuRenderer {
                 animating: metadata.animating,
                 animating_frame_ids: metadata.animating_frame_ids,
                 composition_kind: metadata.composition_kind,
-                generation: self.gpu.generation,
+                generation: frame_generation,
                 frame_hit_info: metadata.frame_hit_info,
                 child_viewports: metadata.child_viewports,
                 child_frame_to_webview: metadata.child_frame_to_webview,
@@ -515,85 +556,58 @@ impl SurfaceRenderer for CpuRenderer {
     ) {
         let CpuRenderData {
             webview_id,
+            cycle,
             generation,
             layer_id,
             width,
             height,
-            shmem_index,
-            readback_index,
+            buffer_index,
             result,
         } = data;
-        let Some(cycle) = self.pending_cycle.as_mut() else {
-            error!(
-                "[graphics] readback for unknown cycle {:?} gen={}",
-                webview_id, generation
-            );
-            Self::release_readback(
-                &mut self.inflight_readbacks,
-                &self.readback_buffers,
-                readback_index,
-            );
-            return;
-        };
-        if cycle.generation != generation {
-            error!(
-                "[graphics] readback for stale cycle {:?} gen={} (current {})",
-                webview_id, generation, cycle.generation
-            );
-            Self::release_readback(
-                &mut self.inflight_readbacks,
-                &self.readback_buffers,
-                readback_index,
-            );
-            return;
-        }
-
+        let is_current_cycle = self.pending_cycles.contains_key(&cycle);
         let mut usable = false;
-        if let Err(error) = result {
-            error!(
-                "[graphics] readback map failed for {:?} gen={}: {error:?}",
-                webview_id, generation
-            );
-            Self::release_readback(
-                &mut self.inflight_readbacks,
-                &self.readback_buffers,
-                readback_index,
-            );
-        } else if let Some(buffers) = self.buffers.get_mut(&layer_id) {
-            if let Some(region) = buffers.payload_mut().get_mut(shmem_index) {
-                // SAFETY: this buffer was reserved at submit time and its
-                // pixels are delivered exactly once here, before it is marked
-                // pending; no other party reads or writes these pages in
-                // between.
-                let pixel_slice = unsafe { region.as_mut_slice() };
-                if Self::copy_readback(
-                    &mut self.inflight_readbacks,
-                    &mut self.readback_buffers,
-                    readback_index,
-                    pixel_slice,
-                    width,
-                    height,
-                ) {
-                    let shmem_key = generation as usize;
-                    cycle
-                        .shmem_regions
-                        .insert(shmem_key, buffers.payload()[shmem_index].clone());
-                    usable = true;
-                } else {
+        let mut delivery_region = None;
+        if let Some(layer_buffers) = self.buffers.get_mut(&layer_id) {
+            let payload = layer_buffers.payload_mut();
+            if payload
+                .inflight_generations
+                .get(buffer_index)
+                .copied()
+                .flatten()
+                != Some(generation)
+            {
+                error!(
+                    "[graphics] readback for unknown slot layer={:?} slot={} gen={}",
+                    layer_id, buffer_index, generation
+                );
+                return;
+            }
+            if let Err(error) = result {
+                error!(
+                    "[graphics] readback map failed for {:?} cycle={} gen={}: {error:?}",
+                    webview_id, cycle, generation
+                );
+                Self::release_readback(payload, buffer_index, generation);
+            } else if !is_current_cycle {
+                error!(
+                    "[graphics] readback for unknown cycle {:?} cycle={} gen={}",
+                    webview_id, cycle, generation
+                );
+                Self::release_readback(payload, buffer_index, generation);
+                return;
+            } else if Self::copy_readback(payload, buffer_index, generation, width, height) {
+                delivery_region = payload.regions.get(buffer_index).cloned();
+                usable = delivery_region.is_some();
+                if !usable {
                     error!(
-                        "[graphics] readback copy failed for {:?} gen={}",
-                        webview_id, generation
+                        "[graphics] no shared-memory region for layer {:?} slot={} gen={}",
+                        layer_id, buffer_index, generation
                     );
                 }
             } else {
                 error!(
-                    "[graphics] bad shmem index {} for layer {:?} gen={}",
-                    shmem_index, layer_id, generation
-                );
-                Self::release_readback(
-                    &mut self.inflight_readbacks,
-                    &self.readback_buffers,
-                    readback_index,
+                    "[graphics] readback copy failed for {:?} cycle={} gen={}",
+                    webview_id, cycle, generation
                 );
             }
         } else {
@@ -601,20 +615,29 @@ impl SurfaceRenderer for CpuRenderer {
                 "[graphics] no surface buffers for layer {:?} gen={}",
                 layer_id, generation
             );
-            Self::release_readback(
-                &mut self.inflight_readbacks,
-                &self.readback_buffers,
-                readback_index,
-            );
+            return;
         }
 
-        if !usable && let Some(layer) = cycle.layers.iter_mut().find(|l| l.layer_id == layer_id) {
+        let Some(cycle_state) = self.pending_cycles.get_mut(&cycle) else {
+            return;
+        };
+        if let Some(region) = delivery_region {
+            cycle_state
+                .shmem_regions
+                .insert(generation as usize, region);
+        }
+        if !usable
+            && let Some(layer) = cycle_state
+                .layers
+                .iter_mut()
+                .find(|layer| layer.layer_id == layer_id)
+        {
             layer.surface = None;
         }
-        cycle.received += 1;
+        cycle_state.received += 1;
 
-        if cycle.received == cycle.total {
-            let Some(pending) = self.pending_cycle.take() else {
+        if cycle_state.received == cycle_state.total {
+            let Some(pending) = self.pending_cycles.remove(&cycle) else {
                 return;
             };
             trace_composition(

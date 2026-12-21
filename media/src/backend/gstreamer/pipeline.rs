@@ -98,7 +98,7 @@ impl GstPipeline {
                     };
 
                     let count = G_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
-                    if count % 30 == 0 {
+                    if count.is_multiple_of(30) {
                         log::debug!(
                             "[gst] pipeline {:?}: frame #{} ({}x{})",
                             id,

@@ -471,6 +471,7 @@ impl<P> SurfaceBuffers<P> {
         &self.ring
     }
 
+    #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
     pub(crate) fn payload(&self) -> &P {
         &self.payload
     }
