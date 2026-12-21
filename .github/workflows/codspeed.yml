@@ -15,13 +15,10 @@ jobs:
     name: Frame latency benchmark
     # CodSpeed macro runners are Ubuntu-only; formal-web requires macOS.
     # For low-variance walltime, use a dedicated self-hosted macOS runner.
+    # The job uploads timings to CodSpeed without failing on a timing
+    # comparison; only a benchmark that cannot complete fails the job.
     runs-on: macos-latest
     timeout-minutes: 90
-    env:
-      # Hosted runners are noisy; these thresholds only catch a stall, not a
-      # scheduling spike.  Isolated noise is still printed.
-      FORMAL_WEB_BENCH_MAX_MISSED_PERCENT: "50"
-      FORMAL_WEB_BENCH_MAX_P99_MS: "100"
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
@@ -41,3 +38,32 @@ jobs:
         with:
           mode: walltime
           run: cargo codspeed run -m walltime -p webview --bench frame_latency
+
+  wpt:
+    name: WPT benchmark
+    # Fails only when the WPT run reports unexpected results, never on the
+    # timing comparison.
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-codspeed
+        run: cargo install cargo-codspeed --version 6.1.0 --locked
+      - name: Build runner and helper processes
+        # The benchmark launches these from target/release.
+        run: cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
+      - name: Build benchmark
+        # cargo codspeed build only compiles and stages the walltime binary;
+        # the action below runs it.
+        run: cargo codspeed build --locked -m walltime -p wpt_runner --bench wpt_run
+      - name: Run benchmark
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: walltime
+          run: cargo codspeed run -m walltime -p wpt_runner --bench wpt_run

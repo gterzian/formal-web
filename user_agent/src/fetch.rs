@@ -34,9 +34,11 @@ impl NetConnection {
     pub(crate) fn new(
         trace_sender: Option<TraceSender>,
         extensions_directory: Option<std::path::PathBuf>,
+        storage_directory: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let manifest = NetExtensionManifest {
             extensions_directory,
+            storage_directory,
         };
         let (mut handle, connection) =
             ipc::ExtensionHandle::launch::<NetExtensionManifest, NetworkRequest, NetworkResponse>(

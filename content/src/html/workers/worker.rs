@@ -109,6 +109,9 @@ impl Worker {
         let network_partition_event_loop_id = global_scope
             .network_partition_event_loop_id()
             .ok_or_else(|| ec.new_type_error("worker constructor: no network partition key"))?;
+        let network_process_token = global_scope
+            .network_process_token()
+            .ok_or_else(|| ec.new_type_error("worker constructor: no network process token"))?;
         let trace_sender = global_scope.trace_sender();
         let creation_url = global_scope
             .creation_url()
@@ -192,6 +195,7 @@ impl Worker {
             owner_to_worker: owner_to_worker_rx,
             owner_inbox: worker_owner_inbox.clone(),
             network_partition_event_loop_id,
+            network_process_token,
             event_sender: event_sender.clone(),
             network_extension_sender,
             trace_sender,

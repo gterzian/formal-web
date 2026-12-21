@@ -58,6 +58,19 @@ impl WebIdlInterface<Types> for HTMLIFrameElement {
             exposed: None,
         });
         def.add_attribute(AttributeDef {
+            id: "sandbox",
+            getter: get_sandbox,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: Some("value"),
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
             id: "width",
             getter: get_width,
             setter: Some(set_width),
@@ -325,6 +338,108 @@ fn set_name(
     let undefined = ec.value_undefined();
     let name = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
     try_with_html_iframe_element_ref(this, ec, |iframe| iframe.set_name(&name))?;
+    Ok(ec.value_undefined())
+}
+
+fn get_sandbox(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let token_list = ec.create_plain_object(None);
+    ec.object_set_property(token_list.clone(), "__iframe", this.clone())?;
+
+    let getter_fn = {
+        let name_key = ec.property_key_from_str("get value");
+        let capture = crate::js::FnCapture {
+            func: sandbox_value_get,
+        };
+        crate::js::create_builtin_fn_with_traced_captures(
+            ec,
+            capture,
+            crate::js::fn_capture_behaviour,
+            0,
+            name_key,
+            false,
+        )
+    };
+    let setter_fn = {
+        let name_key = ec.property_key_from_str("set value");
+        let capture = crate::js::FnCapture {
+            func: sandbox_value_set,
+        };
+        crate::js::create_builtin_fn_with_traced_captures(
+            ec,
+            capture,
+            crate::js::fn_capture_behaviour,
+            1,
+            name_key,
+            false,
+        )
+    };
+    let value_desc = js_engine::PropertyDescriptor {
+        value: None,
+        writable: None,
+        get: Some(getter_fn),
+        set: Some(setter_fn),
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    ec.define_property_or_throw(
+        token_list.clone(),
+        ec.property_key_from_str("value"),
+        value_desc,
+    )?;
+
+    Ok(crate::js::Types::value_from_object(token_list))
+}
+
+fn sandbox_value_get(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let token_list = <Types as JsTypes>::value_as_object(this)
+        .ok_or_else(|| ec.new_type_error("sandbox token list is not an object"))?;
+    let iframe_key = ec.property_key_from_str("__iframe");
+    let iframe_value = ExecutionContext::get(ec, token_list, iframe_key)?;
+    let iframe_obj = <Types as JsTypes>::value_as_object(&iframe_value)
+        .ok_or_else(|| ec.new_type_error("sandbox token list has no iframe"))?;
+    let sandbox = ec
+        .with_object_any(&iframe_obj)
+        .and_then(|data| data.downcast_ref::<HTMLIFrameElement>().cloned())
+        .map(|iframe| {
+            iframe
+                .html_element
+                .element
+                .get_attribute("sandbox")
+                .unwrap_or_default()
+        })
+        .ok_or_else(|| ec.new_type_error("sandbox token list iframe is invalid"))?;
+    Ok(ec.value_from_string(ec.js_string_from_str(&sandbox)))
+}
+
+fn sandbox_value_set(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let token_list = <Types as JsTypes>::value_as_object(this)
+        .ok_or_else(|| ec.new_type_error("sandbox token list is not an object"))?;
+    let iframe_key = ec.property_key_from_str("__iframe");
+    let iframe_value = ExecutionContext::get(ec, token_list, iframe_key)?;
+    let iframe_obj = <Types as JsTypes>::value_as_object(&iframe_value)
+        .ok_or_else(|| ec.new_type_error("sandbox token list has no iframe"))?;
+    let undefined = ec.value_undefined();
+    let sandbox = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    let iframe = ec
+        .with_object_any(&iframe_obj)
+        .and_then(|data| data.downcast_ref::<HTMLIFrameElement>().cloned())
+        .ok_or_else(|| ec.new_type_error("sandbox token list iframe is invalid"))?;
+    iframe
+        .html_element
+        .element
+        .set_attribute("sandbox", &sandbox);
     Ok(ec.value_undefined())
 }
 

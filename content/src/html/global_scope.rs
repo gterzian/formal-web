@@ -23,14 +23,15 @@ use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
 use ipc::IpcSender;
 use ipc_messages::content::{
-    CanvasId, DocumentId, Event as ContentEvent, EventLoopId, ImageElementId, NavigableId,
-    WindowTimerKey, WorkerId,
+    CanvasId, Command as ContentCommand, DocumentId, Event as ContentEvent, EventLoopId,
+    ImageElementId, NavigableId, WindowTimerKey, WorkerId,
 };
 use ipc_messages::media::{MediaPipelineId, VideoPaintId};
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesGcExt, PromiseResolvers, gc_struct};
 use log::{debug, error};
+use uuid::Uuid;
 
 use super::event_loop::{EventLoopTaskSources, Task};
 use crate::dom::event::EventTarget;
@@ -39,6 +40,7 @@ use crate::html::images_processing_model::{
     self, DecodeSettlement, ImageAttributes, ImageRegistry, ImageUpdateEnvironment,
     PendingImageDataUpdate,
 };
+use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::webidl::Callback;
 use crate::webidl::dom_exception::encoding_error_value;
@@ -278,6 +280,10 @@ pub struct GlobalScope {
     #[ignore_trace]
     task_sources: Rc<RefCell<Option<EventLoopTaskSources>>>,
 
+    /// <https://html.spec.whatwg.org/#perform-a-microtask-checkpoint>
+    #[ignore_trace]
+    pub(crate) performing_microtask_checkpoint: Rc<Cell<bool>>,
+
     /// <https://html.spec.whatwg.org/#concept-navigable>
     #[ignore_trace]
     source_navigable_id: Rc<Cell<Option<NavigableId>>>,
@@ -324,6 +330,19 @@ pub struct GlobalScope {
     #[ignore_trace]
     event_sender: Rc<RefCell<Option<IpcSender<ContentEvent>>>>,
 
+    /// The content process's own command sender, used to receive the tasks
+    /// the network process queues for Indexed Database operations.
+    #[ignore_trace]
+    content_command_sender: Rc<RefCell<Option<IpcSender<ContentCommand>>>>,
+
+    /// Captured `[SameObject]` IDBFactory for the `indexedDB` getter (<https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>).
+    indexed_db: GcCell<Option<IdbFactory>>,
+
+    /// The content process's shared Indexed Database id counter so ids are
+    /// unique across the realms' factories in the trace.
+    #[ignore_trace]
+    indexed_db_next_id: Rc<RefCell<Rc<Cell<u64>>>>,
+
     /// The channel to the worker inbox of the event loop that owns the
     /// workers this realm spawns — that loop runs this realm (the window
     /// agent's main loop, or a dedicated worker agent's own event loop):
@@ -347,6 +366,10 @@ pub struct GlobalScope {
     /// the workers this realm spawns.
     #[ignore_trace]
     network_extension_sender: Rc<RefCell<Option<IpcSender<NetworkRequest>>>>,
+
+    /// The token net uses to authorize IndexedDB storage keys for this content process.
+    #[ignore_trace]
+    network_process_token: Rc<Cell<Option<Uuid>>>,
 
     /// The dedicated workers this realm owns (it created their Worker
     /// platform objects): each worker's owner-side delivery state — its
@@ -444,6 +467,11 @@ pub struct GlobalScope {
     #[ignore_trace]
     origin: Rc<RefCell<Option<Origin>>>,
 
+    /// Stable storage key for a non-sandboxed `file:` document or its
+    /// `about:srcdoc` children.
+    #[ignore_trace]
+    file_storage_key: Rc<RefCell<Option<String>>>,
+
     /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
     #[ignore_trace]
     active_sandboxing_flag_set: Rc<RefCell<SandboxingFlagSet>>,
@@ -477,6 +505,7 @@ impl GlobalScope {
             window_timers: gc_cell_new(Vec::new(), ec),
             current_timer_nesting_level: Cell::new(None),
             task_sources: Rc::new(RefCell::new(None)),
+            performing_microtask_checkpoint: Rc::new(Cell::new(false)),
             source_navigable_id: Rc::new(Cell::new(None)),
             event_loop_id: Rc::new(Cell::new(None)),
             worker_id: Rc::new(Cell::new(None)),
@@ -486,9 +515,13 @@ impl GlobalScope {
             top_level_traversable_id: Rc::new(Cell::new(None)),
             document_id: Rc::new(RefCell::new(None)),
             event_sender: Rc::new(RefCell::new(None)),
+            content_command_sender: Rc::new(RefCell::new(None)),
+            indexed_db: gc_cell_new(None, ec),
+            indexed_db_next_id: Rc::new(RefCell::new(Rc::new(Cell::new(1)))),
             worker_owner_inbox: Rc::new(RefCell::new(None)),
             network_partition_event_loop_id: Rc::new(Cell::new(None)),
             network_extension_sender: Rc::new(RefCell::new(None)),
+            network_process_token: Rc::new(Cell::new(None)),
             owned_workers: gc_cell_new(Vec::new(), ec),
 
             new_document_registry: Rc::new(RefCell::new(None)),
@@ -506,6 +539,7 @@ impl GlobalScope {
 
             creation_url: Rc::new(RefCell::new(None)),
             origin: Rc::new(RefCell::new(None)),
+            file_storage_key: Rc::new(RefCell::new(None)),
             active_sandboxing_flag_set: Rc::new(RefCell::new(SandboxingFlagSet::default())),
             #[cfg(all(boa_backend, feature = "wasm"))]
             wasm_state: Some(crate::wasm::WasmState::new(ec)),
@@ -671,8 +705,51 @@ impl GlobalScope {
         *self.document_id.borrow()
     }
 
+    pub(crate) fn set_document_id(&self, document_id: DocumentId) {
+        self.document_id.borrow_mut().replace(document_id);
+    }
+
     pub(crate) fn event_sender(&self) -> Option<IpcSender<ContentEvent>> {
         self.event_sender.borrow().clone()
+    }
+
+    /// Set the content process's own command sender for Indexed Database tasks.
+    pub(crate) fn set_content_command_sender(&self, sender: IpcSender<ContentCommand>) {
+        self.content_command_sender.borrow_mut().replace(sender);
+    }
+
+    /// The content process's own command sender for Indexed Database tasks, if set.
+    pub(crate) fn content_command_sender(&self) -> Option<IpcSender<ContentCommand>> {
+        self.content_command_sender.borrow().clone()
+    }
+
+    /// Return the realm's cached IDBFactory, creating it on first access for the `indexedDB` getter (<https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb>).
+    pub(crate) fn indexed_db(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<IdbFactory, Types> {
+        if let Some(factory) = self.indexed_db.get(ec) {
+            return Ok(factory);
+        }
+        let factory = IdbFactory::create(ec, self.indexed_db_next_id())?;
+        self.indexed_db.set(Some(factory.clone()), ec);
+        Ok(factory)
+    }
+
+    pub(crate) fn set_indexed_db_next_id(&self, next_id: Rc<Cell<u64>>) {
+        *self.indexed_db_next_id.borrow_mut() = next_id;
+    }
+
+    pub(crate) fn indexed_db_next_id(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.indexed_db_next_id.borrow())
+    }
+
+    /// Return the realm's cached IDBFactory without creating one.
+    pub(crate) fn existing_indexed_db(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<IdbFactory> {
+        self.indexed_db.get(ec)
     }
 
     /// Set the channel to the worker inbox of the event loop that owns the
@@ -713,6 +790,14 @@ impl GlobalScope {
     /// The direct sender to the net extension, if set.
     pub(crate) fn network_extension_sender(&self) -> Option<IpcSender<NetworkRequest>> {
         self.network_extension_sender.borrow().clone()
+    }
+
+    pub(crate) fn set_network_process_token(&self, token: Uuid) {
+        self.network_process_token.set(Some(token));
+    }
+
+    pub(crate) fn network_process_token(&self) -> Option<Uuid> {
+        self.network_process_token.get()
     }
 
     /// <https://html.spec.whatwg.org/#dedicated-workers-and-the-worker-interface>
@@ -1930,6 +2015,14 @@ impl GlobalScope {
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
     pub(crate) fn set_origin(&self, origin: Origin) {
         self.origin.borrow_mut().replace(origin);
+    }
+
+    pub(crate) fn set_file_storage_key(&self, value: Option<String>) {
+        *self.file_storage_key.borrow_mut() = value;
+    }
+
+    pub(crate) fn file_storage_key(&self) -> Option<String> {
+        self.file_storage_key.borrow().clone()
     }
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>

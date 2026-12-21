@@ -7,6 +7,7 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 use super::BUBBLING_PHASE;
 use super::CAPTURING_PHASE;
 use super::event::{Event, EventListener, EventTarget, NONE};
+use crate::html::environment_settings_object::perform_a_microtask_checkpoint;
 
 /// <https://dom.spec.whatwg.org/#event-path-item>
 #[derive(Clone)]
@@ -374,14 +375,23 @@ fn inner_invoke(
                     .reflector
                     .as_ref()
                     .map(|obj| <Types as JsTypes>::value_from_object(obj.clone()));
-                if let Err(error) = call_user_objects_operation(
+                let call_result = call_user_objects_operation(
                     ec,
                     callback,
                     "handleEvent",
                     &[event_value],
                     this_value.as_ref(),
-                ) {
+                );
+                // Step 3 of <https://html.spec.whatwg.org/#clean-up-after-running-script>: If the JavaScript execution context stack is now empty, perform a microtask checkpoint. (If this runs scripts, these algorithms will be invoked reentrantly.)
+                // Note: The JavaScript execution context stack depth is not tracked: the checkpoint runs at every listener return and a reentrant checkpoint is a no-op.
+                if let Err(error) = perform_a_microtask_checkpoint(ec) {
                     ec.report_exception(error);
+                }
+                if let Err(error) = call_result {
+                    // Step 2.13.1: Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
+                    ec.report_exception(error);
+                    // Step 2.13.2: Set legacyOutputDidListenersThrowFlag if given.
+                    *event.legacy_output_did_listeners_throw_flag.borrow_mut(ec) = true;
                 }
             }
         }

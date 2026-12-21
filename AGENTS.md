@@ -130,7 +130,9 @@ Every Web-exposed feature (DOM, HTML, Streams, WebAssembly) follows the same
 three-layer split (domain → Web IDL infra → JS bindings glue), with code
 placement dictated by which spec the algorithm comes from.  See
 `content/src/js/bindings/README.md` for the three layers, the binding-side
-rules, and worked examples.
+rules, and worked examples.  These spec-mapping and documentation conventions
+apply to every component that implements a web standard — content, net,
+graphics, embedder, and user agent — not only to content.
 
 When implementing a spec algorithm, every changed file must satisfy these checks
 before the task is considered done.
@@ -153,18 +155,21 @@ before the task is considered done.
    comments and their notes carry that information.  A function-level
    contract that is not tied to any step (e.g. keeping a returned value
    alive) belongs in the note of the step that returns it.
-   **Mirror the split on both sides.**  When an algorithm is split between
-   processes (e.g. content runs the document-owning steps, the user agent
-   the navigable-owning ones), each side documents **every** step of the
-   same algorithm with the same step numbers, and each step's note states
-   where it ran ("ran in content", "runs in the user agent", "not
-   implemented") — never "steps X-Y are handled elsewhere" without per-step
-   comments.  A step that ran entirely on the other side still gets its
-   `// Step N:` comment and a note saying so, so the two halves read as
-   mirrors of each other.
+   **Quote only the steps that run in the context.**  When an algorithm is
+   split between processes (e.g. content runs the document-owning steps,
+   the user agent the navigable-owning ones), each side quotes the steps
+   that run on that side with the same step numbers, and a `// Note:` states
+   where a split step (or its queued task) ran.  Do not quote steps that ran
+   entirely on the other side.  When all substeps of a container step (e.g.
+   "Run these steps in parallel" or "Queue a database task to run these
+   steps") run on the other side, quote only the container step with a
+   `// Note:` below it naming where the substeps run; do not list the
+   substeps that did not execute here.
    **Another algorithm's step carries that algorithm's anchor URL.**  A step
-   comment that quotes a step of an algorithm other than the one the enclosing
-   item implements writes the link inline — `// Step 9 of
+   of the algorithm named by the function's own top anchor is written
+   `// Step N: …` with no URL.  A step comment that quotes a step of an
+   algorithm other than the one the enclosing item implements writes the link
+   inline — `// Step 9 of
    <https://html.spec.whatwg.org/#creating-a-new-browsing-context>: Let agent
    be the result of …` — never a prose name, and a note that names such a
    step cites the same link.  That is what tells `spec.mjs verify` which
@@ -225,8 +230,7 @@ before the task is considered done.
 3. **`// Note:` only for discrepancies** — A `// Note:`, in the body or following
    the anchor URL, is the **only** exception to the no-prose rule, and only for
    genuine discrepancies between the code and the spec (steps merged, split
-   across processes, browser-engine specific refactoring).  Such notes must be
-   countable on two hands across the entire codebase — fewer than ten.  Design
+   across processes, browser-engine specific refactoring).  Design
    notes, architecture rationales, and implementation plans belong in the README
    chain, not in doc comments or `// Note:`.
 
@@ -260,6 +264,17 @@ before the task is considered done.
 
 See the "Spec-mapping review" step under "End-of-Task Flow" for the full
 review checklist.
+
+## State-machine invariants
+
+When a component owns state modeled by a TLA+ specification under
+`verification/tla_specs/`, the state-machine code documents each invariant it
+relies on and names the TLA+ invariant it maps to — or the part of that
+invariant the check covers.  Hard assertions (`assert!`/`assert_eq!`, never
+`debug_assert!`) enforce them: a transition, completion, or message handler
+that would break an invariant panics with the model invariant's name instead
+of silently returning.  A no-op handler for a message that can arrive after
+the model's finished object was removed says why in a comment.
 
 # Process Boundaries
 
@@ -526,8 +541,9 @@ embedder finds them by default.
 Formal-web supports three testing interfaces. See `automation/README.md`
 for detailed documentation.
 
-Frame latency benchmarking and its CodSpeed workflow are documented in
-`webview/README.md` ("Frame latency benchmark").
+Benchmarking and its CodSpeed workflows are documented in `webview/README.md`
+("Frame latency benchmark") and `tests/wpt_runner/README.md` ("CodSpeed
+benchmark").
 
 # Naming Conventions
 
@@ -617,6 +633,29 @@ fact rather than an inference from the test result.  Report both.
   Prefer phrasing like "symptom: X works then crashes; Y was tried and failed;
   Z was not investigated" over "the issue is likely due to X".
 
+# Prose
+
+Applies to every sentence in documentation, READMEs, code and TLA+ comments,
+and commit messages.
+
+State the action plainly, with the actor that performs it.  When no real
+actor performs the action, use the passive voice or first person ("coverage
+is checked", "we check coverage").  Do not nominalize a verb into an abstract
+noun and then make that noun do something: "a coverage check maps", "the
+transaction lifecycle decides", "the trace records", "a message or a task
+carries the values that its receiver needs".  One action then becomes two
+concepts — an invented entity and a verb — so routine engineering (reactive
+UI state, a test replay, a queue copy) is presented as self-organizing
+architecture.
+
+Operational test: underline the sentence's subject and verb.  If the subject
+is an abstract noun and the verb names the action it is made from, an actor
+has been invented: rewrite the sentence with the code, handler, process, or
+test that performs the action, or in the passive voice ("both effects are
+recorded as one trace event", "each file's result is looked up in the
+coverage map", "the action name and arguments are stored as fields of the
+message record").  One action, one verb, no invented agent.
+
 # Dead Code and Comments
 
 - **Never use `#[allow(dead_code)]` on fields or functions.** A field stored only for
@@ -658,17 +697,6 @@ fact rather than an inference from the test result.  Report both.
   document" — and state behavior without justifying it by what would happen if
   the code did something else ("reporting a child id would make the embedder
   request a redraw...").
-- **The sentence's subject performs the verb.**  Never give an abstract noun
-  the action it is named for: "the trace records", "a coverage check maps",
-  "the registry decides", "the spin tells".  Underline the subject and verb;
-  when the verb is the action the subject names, the sentence has invented an
-  actor that does not exist.  Rewrite it with the actor that does perform the
-  action (the code, the handler, the process) or in the passive: "both
-  effects are recorded as one trace event", "the runner looks each file's
-  result up in the coverage map".  A false actor doubles the reader's model —
-  one action becomes an abstract thing plus a second action — so state the
-  action plainly, even if that takes the passive voice.
-
 # Logging
 
 The project uses the standard `log` crate with `env_logger` for structured logging. All crates depend on `log`; binary crates also depend on `env_logger` and call `env_logger::init()` at startup.
@@ -874,4 +902,3 @@ At the end of each task, run the following steps **in order**:
 # Forbidden commands
 
 - Do not use Git except for reading history.
-- Do not use scripts to edit source code.

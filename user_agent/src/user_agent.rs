@@ -19,6 +19,8 @@ use ipc_messages::content::{
     UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner, iframe_target_name,
 };
 use ipc_messages::graphics::GraphicsCommand;
+use ipc_messages::indexeddb::IndexedDbRequest;
+use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::origin::{Origin, determine_the_origin};
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use ipc_messages::sandboxing::SandboxingFlagSet;
@@ -158,7 +160,7 @@ pub struct NavigationCompleted {
 /// Everything here is fixed for the life of the user agent, so it is passed
 /// at instantiation rather than published later: a webview created moments
 /// after startup would otherwise race the setup message.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EmbedderConfig {
     /// Where the embedder keeps the extension executables
     /// (`formal-web-content`, `formal-web-net`, `formal-web-graphics`).
@@ -169,6 +171,13 @@ pub struct EmbedderConfig {
     /// engine's own search, which starts next to the current executable, in
     /// charge.
     pub extensions_directory: Option<PathBuf>,
+    /// The directory the network process stores Indexed Database files under.
+    ///
+    /// Defaults to the user's application-data directory for formal-web;
+    /// `FORMAL_WEB_STORAGE_DIR` overrides it. `None` leaves the net
+    /// process's temporary directory (`$TMPDIR/formal-web-indexeddb-<pid>`) in
+    /// charge.
+    pub storage_directory: Option<PathBuf>,
     /// The URL schemes the embedder serves itself.
     ///
     /// A navigation or subresource fetch for one of these reaches
@@ -181,6 +190,41 @@ pub struct EmbedderConfig {
     /// no source navigable. A traversable the embedder starts itself
     /// carries the scripts named in that call instead.
     pub default_user_scripts: Vec<UserScript>,
+}
+
+impl Default for EmbedderConfig {
+    fn default() -> Self {
+        Self {
+            extensions_directory: None,
+            storage_directory: Some(default_storage_directory()),
+            embedder_schemes: Vec::new(),
+            default_user_scripts: Vec::new(),
+        }
+    }
+}
+
+fn default_storage_directory() -> PathBuf {
+    if let Some(directory) = std::env::var_os("FORMAL_WEB_STORAGE_DIR") {
+        return PathBuf::from(directory);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Application Support/formal-web/indexeddb");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("formal-web/indexeddb");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(data_home).join("formal-web/indexeddb");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".local/share/formal-web/indexeddb");
+        }
+    }
+    std::env::temp_dir().join("formal-web-indexeddb")
 }
 
 /// A fetch whose URL scheme the embedder serves itself, handed to the
@@ -1591,6 +1635,7 @@ impl UserAgentWorker {
         let net_connection = crate::fetch::NetConnection::new(
             trace_sender.clone(),
             config.extensions_directory.clone(),
+            config.storage_directory.clone(),
         )
         .unwrap_or_else(|error| panic!("failed to start net extension: {error}"));
 
@@ -1919,6 +1964,29 @@ impl UserAgentWorker {
             }
             ContentEvent::FinalizeNavigation(finalized) => {
                 self.handle_finalize_cross_document_navigation(finalized);
+            }
+            ContentEvent::ChildDocumentLoadCompleted {
+                parent_traversable_id,
+                child_traversable_id,
+            } => {
+                if let Ok(command_sender) =
+                    self.command_sender_for_traversable(parent_traversable_id)
+                {
+                    if let Err(error) = self.send_event_loop_command(
+                        &command_sender,
+                        ContentCommand::RunIframeLoadEventSteps {
+                            child_traversable_id,
+                        },
+                    ) {
+                        error!(
+                            "failed to forward iframe load event for {child_traversable_id}: {error}"
+                        );
+                    }
+                } else {
+                    error!(
+                        "iframe load notification for unknown parent traversable {parent_traversable_id}"
+                    );
+                }
             }
             ContentEvent::IframeTraversableRemoved(removal) => {
                 self.handle_iframe_traversable_removed(
@@ -2385,6 +2453,33 @@ impl UserAgentWorker {
         window_agent(&self.state, event_loop_id)
             .map(|agent| agent.event_loop.command_sender.clone())
             .ok_or_else(|| format!("missing agent for event loop id {event_loop_id}"))
+    }
+
+    /// Authorizes this content process's IndexedDB storage key for a document's origin.
+    fn authorize_document_storage_key(
+        &self,
+        event_loop_id: EventLoopId,
+        origin: &Origin,
+        url: &str,
+    ) {
+        let Some(content_process) = window_agent(&self.state, event_loop_id)
+            .map(|agent| agent.event_loop.network_process_token)
+        else {
+            return;
+        };
+        let Some(storage_key) = origin.storage_key_for_url(url) else {
+            return;
+        };
+        if let Err(error) = self
+            .net_connection
+            .sender()
+            .send(NetworkRequest::AuthorizeStorageKey {
+                content_process,
+                storage_key,
+            })
+        {
+            error!("failed to authorize IndexedDB storage key with net: {error}");
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-an-agent>
@@ -2985,6 +3080,7 @@ impl UserAgentWorker {
                 is_initial_about_blank: true,
             },
         );
+        self.authorize_document_storage_key(event_loop_id, origin, "about:blank");
         // Step 24: Completely finish loading document.
         // Note: Ran in the content process: the UA-initiated path's
         // `CreateBrowsingContextDocument` handling executes parser-discovered
@@ -3696,12 +3792,30 @@ impl UserAgentWorker {
         // `DedicatedWorkerAgent::host_agent_id`) are dropped with it, so
         // their event loops are no longer port-task destinations.
         let host_agent_id = entry.id;
+        let mut exited_event_loop_ids = vec![event_loop_id];
+        for (worker_event_loop_id, agent) in &self.state.agents {
+            if matches!(
+                agent,
+                Agent::DedicatedWorker(worker) if worker.host_agent_id == host_agent_id
+            ) {
+                exited_event_loop_ids.push(*worker_event_loop_id);
+            }
+        }
         self.state.agents.retain(|_, agent| {
             !matches!(
                 agent,
                 Agent::DedicatedWorker(worker) if worker.host_agent_id == host_agent_id
             )
         });
+        for exited_event_loop_id in exited_event_loop_ids {
+            if let Err(error) = self.net_connection.sender().send(NetworkRequest::IndexedDb(
+                IndexedDbRequest::ForceCloseEventLoop {
+                    env: exited_event_loop_id,
+                },
+            )) {
+                error!("failed to send IndexedDB force-close for exited content process: {error}");
+            }
+        }
         Some(entry)
     }
 
@@ -5775,6 +5889,11 @@ impl UserAgentWorker {
         self.state
             .documents
             .insert(document_id, document_state.clone());
+        self.authorize_document_storage_key(
+            traversable_event_loop_id,
+            &destination_origin,
+            &final_url,
+        );
         match self.send_event_loop_command(
             &command_sender,
             ContentCommand::CreateLoadedDocument {

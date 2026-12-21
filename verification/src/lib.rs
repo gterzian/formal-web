@@ -6,7 +6,7 @@ mod validate;
 
 pub use monitor::TraceMonitor;
 pub use session::VerificationRun;
-pub use tracer::TLATracer;
+pub use tracer::{TLATracer, log_event};
 pub use types::{LogEntry, TraceSender, VarUpdate};
 pub use validate::{ValidationOptions, run_validation_from_iter, validate_and_print};
 

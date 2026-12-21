@@ -18,6 +18,8 @@ pub struct NetExtensionManifest {
     /// Where the embedder keeps the extension executables, searched before
     /// the directory of the current executable.
     pub extensions_directory: Option<PathBuf>,
+    /// The directory the net process stores Indexed Database files under.
+    pub storage_directory: Option<PathBuf>,
 }
 
 impl ExtensionManifest for NetExtensionManifest {
@@ -43,6 +45,9 @@ impl ExtensionManifest for NetExtensionManifest {
         #[cfg(unix)]
         child_process.arg0("formal-web-net");
         child_process.arg("--net-token").arg(token.to_string());
+        if let Some(storage_directory) = &self.storage_directory {
+            child_process.arg("--storage-dir").arg(storage_directory);
+        }
 
         child_process
             .spawn()

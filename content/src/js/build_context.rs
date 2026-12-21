@@ -129,6 +129,11 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         Location, MessageChannel, MessageEvent, MessagePort, OffscreenCanvas,
         OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, WindowProxy, Worker,
     };
+    use crate::indexeddb::{
+        IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange,
+        IdbObjectStore, IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction,
+        IdbVersionChangeEvent,
+    };
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
         ReadableStream, ReadableStreamBYOBReader, ReadableStreamBYOBRequest,
@@ -236,6 +241,18 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(WritableStreamDefaultWriter);
     reg!(TransformStream);
     reg!(TransformStreamDefaultController);
+    reg!(IdbFactory);
+    reg!(IdbRequest);
+    reg!(IdbOpenDBRequest);
+    reg!(IdbVersionChangeEvent);
+    reg!(IdbDatabase);
+    reg!(IdbTransaction);
+    reg!(IdbObjectStore);
+    reg!(IdbIndex);
+    reg!(IdbKeyRange);
+    reg!(IdbCursor);
+    reg!(IdbCursorWithValue);
+    reg!(IdbRecord);
 
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, UIEvent, Event>(engine);
@@ -258,6 +275,12 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     wire_registry_prototype::<crate::js::Types, OffscreenCanvas, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, Window, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, Worker, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbRequest, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbOpenDBRequest, IdbRequest>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbVersionChangeEvent, Event>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
 
     // Step 6b: Wire constructor prototype chains so subclass constructors
     // inherit from their parent interface object (WebIDL "create an interface
@@ -283,6 +306,12 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     wire_registry_constructor_prototype::<crate::js::Types, HTMLInputElement, HTMLElement>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, Window, EventTarget>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, Worker, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbRequest, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbOpenDBRequest, IdbRequest>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbVersionChangeEvent, Event>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
 
     // Step 6c: DOMException inherits from the realm's Error constructor.
     if let Some(de_proto) = get_registry_prototype::<crate::js::Types, DOMException>(engine) {
@@ -467,6 +496,11 @@ fn setup_worker_realm(
         OffscreenCanvasRenderingContext2D, Worker, WorkerGlobalScope, WorkerLocation,
         WorkerNavigator,
     };
+    use crate::indexeddb::{
+        IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange,
+        IdbObjectStore, IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction,
+        IdbVersionChangeEvent,
+    };
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
         ReadableStream, ReadableStreamBYOBReader, ReadableStreamBYOBRequest,
@@ -581,6 +615,18 @@ fn setup_worker_realm(
     reg!(WritableStreamDefaultWriter);
     reg!(TransformStream);
     reg!(TransformStreamDefaultController);
+    reg!(IdbFactory);
+    reg!(IdbRequest);
+    reg!(IdbOpenDBRequest);
+    reg!(IdbVersionChangeEvent);
+    reg!(IdbDatabase);
+    reg!(IdbTransaction);
+    reg!(IdbObjectStore);
+    reg!(IdbIndex);
+    reg!(IdbKeyRange);
+    reg!(IdbCursor);
+    reg!(IdbCursorWithValue);
+    reg!(IdbRecord);
 
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, MessageEvent, Event>(engine);
@@ -595,6 +641,12 @@ fn setup_worker_realm(
     wire_registry_prototype::<crate::js::Types, DedicatedWorkerGlobalScope, WorkerGlobalScope>(
         engine,
     );
+    wire_registry_prototype::<crate::js::Types, IdbRequest, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbOpenDBRequest, IdbRequest>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbVersionChangeEvent, Event>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
 
     // Step 6b: Wire constructor prototype chains.
     wire_registry_constructor_prototype::<crate::js::Types, MessagePort, EventTarget>(engine);
@@ -610,6 +662,12 @@ fn setup_worker_realm(
         DedicatedWorkerGlobalScope,
         WorkerGlobalScope,
     >(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbRequest, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbOpenDBRequest, IdbRequest>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbVersionChangeEvent, Event>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
 
     // Step 6c: DOMException inherits from the realm's Error constructor.
     if let Some(de_proto) = get_registry_prototype::<crate::js::Types, DOMException>(engine) {

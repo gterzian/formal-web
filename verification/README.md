@@ -22,6 +22,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 |---|---|---|
 | `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and content `ParsingDone`/`DomContentLoaded`/`NothingDelaysLoad`/`DocumentLoad` for the document load lifecycle | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and the asynchronous points of each document's load lifecycle |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
+| `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 
 ### Navigation scope
@@ -161,6 +162,80 @@ anchor as a comment above its definition.
 | `StepsToFireBeforeUnload` | `steps to fire beforeunload` |
 | `CheckIfUnloadingIsCanceled` | `check if unloading is canceled`, with `navigate` step 25.2 continuing unless it aborts or a newer navigation replaced the ongoing navigation |
 | `AbandonNavigation` | `navigate` step 25.2 and `attempt to populate the history entry's document` step 5.1, which abort a navigation whose navigable's ongoing navigation changed |
+
+### IndexedDB scope
+
+`IndexedDB.tla` models the Indexed Database parallel and event-loop algorithms.
+TLC checks the transaction scheduling liveness property `LiveTransactionsStart`
+over `LivenessSpec` with `IndexedDBLiveness.cfg`: a reduced action set
+(open/upgrade, transaction lifecycle, parallel-queue and task dispatch, without
+request or data branches) and minimal universes.  The `CanStart` constraints
+allow overlapping read-only transactions to start together while a
+read/write transaction waits for earlier overlapping transactions, and include
+the SQLite single-writer rule, so a read/write transaction waits only for
+another writer that has started; waiting for every unfinished writer would
+deadlock two read/write transactions and make `LiveTransactionsStart` fail.
+`CanDispatchRequest` orders request dispatch across overlapping transactions
+in creation order, so read-only transactions still run concurrently while an
+earlier transaction's unprocessed request dispatches first.  The recorded
+events are replayed against the model by `IndexedDBTrace.tla`;
+`verification/indexeddb-trace-page.html` opens database `d1`, creates object
+store `s1` and adds one record during `upgradeneeded`, lets the upgrade
+transaction commit, aborts a transaction, opens a database and runs a read/write
+transaction followed by two empty read-only transactions (whose `complete`
+events must stay in creation order), closes a connection during an upgrade
+(which must fail the open request with `AbortError`), and runs two
+`about:srcdoc` environments that open a shared database.  `IndexedDB.tla`'s
+`DispatchExecuteRequest` requires `CanDispatchRequest(tx)` and
+`WriteOutstandingChanges` requires `CanCommit(tx)`, so trace validation rejects
+an event where a later overlapping transaction dispatches a request or commits
+before an earlier live overlapping transaction on the same database has
+finished its corresponding step, including read-only transactions;
+disjoint-scope transactions start and complete independently.  Content records script calls and the task and
+handler-return actions, recording each environment by its document id; net
+records the parallel steps and message processing.  Script-call events,
+task-dispatch events, handler-return events and net events are named after the
+Indexed Database algorithm or model action they run; each method records a
+trace event for the specific model action it performs (`AddToConnectionQueue`,
+`CreateTransaction`, `FireVersionChangeEvent`, `ReturnFromSuccessHandler`, and
+so on) rather than a generic queue processing or task-dispatch event.  The
+transaction request list lives on the parallel side: content sends
+`TransactionInactive` when an event finishes or cleanup deactivates a
+transaction, net removes the request from the list, and net starts
+`AutomaticallyCommitATransaction` when the list is empty.  The manager
+dispatches a request's operation to the database worker through
+`DispatchExecuteRequest`, which records the request as in flight once it is at
+the head of the transaction's unprocessed request list, and `ExecuteRequest`
+runs when the worker returns.  In the base model each request is processed once
+and schema changes per upgrade transaction are capped (`MaxSchemaChanges`), so
+repeated cursor re-execution is left to the trace consumer's recording.
+`CleanupATransaction` models the script-side cleanup around control returning
+to the event loop.  For a task that finalizes script state without firing an
+event (the abort finalize task and a skipped versionchange event),
+`AbortTransactionSteps` or `FireVersionChangeEvent` is traced without a return
+action, matching the model's `NoDispatch` actions.  `OpenADatabaseConnection`
+and `DeleteADatabase` collect the versionchange targets and queue their tasks in
+the same action: the continuation has no asynchronous boundary between them, so
+a separate action would allow interleavings the code cannot produce.  The
+content process's shared counter gives each factory's open requests, requests,
+promises and transactions distinct ids, and an upgrade transaction reuses its
+open request's id (which is also its connection id).  Every id in the recorded
+args is prefixed with the owning factory's UUID so ids from different content
+processes do not collide; the trace consumer then renumbers each kind's code
+ids into the model's id universes in trace order and passes `tx_alias`, the set
+of `<<code id, model id>>` pairs populated when the model's
+`UpgradeADatabase` or `IDBDatabaseTransaction` action creates a transaction.
+Content sends `TransactionCommitted` when step 2.5.2 sets a transaction's state
+to finished and before firing its `complete` event, so net records the commit
+and runs `WaitForUpgradeTransactionToFinish` before a `complete` handler's new
+transaction can reach the parallel side.  The trace consumer also accepts the
+`IDBFactoryDatabases`, `IDBDatabaseClose`, `IDBObjectStoreDeleteIndex`,
+`IDBTransactionAbort`, `AsynchronouslyExecuteRequestAgain`,
+`FinishDeletingADatabase`, `ForceCloseADatabaseConnection` and
+`CloseADatabaseConnection` actions, and TLC checks the base model's invariants
+from `IndexedDBTrace.cfg` at every replay step.  Opaque `file:` origins are
+given their own storage key so the `file:` verification page and its srcdoc
+children can use IndexedDB.
 
 ### MessagePort scope
 
@@ -314,6 +389,19 @@ action, and is deferred.
   trace consumer's config takes its universes from the recording and allows
   the navigations the recording contains.  Unbounded input is the trace
   consumer's job.
+
+- **A liveness check gets its own reduced action set and config.**  TLC
+  explores a temporal property over the entire reachable state graph, so
+  attaching a liveness check to the full safety model (all actions and constant
+  universes) makes TLC run for minutes over hundreds of thousands of states
+  even after shrinking the constants.  Keep the full `Next`/`Spec` and
+  invariants for safety, and define a `*Next`/`*Spec` (for example `LivenessNext` /
+  `LivenessSpec` in `IndexedDB.tla`) whose actions include only those required
+  to check the liveness property, with a separate liveness config.  Universes
+  the property does not distinguish (one environment, storage key and database
+  for a per-transaction liveness property) may be collapsed in the liveness
+  config, and the state count must stay small enough to finish in seconds;
+  re-run the liveness config when adding an action to its reduced next relation.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 

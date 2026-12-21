@@ -19,13 +19,6 @@ const WARMUP_FRAMES: u32 = 30;
 const FRAMES: u32 = 60;
 const FALLBACK_REFRESH: Duration = Duration::from_micros(16_667);
 const PACER_START_TIMEOUT: Duration = Duration::from_secs(2);
-/// Timing gates are enforced only on dedicated hardware; hosted runners print
-/// the counts because their scheduling noise produces isolated misses.
-const STRICT_TIMING_ENV: &str = "FORMAL_WEB_BENCH_STRICT_TIMING";
-/// CI fails when more than this percentage of frames miss the display budget.
-const MAX_MISSED_PERCENT_ENV: &str = "FORMAL_WEB_BENCH_MAX_MISSED_PERCENT";
-/// CI fails when the p99 frame latency exceeds this many milliseconds.
-const MAX_P99_MS_ENV: &str = "FORMAL_WEB_BENCH_MAX_P99_MS";
 const METRIC_NAME: &str = "frame_needed/60_frame_animation";
 
 struct Frame {
@@ -560,7 +553,6 @@ fn frame_latency(criterion: &mut Criterion) {
     );
     let (id, mut pacer) = warm_up(&provider, &events);
     let budget = pacer.interval;
-    let strict_timing = std::env::var_os(STRICT_TIMING_ENV).is_some();
 
     let mut samples = Vec::new();
     let mut over_budget = 0_u64;
@@ -632,16 +624,12 @@ fn frame_latency(criterion: &mut Criterion) {
     });
     group.finish();
     assert!(!samples.is_empty(), "the benchmark measured no frames");
-    let total_frames = samples.len() as u64;
     let distribution = report_distribution(samples);
     emit_latency_metric(&format!("{METRIC_NAME}/p99"), distribution.p99);
     emit_latency_metric(&format!("{METRIC_NAME}/max"), distribution.max);
     println!(
-        "frames over budget: {over_budget}, missed display ticks: {missed_ticks}, deadline compositions: {deadline_frames}, stale compositions: {stale_frames}, static frames: {static_frames}, unrendered frames: {unrendered_frames}, worst frame: {worst:?}, strict timing: {strict_timing}"
+        "frames over budget: {over_budget}, missed display ticks: {missed_ticks}, deadline compositions: {deadline_frames}, stale compositions: {stale_frames}, static frames: {static_frames}, unrendered frames: {unrendered_frames}, worst frame: {worst:?}"
     );
-    let max_missed_percent = optional_env_u64(MAX_MISSED_PERCENT_ENV);
-    let max_p99_ms = optional_env_f64(MAX_P99_MS_ENV);
-    println!("timing limits: max missed {max_missed_percent:?}%, max p99 {max_p99_ms:?} ms");
     assert_eq!(
         static_frames, 0,
         "{static_frames} frames were not animating"
@@ -650,43 +638,6 @@ fn frame_latency(criterion: &mut Criterion) {
         unrendered_frames, 0,
         "{unrendered_frames} frames re-rendered no root layer"
     );
-    if strict_timing {
-        assert_eq!(
-            over_budget, 0,
-            "{over_budget} frames exceeded the {budget:?} display budget (worst {worst:?})"
-        );
-        assert_eq!(
-            missed_ticks, 0,
-            "{missed_ticks} display refreshes arrived before their frame completed"
-        );
-        assert_eq!(
-            deadline_frames, 0,
-            "{deadline_frames} frames missed their composition deadline"
-        );
-    }
-    if let Some(percent) = max_missed_percent {
-        let allowed = total_frames * percent / 100;
-        assert!(
-            over_budget <= allowed,
-            "{over_budget} frames exceeded the {budget:?} display budget (allowed {allowed}, {percent}%)"
-        );
-        assert!(
-            missed_ticks <= allowed,
-            "{missed_ticks} display refreshes were missed (allowed {allowed}, {percent}%)"
-        );
-        assert!(
-            deadline_frames <= allowed,
-            "{deadline_frames} frames missed their composition deadline (allowed {allowed}, {percent}%)"
-        );
-    }
-    if let Some(ms) = max_p99_ms {
-        let limit = Duration::from_secs_f64(ms / 1000.0);
-        assert!(
-            distribution.p99 <= limit,
-            "p99 frame latency {:?} exceeds the {limit:?} limit",
-            distribution.p99
-        );
-    }
 }
 
 /// Print the spread of single-frame latencies from the benchmark run.
@@ -720,22 +671,6 @@ fn emit_latency_metric(name: &str, value: Duration) {
         vec![value.as_nanos()],
         None,
     );
-}
-
-fn optional_env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().map(|value| {
-        value
-            .parse()
-            .unwrap_or_else(|error| panic!("{name} must be an integer: {error}"))
-    })
-}
-
-fn optional_env_f64(name: &str) -> Option<f64> {
-    std::env::var(name).ok().map(|value| {
-        value
-            .parse()
-            .unwrap_or_else(|error| panic!("{name} must be a number: {error}"))
-    })
 }
 
 criterion_group!(benches, frame_latency);

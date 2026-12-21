@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use crate::content::{CanvasId, MessageId, PortId};
 
 /// A primitive JavaScript value in a portable, serializable form.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PrimitiveValue {
     /// The `undefined` value.
     Undefined,
@@ -39,7 +39,7 @@ pub enum PrimitiveValue {
 /// A serialized representation of a JavaScript value (corresponds to a Record
 /// in the spec). All fields are plain Rust types so the enum can cross IPC
 /// boundaries.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SerializedRecord {
     /// { [[Type]]: "primitive", [[Value]]: value }
     Primitive(PrimitiveValue),
@@ -125,6 +125,89 @@ pub enum SerializedRecord {
     /// identity cannot cross an IPC boundary, so the implementation uses the
     /// transfer-list index instead; the observable behavior is identical.
     TransferredValue(usize),
+}
+
+/// The memory-map index of records in a serialized graph, matching the
+/// indices StructuredSerializeInternal assigns to objects.  A
+/// `BackReference(index)` resolves to the record at `index`.
+pub struct SerializedRecordGraph<'a> {
+    records: Vec<&'a SerializedRecord>,
+}
+
+impl<'a> SerializedRecordGraph<'a> {
+    /// Builds the index for `root` in serialization pre-order.
+    pub fn new(root: &'a SerializedRecord) -> Self {
+        let mut graph = Self {
+            records: Vec::new(),
+        };
+        graph.collect(root);
+        graph
+    }
+
+    fn collect(&mut self, record: &'a SerializedRecord) {
+        match record {
+            SerializedRecord::Boolean(_)
+            | SerializedRecord::Number(_)
+            | SerializedRecord::BigInt(_)
+            | SerializedRecord::String(_)
+            | SerializedRecord::Date(_)
+            | SerializedRecord::RegExp { .. }
+            | SerializedRecord::SharedArrayBuffer { .. }
+            | SerializedRecord::ArrayBuffer { .. } => self.records.push(record),
+            SerializedRecord::ArrayBufferView {
+                buffer_serialized, ..
+            } => {
+                self.collect(buffer_serialized);
+                self.records.push(record);
+            }
+            SerializedRecord::Map(entries) => {
+                self.records.push(record);
+                for (key, value) in entries {
+                    self.collect(key);
+                    self.collect(value);
+                }
+            }
+            SerializedRecord::Set(entries) => {
+                self.records.push(record);
+                for entry in entries {
+                    self.collect(entry);
+                }
+            }
+            SerializedRecord::Error { cause, .. } => {
+                if let Some(cause) = cause {
+                    self.collect(cause);
+                }
+            }
+            SerializedRecord::Array { properties, .. } | SerializedRecord::Object(properties) => {
+                self.records.push(record);
+                for (_, value) in properties {
+                    self.collect(value);
+                }
+            }
+            SerializedRecord::Primitive(_)
+            | SerializedRecord::PlatformObject { .. }
+            | SerializedRecord::BackReference(_)
+            | SerializedRecord::TransferredValue(_) => {}
+        }
+    }
+
+    /// Resolves a back reference against this graph, leaving other records
+    /// unchanged.  Returns `None` for a dangling reference.
+    pub fn resolve<'b>(&self, record: &'b SerializedRecord) -> Option<&'b SerializedRecord>
+    where
+        'a: 'b,
+    {
+        let mut current = record;
+        let mut remaining = self.records.len() + 1;
+        while let SerializedRecord::BackReference(index) = current {
+            if remaining == 0 {
+                return None;
+            }
+            remaining -= 1;
+            current = self.records.get(*index).copied()?;
+        }
+        Some(current)
+    }
 }
 
 /// A data holder for a transferred value (pure data, IPC-safe).

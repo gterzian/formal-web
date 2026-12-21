@@ -16,6 +16,7 @@ use crate::js::downcast::event_target_from_js_object;
 use crate::webidl::bindings::create_interface_instance;
 use js_engine::gc::store_host_any_traced;
 use js_engine::{Completion, ExecutionContext, JsTypes};
+use log::error;
 
 use crate::js::Types;
 
@@ -103,6 +104,29 @@ pub(crate) fn with_dedicated_worker_global_scope<R>(
         return Err(ec.new_type_error("global object is not a DedicatedWorkerGlobalScope"));
     };
     f(&dedicated_scope, ec)
+}
+
+/// Log one trace event through the realm's trace sender. General for every
+/// spec a content realm records; the caller names the spec and action.
+#[track_caller]
+pub(crate) fn log_tla_event(
+    ec: &mut dyn ExecutionContext<Types>,
+    spec: &str,
+    event: &str,
+    args: Vec<String>,
+) {
+    match with_global_scope(ec, |global_scope, _ec| Ok(global_scope.trace_sender())) {
+        Ok(Some(sender)) => {
+            verification::log_event(&sender, spec, "formal-web:content", event, args);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            error!(
+                "failed to read realm trace sender for {event}: {}",
+                error.display()
+            );
+        }
+    }
 }
 
 /// <https://html.spec.whatwg.org/#global-object>

@@ -12,6 +12,8 @@ pub mod dom;
 #[cfg(test)]
 mod generic_js_test;
 pub mod html;
+pub mod indexeddb;
+pub mod storage;
 pub mod streams;
 pub mod ui_events;
 #[cfg(all(boa_backend, feature = "wasm"))]
@@ -50,6 +52,7 @@ use crate::html::{
     windowproxy::{WindowProxyBacking, same_content_process_backing},
     {MediaPipelineRegistry, NewDocumentRegistry, VideoPaintRegistry},
 };
+use crate::indexeddb::{handle_indexed_db_task, queue_a_database_task};
 use crate::infra::strip_and_collapse_ascii_whitespace;
 use crate::js::Engine;
 use crate::js::downcast::{
@@ -74,9 +77,9 @@ use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
 use ipc_messages::content::Command::{
     ClickElement, CompleteDocumentFetch, ContentBootstrap, CreateBrowsingContextDocument,
     CreateLoadedDocument, DestroyDocument, DispatchEvent, EvaluateScript, FailDocumentFetch,
-    ImageDecoded, LoadEventDelayReleased, RunAnimationFrameCallbacks, RunImageElementTask,
-    RunImageEnvironmentUpdate, RunMediaElementTask, SetTraversableViewport, SetViewport, Shutdown,
-    UpdateTheRendering, VideoIntrinsicSize,
+    ImageDecoded, IndexedDbTask, LoadEventDelayReleased, RunAnimationFrameCallbacks,
+    RunIframeLoadEventSteps, RunImageElementTask, RunImageEnvironmentUpdate, RunMediaElementTask,
+    SetTraversableViewport, SetViewport, Shutdown, UpdateTheRendering, VideoIntrinsicSize,
 };
 use ipc_messages::content::{
     BeforeUnloadCheckId, CanvasEmbedSite, CanvasId, ClipboardWriteRequested,
@@ -90,9 +93,11 @@ use ipc_messages::content::{
     ViewportSnapshot, WebviewId, WindowTimerKey, WorkerId, WorkerOwner,
 };
 use ipc_messages::graphics::{DecodedImage, GraphicsCommand, ImageFormat};
+use ipc_messages::indexeddb::{IdbTask, IndexedDbRequest};
 use ipc_messages::media::{
     VideoEmbedData, VideoObjectFit, VideoObjectPosition, VideoObjectPositionComponent, VideoPaintId,
 };
+use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use log::{debug, error, info, warn};
 use std::{
@@ -105,6 +110,7 @@ use std::{
 };
 use style::values::computed::{LengthPercentage, ObjectFit, Position, Size as ComputedSize};
 use url::Url;
+use uuid::Uuid;
 use verification::{TLATracer, TraceSender};
 
 use crate::webidl::bindings::create_interface_instance;
@@ -382,6 +388,9 @@ pub(crate) struct ContentDocument {
     parent_traversable_id: Option<NavigableId>,
     top_level_traversable_id: NavigableId,
     frame_id: FrameId,
+    /// The stable storage key of this document's opaque origin when it is a
+    /// non-sandboxed `file:` document or one of its `about:srcdoc` children.
+    file_storage_key: Option<String>,
     /// The user agent's render cycle this document last rendered for; its
     /// frames carry the number so graphics can drop a superseded cycle's.
     render_cycle: u64,
@@ -606,8 +615,12 @@ pub(crate) struct ContentProcess {
     network_extension_sender: ipc::IpcSender<ipc_messages::network::Request>,
     /// Direct sender to the graphics process (composition + media). Set during ContentBootstrap.
     graphics_sender: Option<ipc::IpcSender<ipc_messages::graphics::GraphicsCommand>>,
+    /// The token net uses to authorize this content process's IndexedDB storage keys.
+    network_process_token: Uuid,
     /// This content process's own command sender, used by net for direct response routing.
     content_command_sender: ipc::IpcSender<Command>,
+    /// The process's shared Indexed Database id counter across realm factories.
+    indexed_db_next_id: Rc<Cell<u64>>,
     /// Monotonic-clock reading captured at the same moment as
     /// `epoch_anchor_wall_ms`; together they convert monotonic readings to
     /// epoch-relative milliseconds on the clock shared with the user agent
@@ -638,6 +651,7 @@ impl ContentProcess {
         event_sender: ipc::IpcSender<ContentEvent>,
         _wasm_signal_sender: crossbeam_channel::Sender<()>,
         event_loop_id: EventLoopId,
+        network_process_token: Uuid,
         network_extension_sender: ipc::IpcSender<ipc_messages::network::Request>,
         graphics_sender: Option<ipc::IpcSender<ipc_messages::graphics::GraphicsCommand>>,
         content_command_sender: ipc::IpcSender<Command>,
@@ -686,9 +700,11 @@ impl ContentProcess {
             canvas_registry: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(all(boa_backend, feature = "wasm"))]
             wasm: crate::wasm::ContentWasmState::new(_wasm_signal_sender),
+            network_process_token,
             network_extension_sender,
             graphics_sender,
             content_command_sender,
+            indexed_db_next_id: Rc::new(Cell::new(1)),
             epoch_anchor,
             epoch_anchor_wall_ms,
             trace_sender,
@@ -751,13 +767,18 @@ impl ContentProcess {
         let worker_event_sender = self.worker_event_sender.clone();
         let network_extension_sender = self.network_extension_sender.clone();
         let new_document_registry = Rc::clone(&self.new_document_registry);
+        let content_command_sender = self.content_command_sender.clone();
+        let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_content_command_sender(content_command_sender.clone());
+                global_scope.set_indexed_db_next_id(indexed_db_next_id);
                 global_scope.set_trace_sender(trace_sender.clone());
                 global_scope.set_worker_owner_inbox(worker_event_sender.clone());
                 global_scope.set_network_partition_event_loop_id(self.event_loop_id);
+                global_scope.set_network_process_token(self.network_process_token);
                 global_scope.set_network_extension_sender(network_extension_sender.clone());
                 global_scope.set_image_registry(Rc::clone(&self.image_registry));
                 global_scope.set_new_document_registry(new_document_registry.clone());
@@ -1260,6 +1281,7 @@ impl ContentProcess {
                     parent_traversable_id: None,
                     top_level_traversable_id: traversable_id,
                     frame_id: FrameId::default(),
+                    file_storage_key: None,
                     render_cycle: 0,
                     document,
                     settings,
@@ -1775,6 +1797,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 frame_id,
+                file_storage_key: None,
                 render_cycle: 0,
                 document,
                 settings,
@@ -1848,6 +1871,7 @@ impl ContentProcess {
             EnvironmentSettingsObject,
             Rc<PaintDirty>,
             Rc<DocumentProviders>,
+            Option<String>,
         ),
         String,
     > {
@@ -1890,6 +1914,17 @@ impl ContentProcess {
             .get(&traversable_id)
             .copied()
             .and_then(|document_id| self.documents.get(&document_id));
+        let file_storage_key = if active_sandboxing_flag_set.forces_opaque_origin() {
+            None
+        } else if creation_url.scheme() == "file" {
+            let mut source_url = creation_url.clone();
+            source_url.set_fragment(None);
+            Some(format!("file:{source_url}"))
+        } else if creation_url.scheme() == "about" && creation_url.path() == "srcdoc" {
+            parent_document.and_then(|parent| parent.file_storage_key.clone())
+        } else {
+            None
+        };
         let inherited_base_url = is_creator_origin_url(final_url).then(|| {
             parent_document
                 .and_then(|document| {
@@ -2001,6 +2036,33 @@ impl ContentProcess {
                 parent_traversable_id,
             )?,
         };
+        {
+            let trace_sender = self.trace_sender.clone();
+            let worker_event_sender = self.worker_event_sender.clone();
+            let network_extension_sender = self.network_extension_sender.clone();
+            let new_document_registry = Rc::clone(&self.new_document_registry);
+            let content_command_sender = self.content_command_sender.clone();
+            let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
+            with_global_scope(settings.ec(), |global_scope, _ec| {
+                global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_content_command_sender(content_command_sender);
+                global_scope.set_trace_sender(trace_sender);
+                global_scope.set_worker_owner_inbox(worker_event_sender);
+                global_scope.set_network_partition_event_loop_id(self.event_loop_id);
+                global_scope.set_network_process_token(self.network_process_token);
+                global_scope.set_network_extension_sender(network_extension_sender);
+                global_scope.set_new_document_registry(new_document_registry);
+                global_scope.set_indexed_db_next_id(indexed_db_next_id);
+                global_scope.set_file_storage_key(file_storage_key.clone());
+                Ok(())
+            })
+            .map_err(|error| {
+                format!(
+                    "failed to wire the document's realm to the content process: {}",
+                    error.display()
+                )
+            })?;
+        }
         self.wire_document_providers(&mut settings, &providers)?;
 
         // The video-paint registry and graphics sender are engine integration, not spec
@@ -2030,7 +2092,7 @@ impl ContentProcess {
             );
         }
 
-        Ok((document, settings, paint_dirty, providers))
+        Ok((document, settings, paint_dirty, providers, file_storage_key))
     }
 
     /// The step-10 branch of
@@ -2092,7 +2154,7 @@ impl ContentProcess {
         // `Self::initialise_the_document_object`; the user-agent-side steps (the browsing
         // context and the document's agent) ran in `UserAgent::initialise_the_document_object`
         // before this command was dispatched.
-        let (document, mut settings, paint_dirty, providers) = self
+        let (document, mut settings, paint_dirty, providers, file_storage_key) = self
             .initialise_the_document_object(
                 traversable_id,
                 document_id,
@@ -2168,6 +2230,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 frame_id,
+                file_storage_key,
                 render_cycle: 0,
                 document: Rc::clone(&document),
                 settings,
@@ -2430,6 +2493,35 @@ impl ContentProcess {
             // alive after the document is gone.
             if let Err(error) = Self::clear_document_event_listeners(&mut content_document) {
                 error!("failed to clear event listeners during document teardown: {error}");
+            }
+            if let Err(error) = with_global_scope(
+                content_document.settings.ec(),
+                |global_scope, ec| {
+                    let Some(factory) = global_scope.existing_indexed_db(ec) else {
+                        return Ok(());
+                    };
+                    let connection_ids = factory.connection_ids_for_force_close(ec);
+                    let Some(sender) = global_scope.network_extension_sender() else {
+                        return Ok(());
+                    };
+                    for connection in connection_ids {
+                        if let Err(error) = sender.send(NetworkRequest::IndexedDb(
+                            IndexedDbRequest::ForceCloseDatabaseConnection {
+                                factory: factory.factory_id,
+                                connection,
+                            },
+                        )) {
+                            error!(
+                                "failed to send IndexedDB force-close for destroyed document: {error}"
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            ) {
+                error!(
+                    "failed to force-close IndexedDB connections for destroyed document: {error:?}"
+                );
             }
             if self
                 .active_documents_by_traversable
@@ -5245,6 +5337,7 @@ impl ContentProcess {
             Task::ResumeSpin(spin) => self.resume_spin(spin),
             Task::FireDomContentLoaded { document_id } => self.fire_dom_content_loaded(document_id),
             Task::CompleteLoad { document_id } => self.complete_load(document_id),
+            Task::RunIndexedDb { document_id, task } => self.run_indexed_db_task(document_id, task),
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -5267,7 +5360,25 @@ impl ContentProcess {
         // Step 2.7: "Set the event loop's currently running task back to null."
         // Note: Not implemented, as for step 2.5.
         // Step 2.8: "Perform a microtask checkpoint."
-        self.perform_microtask_checkpoint()
+        self.perform_microtask_checkpoint()?;
+        Ok(())
+    }
+
+    fn run_indexed_db_task(
+        &mut self,
+        document_id: DocumentId,
+        task: IdbTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        handle_indexed_db_task(task, ec).map_err(|error| {
+            format!(
+                "IndexedDB task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
     }
 
     /// Applies the pixel dimensions the graphics process reported for a video
@@ -5797,6 +5908,12 @@ impl ContentProcess {
                 self.destroy_document(document_id)?;
                 Ok(true)
             }
+            RunIframeLoadEventSteps {
+                child_traversable_id,
+            } => {
+                run_iframe_load_event_steps_for_traversable(self, child_traversable_id)?;
+                Ok(true)
+            }
             LoadEventDelayReleased { document_id } => {
                 self.notify_spins(SpinEvent::LoadEventDelayReleased { document_id });
                 Ok(true)
@@ -5926,6 +6043,10 @@ impl ContentProcess {
                 self.run_media_element_event(document_id, paint_id, event)?;
                 Ok(true)
             }
+            IndexedDbTask { document_id, task } => {
+                queue_a_database_task(&self.task_queue, document_id, task);
+                Ok(true)
+            }
             ContentBootstrap { .. } => {
                 // Handled before the event loop in run_content_process.
                 debug_assert!(false, "ContentBootstrap should not reach handle_command");
@@ -5993,6 +6114,7 @@ pub fn run_content_process_with_server(
 
     let (
         event_loop_id,
+        network_process_token,
         network_extension_sender,
         graphics_sender,
         content_command_sender,
@@ -6003,6 +6125,7 @@ pub fn run_content_process_with_server(
             Ok(incoming) => match incoming.payload {
                 ContentBootstrap {
                     event_loop_id,
+                    network_process_token,
                     net_sender,
                     graphics_sender,
                     content_command_sender,
@@ -6010,6 +6133,7 @@ pub fn run_content_process_with_server(
                     embedder_schemes,
                 } => (
                     event_loop_id,
+                    network_process_token,
                     net_sender,
                     graphics_sender,
                     content_command_sender,
@@ -6030,6 +6154,7 @@ pub fn run_content_process_with_server(
             event_sender.clone(),
             wasm_signal_sender,
             event_loop_id,
+            network_process_token,
             network_extension_sender,
             graphics_sender,
             content_command_sender,

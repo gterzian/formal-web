@@ -39,16 +39,11 @@ same-origin child frame. A CoreVideo display link drives `frame_needed` at
 the display refresh rate, with a 60 Hz timer as the fallback when no display
 is available. The run always fails when the animation stops or a content
 frame re-renders no root layer. Frames over the display budget, missed
-refreshes, and deadline compositions are printed after each run and asserted
-only when `FORMAL_WEB_BENCH_STRICT_TIMING` is set, for dedicated hardware.
-p50/p95/p99/max latencies are printed too. `FORMAL_WEB_BENCH_MAX_MISSED_PERCENT`
-and `FORMAL_WEB_BENCH_MAX_P99_MS` set failure thresholds for shared runners;
-the workflow uses 50% and 100 ms, so a hosted runner's scheduling spikes pass
-and only a stall (most refreshes missed, or a p99 past several display
-periods) fails. p99 and max are also published as separate CodSpeed
-benchmarks, because the walltime instrument only uploads timings.
-Build the helper executables in release mode first, then run the benchmark;
-`cargo bench` does not rebuild them.
+refreshes, and deadline compositions are printed after each run without
+gating on timing. p50/p95/p99/max latencies are printed too, and p99 and max
+are also published as separate CodSpeed benchmarks, because the walltime
+instrument only uploads timings. Build the helper executables in release mode
+first, then run the benchmark; `cargo bench` does not rebuild them.
 
 ```bash
 cargo build --release -p content -p graphics -p net
@@ -59,5 +54,6 @@ The CodSpeed walltime path compiles the benchmark with its patched Criterion
 (`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
 runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
 Only the `run` command starts the engine and its helper processes.  The
-`frame-latency` job in `.github/workflows/codspeed.yml` runs both on every
-push to `main` and every pull request.
+`frame-latency` job in `.github/workflows/codspeed.yml` runs both on push to
+`main`, on pull requests, and on manual `workflow_dispatch`.  The job fails only
+when the benchmark cannot complete, not on a timing comparison.

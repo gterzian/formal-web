@@ -18,3 +18,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "formal-web-wpt"
 path = "src/main.rs"
+
+[dev-dependencies]
+codspeed = "6.1"
+
+[[bench]]
+name = "wpt_run"
+harness = false

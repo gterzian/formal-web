@@ -28,11 +28,13 @@ use ipc_messages::content::{
     EventLoopId, NavigableId, TraversableViewport, ViewportSnapshot,
 };
 use ipc_messages::graphics::GraphicsCommand;
+use ipc_messages::network::Request as NetworkRequest;
 use log::error;
 use std::collections::HashMap;
 use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 use verification::TraceSender;
 
 use crate::ipc_manifest::ContentExtensionManifest;
@@ -90,6 +92,8 @@ pub fn traversable_viewport_command(
 pub struct WindowEventLoop {
     /// The event loop id of this window event loop.
     pub event_loop_id: EventLoopId,
+    /// The token net uses to authorize IndexedDB storage keys for this content process.
+    pub network_process_token: Uuid,
     /// IPC sender for commands routed into the dedicated content process.
     pub command_sender: ipc::IpcSender<ContentCommand>,
     /// IPC receiver for content-originated events: navigation requests and
@@ -199,10 +203,19 @@ pub fn spawn_window_event_loop(
     // Clone the content command sender for `DirectChannelsSetup` so net can
     // route responses directly via `ResponseRecipient::ContentProcess`.
     let content_command_sender = connection.sender.clone();
+    let network_process_token = Uuid::new_v4();
+    if let Err(error) = network_extension_sender.send(NetworkRequest::RegisterContentProcess {
+        content_process: network_process_token,
+    }) {
+        return Err(format!(
+            "failed to register content process with net: {error}"
+        ));
+    }
     // Clone senders for forwarding before they're moved into the state.
     let network_extension_sender_fwd = network_extension_sender.clone();
     let state = WindowEventLoop {
         event_loop_id,
+        network_process_token,
         command_sender,
         event_receiver,
         child,
@@ -214,6 +227,7 @@ pub fn spawn_window_event_loop(
         .command_sender
         .send(ContentCommand::ContentBootstrap {
             event_loop_id,
+            network_process_token,
             net_sender: network_extension_sender_fwd,
             graphics_sender: graphics_sender_for_bootstrap,
             content_command_sender,
