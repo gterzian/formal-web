@@ -793,7 +793,7 @@ impl WptServeProcess {
             .current_dir(&config.wpt.root)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        configure_wptserve_command(&mut command);
+        configure_process_group(&mut command);
         configure_wptserve_environment(&mut command, &python);
 
         let mut child = match command.spawn() {
@@ -869,6 +869,7 @@ impl BrowserProcess {
         fs::create_dir_all(&storage_dir)
             .map_err(|error| format!("failed to create {}: {error}", storage_dir.display()))?;
         command.env("FORMAL_WEB_STORAGE_DIR", &storage_dir);
+        configure_process_group(&mut command);
         let mut child = command
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -896,6 +897,7 @@ impl BrowserProcess {
 
 impl Drop for BrowserProcess {
     fn drop(&mut self) {
+        let browser_pid = self.child.id();
         if self.child.try_wait().ok().flatten().is_none() {
             if let Err(error) = self.child.kill() {
                 error!("[wpt-runner] failed to kill browser child on drop: {error}");
@@ -903,6 +905,10 @@ impl Drop for BrowserProcess {
             if let Err(error) = self.child.wait() {
                 error!("[wpt-runner] failed to wait for browser child on drop: {error}");
             }
+        }
+        #[cfg(unix)]
+        if let Err(error) = send_signal_to_process_group(browser_pid, libc::SIGKILL) {
+            error!("[wpt-runner] failed to kill browser process group on drop: {error}");
         }
         if let Err(error) = fs::remove_dir_all(&self.storage_dir) {
             error!(
@@ -2441,7 +2447,7 @@ fn configure_wptserve_environment(command: &mut Command, python_bin: &str) {
     }
 }
 
-fn configure_wptserve_command(command: &mut Command) {
+fn configure_process_group(command: &mut Command) {
     #[cfg(unix)]
     {
         command.process_group(0);
@@ -2451,9 +2457,9 @@ fn configure_wptserve_command(command: &mut Command) {
 fn terminate_wptserve_process_group(pid: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-        send_signal_to_wptserve_group(pid, libc::SIGINT)?;
+        send_signal_to_process_group(pid, libc::SIGINT)?;
         thread::sleep(Duration::from_millis(100));
-        if let Err(error) = send_signal_to_wptserve_group(pid, libc::SIGKILL) {
+        if let Err(error) = send_signal_to_process_group(pid, libc::SIGKILL) {
             error!("[wpt-runner] failed to send SIGKILL to wptserve group: {error}");
         }
         Ok(())
@@ -2502,7 +2508,7 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<Ex
 fn request_wptserve_shutdown(child: &mut Child) -> Result<(), String> {
     #[cfg(unix)]
     {
-        send_signal_to_wptserve_group(child.id(), libc::SIGINT)
+        send_signal_to_process_group(child.id(), libc::SIGINT)
     }
 
     #[cfg(not(unix))]
@@ -2519,7 +2525,7 @@ fn request_wptserve_shutdown(child: &mut Child) -> Result<(), String> {
 fn force_kill_wptserve(child: &mut Child) -> Result<(), String> {
     #[cfg(unix)]
     {
-        if send_signal_to_wptserve_group(child.id(), libc::SIGKILL).is_ok() {
+        if send_signal_to_process_group(child.id(), libc::SIGKILL).is_ok() {
             return Ok(());
         }
     }
@@ -2533,10 +2539,10 @@ fn force_kill_wptserve(child: &mut Child) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn send_signal_to_wptserve_group(pid: u32, signal: libc::c_int) -> Result<(), String> {
+fn send_signal_to_process_group(pid: u32, signal: libc::c_int) -> Result<(), String> {
     let process_group = -(pid as libc::pid_t);
-    // SAFETY: `pid` is the spawned wptserve child, whose process group exists
-    // until it is reaped, and `signal` is a valid signal number.
+    // SAFETY: `pid` is the leader of a process group this runner spawned, whose
+    // group exists until it is reaped, and `signal` is a valid signal number.
     let result = unsafe { libc::kill(process_group, signal) };
     if result == 0 {
         return Ok(());
@@ -2548,7 +2554,7 @@ fn send_signal_to_wptserve_group(pid: u32, signal: libc::c_int) -> Result<(), St
     }
 
     Err(format!(
-        "failed to signal wptserve process group {pid} with signal {signal}: {error}"
+        "failed to signal process group {pid} with signal {signal}: {error}"
     ))
 }
 
