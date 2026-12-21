@@ -417,7 +417,7 @@ fn create_a_new_child_navigable(
                     parent_traversable_id: Some(parent_navigable),
                     top_level_traversable_id,
                     frame_id: content_frame_id,
-                    storage_key_file_source: false,
+                    file_storage_key: None,
                     document: new_document,
                     settings,
                     providers: None,

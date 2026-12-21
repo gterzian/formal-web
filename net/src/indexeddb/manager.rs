@@ -688,13 +688,11 @@ impl IndexedDbManager {
 
     /// Adds an open or delete request to its connection queue (steps 1 and 2 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and <https://w3c.github.io/IndexedDB/#delete-a-database>).
     fn add_to_connection_queue(&mut self, id: IdbStateId, request: OpenRequest) {
-        if self.open_requests.contains_key(&id) {
-            log::error!(
-                "dropping IndexedDB open request {}: duplicate open request id",
-                trace_state_id(id)
-            );
-            return;
-        }
+        assert!(
+            !self.open_requests.contains_key(&id),
+            "QueuesWellFormed: duplicate open request {}",
+            trace_state_id(id)
+        );
         let label = match request.kind {
             OpenKind::Open => format!("open {}", trace_state_id(id)),
             OpenKind::Delete => format!("delete {}", trace_state_id(id)),
@@ -815,13 +813,13 @@ impl IndexedDbManager {
     ) {
         let transaction_id = IdbStateId::new(reply.factory, transaction);
         let connection_id = IdbStateId::new(reply.factory, connection);
-        if self.transactions.contains_key(&transaction_id) {
-            log::error!(
-                "dropping IndexedDB create_transaction {}: duplicate transaction id",
-                trace_state_id(transaction_id)
-            );
-            return;
-        }
+        assert!(
+            !self.transactions.contains_key(&transaction_id),
+            "TypeOK: duplicate transaction {}",
+            trace_state_id(transaction_id)
+        );
+        // Note: a forced close can remove the connection before a late
+        // create_transaction message arrives; the message is dropped.
         let Some(connection_state) = self.connections.get(&connection_id) else {
             log::error!(
                 "dropping IndexedDB create_transaction {}: unknown connection {}",
@@ -831,6 +829,8 @@ impl IndexedDbManager {
             return;
         };
         if connection_state.close_pending {
+            // Note: a forced close sets close pending before the content
+            // process's earlier create_transaction message arrives.
             log::error!(
                 "dropping IndexedDB create_transaction {}: connection {} is closing",
                 trace_state_id(transaction_id),
@@ -892,6 +892,8 @@ impl IndexedDbManager {
             trace_state_id(transaction_id)
         );
         if !self.transactions.contains_key(&transaction_id) {
+            // Note: a forced close can remove the transaction before a late
+            // execute_request message arrives; the message is dropped.
             log::error!(
                 "dropping IndexedDB execute_request {}: unknown transaction {}",
                 trace_state_id(request_id),
@@ -1083,13 +1085,12 @@ impl IndexedDbManager {
             );
             return;
         }
-        if tx.mode != IdbTransactionMode::Versionchange {
-            log::error!(
-                "dropping IndexedDB schema change for non-upgrade transaction {}",
-                trace_state_id(transaction)
-            );
-            return;
-        }
+        assert_eq!(
+            tx.mode,
+            IdbTransactionMode::Versionchange,
+            "TypeOK: schema change for non-upgrade transaction {}",
+            trace_state_id(transaction)
+        );
         tx.work_queue
             .push_back(TransactionWork::SchemaChange(change));
     }
@@ -3086,13 +3087,11 @@ impl IndexedDbManager {
         let Some(tx) = self.transactions.get(&id) else {
             return;
         };
-        if !tx.changes_written {
-            log::error!(
-                "dropping TransactionCommitted for transaction {} before its changes were written",
-                trace_state_id(id)
-            );
-            return;
-        }
+        assert!(
+            tx.changes_written,
+            "CommitIsSent: complete event reported for transaction {} before its changes were written",
+            trace_state_id(id)
+        );
         let description = tx.committed_description.clone();
         self.finish_transaction(id, false, true, description);
     }

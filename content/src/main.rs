@@ -388,9 +388,9 @@ pub(crate) struct ContentDocument {
     parent_traversable_id: Option<NavigableId>,
     top_level_traversable_id: NavigableId,
     frame_id: FrameId,
-    /// Whether this document's opaque origin is a `file:` document or one of
-    /// its `about:srcdoc` children, which are assigned a storage key.
-    storage_key_file_source: bool,
+    /// The stable storage key of this document's opaque origin when it is a
+    /// non-sandboxed `file:` document or one of its `about:srcdoc` children.
+    file_storage_key: Option<String>,
     /// The user agent's render cycle this document last rendered for; its
     /// frames carry the number so graphics can drop a superseded cycle's.
     render_cycle: u64,
@@ -1281,7 +1281,7 @@ impl ContentProcess {
                     parent_traversable_id: None,
                     top_level_traversable_id: traversable_id,
                     frame_id: FrameId::default(),
-                    storage_key_file_source: false,
+                    file_storage_key: None,
                     render_cycle: 0,
                     document,
                     settings,
@@ -1797,7 +1797,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 frame_id,
-                storage_key_file_source: false,
+                file_storage_key: None,
                 render_cycle: 0,
                 document,
                 settings,
@@ -1871,7 +1871,7 @@ impl ContentProcess {
             EnvironmentSettingsObject,
             Rc<PaintDirty>,
             Rc<DocumentProviders>,
-            bool,
+            Option<String>,
         ),
         String,
     > {
@@ -1914,11 +1914,17 @@ impl ContentProcess {
             .get(&traversable_id)
             .copied()
             .and_then(|document_id| self.documents.get(&document_id));
-        let storage_key_file_source = !active_sandboxing_flag_set.forces_opaque_origin()
-            && (creation_url.scheme() == "file"
-                || (creation_url.scheme() == "about"
-                    && creation_url.path() == "srcdoc"
-                    && parent_document.is_some_and(|parent| parent.storage_key_file_source)));
+        let file_storage_key = if active_sandboxing_flag_set.forces_opaque_origin() {
+            None
+        } else if creation_url.scheme() == "file" {
+            let mut source_url = creation_url.clone();
+            source_url.set_fragment(None);
+            Some(format!("file:{source_url}"))
+        } else if creation_url.scheme() == "about" && creation_url.path() == "srcdoc" {
+            parent_document.and_then(|parent| parent.file_storage_key.clone())
+        } else {
+            None
+        };
         let inherited_base_url = is_creator_origin_url(final_url).then(|| {
             parent_document
                 .and_then(|document| {
@@ -1931,20 +1937,6 @@ impl ContentProcess {
                 .or_else(|| {
                     active_document.map(|document| document.settings.creation_url.to_string())
                 })
-        });
-        let file_storage_key = storage_key_file_source.then(|| {
-            let source_url = if creation_url.scheme() == "file" {
-                Some(creation_url.clone())
-            } else {
-                inherited_base_url
-                    .as_ref()
-                    .and_then(|base_url| base_url.as_deref())
-                    .and_then(|base_url| Url::parse(base_url).ok())
-                    .or_else(|| parent_document.map(|parent| parent.settings.creation_url.clone()))
-            };
-            let mut source_url = source_url.unwrap_or_else(|| creation_url.clone());
-            source_url.set_fragment(None);
-            format!("file:{source_url}")
         });
         let base_url = inherited_base_url
             .flatten()
@@ -2061,7 +2053,7 @@ impl ContentProcess {
                 global_scope.set_network_extension_sender(network_extension_sender);
                 global_scope.set_new_document_registry(new_document_registry);
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
-                global_scope.set_file_storage_key(file_storage_key);
+                global_scope.set_file_storage_key(file_storage_key.clone());
                 Ok(())
             })
             .map_err(|error| {
@@ -2100,13 +2092,7 @@ impl ContentProcess {
             );
         }
 
-        Ok((
-            document,
-            settings,
-            paint_dirty,
-            providers,
-            storage_key_file_source,
-        ))
+        Ok((document, settings, paint_dirty, providers, file_storage_key))
     }
 
     /// The step-10 branch of
@@ -2168,7 +2154,7 @@ impl ContentProcess {
         // `Self::initialise_the_document_object`; the user-agent-side steps (the browsing
         // context and the document's agent) ran in `UserAgent::initialise_the_document_object`
         // before this command was dispatched.
-        let (document, mut settings, paint_dirty, providers, storage_key_file_source) = self
+        let (document, mut settings, paint_dirty, providers, file_storage_key) = self
             .initialise_the_document_object(
                 traversable_id,
                 document_id,
@@ -2244,7 +2230,7 @@ impl ContentProcess {
                 parent_traversable_id,
                 top_level_traversable_id,
                 frame_id,
-                storage_key_file_source,
+                file_storage_key,
                 render_cycle: 0,
                 document: Rc::clone(&document),
                 settings,
