@@ -161,6 +161,15 @@ pub fn run_net_process_with_server(
                             Request::IndexedDb(indexeddb_request) => {
                                 indexed_db.handle_request(indexeddb_request);
                             }
+                            Request::RegisterContentProcess { content_process } => {
+                                indexed_db.register_content_process(content_process);
+                            }
+                            Request::AuthorizeStorageKey {
+                                content_process,
+                                storage_key,
+                            } => {
+                                indexed_db.authorize_storage_key(content_process, storage_key);
+                            }
                             Request::Shutdown => break Ok(()),
                         }
                     }

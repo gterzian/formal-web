@@ -31,6 +31,7 @@ use ipc_messages::network::Request as NetworkRequest;
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesGcExt, PromiseResolvers, gc_struct};
 use log::{debug, error};
+use uuid::Uuid;
 
 use super::event_loop::{EventLoopTaskSources, Task};
 use crate::dom::event::EventTarget;
@@ -366,6 +367,10 @@ pub struct GlobalScope {
     #[ignore_trace]
     network_extension_sender: Rc<RefCell<Option<IpcSender<NetworkRequest>>>>,
 
+    /// The token net uses to authorize IndexedDB storage keys for this content process.
+    #[ignore_trace]
+    network_process_token: Rc<Cell<Option<Uuid>>>,
+
     /// The dedicated workers this realm owns (it created their Worker
     /// platform objects): each worker's owner-side delivery state — its
     /// Worker object's event target and the message queue its posted
@@ -462,10 +467,10 @@ pub struct GlobalScope {
     #[ignore_trace]
     origin: Rc<RefCell<Option<Origin>>>,
 
-    /// Whether this document's opaque origin comes from a `file:` document or
-    /// one of its `about:srcdoc` children, which are assigned a storage key.
+    /// Stable storage key for a non-sandboxed `file:` document or its
+    /// `about:srcdoc` children.
     #[ignore_trace]
-    storage_key_file_source: Rc<Cell<bool>>,
+    file_storage_key: Rc<RefCell<Option<String>>>,
 
     /// <https://html.spec.whatwg.org/#active-sandboxing-flag-set>
     #[ignore_trace]
@@ -516,6 +521,7 @@ impl GlobalScope {
             worker_owner_inbox: Rc::new(RefCell::new(None)),
             network_partition_event_loop_id: Rc::new(Cell::new(None)),
             network_extension_sender: Rc::new(RefCell::new(None)),
+            network_process_token: Rc::new(Cell::new(None)),
             owned_workers: gc_cell_new(Vec::new(), ec),
 
             new_document_registry: Rc::new(RefCell::new(None)),
@@ -533,7 +539,7 @@ impl GlobalScope {
 
             creation_url: Rc::new(RefCell::new(None)),
             origin: Rc::new(RefCell::new(None)),
-            storage_key_file_source: Rc::new(Cell::new(false)),
+            file_storage_key: Rc::new(RefCell::new(None)),
             active_sandboxing_flag_set: Rc::new(RefCell::new(SandboxingFlagSet::default())),
             #[cfg(all(boa_backend, feature = "wasm"))]
             wasm_state: Some(crate::wasm::WasmState::new(ec)),
@@ -784,6 +790,14 @@ impl GlobalScope {
     /// The direct sender to the net extension, if set.
     pub(crate) fn network_extension_sender(&self) -> Option<IpcSender<NetworkRequest>> {
         self.network_extension_sender.borrow().clone()
+    }
+
+    pub(crate) fn set_network_process_token(&self, token: Uuid) {
+        self.network_process_token.set(Some(token));
+    }
+
+    pub(crate) fn network_process_token(&self) -> Option<Uuid> {
+        self.network_process_token.get()
     }
 
     /// <https://html.spec.whatwg.org/#dedicated-workers-and-the-worker-interface>
@@ -2003,12 +2017,12 @@ impl GlobalScope {
         self.origin.borrow_mut().replace(origin);
     }
 
-    pub(crate) fn set_storage_key_file_source(&self, value: bool) {
-        self.storage_key_file_source.set(value);
+    pub(crate) fn set_file_storage_key(&self, value: Option<String>) {
+        *self.file_storage_key.borrow_mut() = value;
     }
 
-    pub(crate) fn storage_key_file_source(&self) -> bool {
-        self.storage_key_file_source.get()
+    pub(crate) fn file_storage_key(&self) -> Option<String> {
+        self.file_storage_key.borrow().clone()
     }
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>

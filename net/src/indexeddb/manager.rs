@@ -182,8 +182,11 @@ struct TransactionState {
     /// <https://w3c.github.io/IndexedDB/#transaction-request-list>
     pending_requests: VecDeque<IdbStateId>,
 
-    /// Every request id created for this transaction, kept until the transaction finishes so an abort can queue the request error tasks.
+    /// Requests whose success or error event has not finished, with one entry per queued execution.
     request_list: Vec<IdbStateId>,
+
+    /// Every request id ever created for this transaction, kept until the transaction finishes so all request state is released.
+    owned_requests: Vec<IdbStateId>,
 
     /// The queued requests and schema changes of this transaction.
     work_queue: VecDeque<TransactionWork>,
@@ -217,6 +220,15 @@ pub(crate) enum ManagerCommand {
 
     /// Replace the TLA tracer as configured by the user agent.
     SetTracer(TLATracer),
+
+    /// Register a content process token before it authorizes storage keys.
+    RegisterContentProcess(Uuid),
+
+    /// Authorize one storage key for a content process token.
+    AuthorizeStorageKey {
+        content_process: Uuid,
+        storage_key: String,
+    },
 
     /// Stop the manager thread.
     Shutdown,
@@ -270,6 +282,27 @@ impl IndexedDbHandle {
         }
     }
 
+    pub(crate) fn register_content_process(&self, content_process: Uuid) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        if let Err(error) = sender.send(ManagerCommand::RegisterContentProcess(content_process)) {
+            log::error!("failed to register IndexedDB content process: {error}");
+        }
+    }
+
+    pub(crate) fn authorize_storage_key(&self, content_process: Uuid, storage_key: String) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        if let Err(error) = sender.send(ManagerCommand::AuthorizeStorageKey {
+            content_process,
+            storage_key,
+        }) {
+            log::error!("failed to authorize IndexedDB storage key: {error}");
+        }
+    }
+
     pub(crate) fn shutdown(&mut self) {
         if let Some(sender) = self.sender.take()
             && let Err(error) = sender.send(ManagerCommand::Shutdown)
@@ -299,6 +332,13 @@ fn run_manager(root: PathBuf, tracer: TLATracer, receiver: Receiver<ManagerComma
                 match command {
                     Ok(ManagerCommand::Request(request)) => manager.handle_request(request),
                     Ok(ManagerCommand::SetTracer(tracer)) => manager.set_tracer(tracer),
+                    Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
+                        manager.register_content_process(content_process)
+                    }
+                    Ok(ManagerCommand::AuthorizeStorageKey {
+                        content_process,
+                        storage_key,
+                    }) => manager.authorize_storage_key(content_process, storage_key),
                     Ok(ManagerCommand::Shutdown) => break,
                     Err(_) => break,
                 }
@@ -337,6 +377,9 @@ pub(crate) struct IndexedDbManager {
     /// Operations awaiting execution in step 5.2 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>.
     pending_operations: HashMap<IdbStateId, IdbOperation>,
 
+    /// Storage keys the user agent authorized for each content process token.
+    authorized_storage_keys: HashMap<Uuid, HashSet<String>>,
+
     /// Next transaction creation order for <https://w3c.github.io/IndexedDB/#transaction-scheduling>.
     next_transaction_order: u64,
 
@@ -358,6 +401,7 @@ impl IndexedDbManager {
             transactions: HashMap::new(),
             requests: HashMap::new(),
             pending_operations: HashMap::new(),
+            authorized_storage_keys: HashMap::new(),
             next_transaction_order: 0,
             tracer,
             pool,
@@ -366,6 +410,25 @@ impl IndexedDbManager {
 
     fn set_tracer(&mut self, tracer: TLATracer) {
         self.tracer = tracer;
+    }
+
+    fn register_content_process(&mut self, content_process: Uuid) {
+        self.authorized_storage_keys
+            .entry(content_process)
+            .or_default();
+    }
+
+    fn authorize_storage_key(&mut self, content_process: Uuid, storage_key: String) {
+        self.authorized_storage_keys
+            .entry(content_process)
+            .or_default()
+            .insert(storage_key);
+    }
+
+    fn storage_key_is_authorized(&self, content_process: Uuid, storage_key: &str) -> bool {
+        self.authorized_storage_keys
+            .get(&content_process)
+            .is_some_and(|keys| keys.contains(storage_key))
     }
 
     /// Returns the SQLite file path for the database named name in storageKey.
@@ -427,23 +490,50 @@ impl IndexedDbManager {
                 env,
                 reply,
                 open_request,
+                content_process,
                 storage_key,
                 name,
                 version,
-            } => self.open(env, reply, open_request, storage_key, name, version),
+            } => {
+                if !self.storage_key_is_authorized(content_process, &storage_key) {
+                    log::error!(
+                        "dropping IndexedDB open request for unauthorized storage key on content process {content_process}"
+                    );
+                    return;
+                }
+                self.open(env, reply, open_request, storage_key, name, version)
+            }
             IndexedDbRequest::DeleteDatabase {
                 env,
                 reply,
                 open_request,
+                content_process,
                 storage_key,
                 name,
-            } => self.delete_database(env, reply, open_request, storage_key, name),
+            } => {
+                if !self.storage_key_is_authorized(content_process, &storage_key) {
+                    log::error!(
+                        "dropping IndexedDB deleteDatabase request for unauthorized storage key on content process {content_process}"
+                    );
+                    return;
+                }
+                self.delete_database(env, reply, open_request, storage_key, name)
+            }
             IndexedDbRequest::Databases {
                 reply,
                 promise,
+                content_process,
                 storage_key,
                 ..
-            } => self.snapshot_the_set_of_databases(reply, promise, storage_key),
+            } => {
+                if !self.storage_key_is_authorized(content_process, &storage_key) {
+                    log::error!(
+                        "dropping IndexedDB databases request for unauthorized storage key on content process {content_process}"
+                    );
+                    return;
+                }
+                self.snapshot_the_set_of_databases(reply, promise, storage_key)
+            }
             IndexedDbRequest::CloseDatabase { reply, connection } => {
                 self.set_close_pending_flag(reply, connection);
             }
@@ -598,6 +688,13 @@ impl IndexedDbManager {
 
     /// Adds an open or delete request to its connection queue (steps 1 and 2 of <https://w3c.github.io/IndexedDB/#open-a-database-connection> and <https://w3c.github.io/IndexedDB/#delete-a-database>).
     fn add_to_connection_queue(&mut self, id: IdbStateId, request: OpenRequest) {
+        if self.open_requests.contains_key(&id) {
+            log::error!(
+                "dropping IndexedDB open request {}: duplicate open request id",
+                trace_state_id(id)
+            );
+            return;
+        }
         let label = match request.kind {
             OpenKind::Open => format!("open {}", trace_state_id(id)),
             OpenKind::Delete => format!("delete {}", trace_state_id(id)),
@@ -718,14 +815,31 @@ impl IndexedDbManager {
     ) {
         let transaction_id = IdbStateId::new(reply.factory, transaction);
         let connection_id = IdbStateId::new(reply.factory, connection);
-        let label = format!("create_transaction {}", trace_state_id(transaction_id));
-        verification::tla_log!(self.tracer, -> "IndexedDB", "CreateTransaction", label);
+        if self.transactions.contains_key(&transaction_id) {
+            log::error!(
+                "dropping IndexedDB create_transaction {}: duplicate transaction id",
+                trace_state_id(transaction_id)
+            );
+            return;
+        }
         let Some(connection_state) = self.connections.get(&connection_id) else {
-            panic!(
-                "ClosedConnectionHasNoLiveTransaction: create_transaction for unknown connection {}",
+            log::error!(
+                "dropping IndexedDB create_transaction {}: unknown connection {}",
+                trace_state_id(transaction_id),
                 trace_state_id(connection_id)
             );
+            return;
         };
+        if connection_state.close_pending {
+            log::error!(
+                "dropping IndexedDB create_transaction {}: connection {} is closing",
+                trace_state_id(transaction_id),
+                trace_state_id(connection_id)
+            );
+            return;
+        }
+        let label = format!("create_transaction {}", trace_state_id(transaction_id));
+        verification::tla_log!(self.tracer, -> "IndexedDB", "CreateTransaction", label);
         let database_key = (
             connection_state.storage_key.clone(),
             connection_state.name.clone(),
@@ -752,6 +866,7 @@ impl IndexedDbManager {
             committed_description: None,
             pending_requests: VecDeque::new(),
             request_list: Vec::new(),
+            owned_requests: Vec::new(),
             work_queue: VecDeque::new(),
             reply,
             database_key,
@@ -776,6 +891,14 @@ impl IndexedDbManager {
             trace_state_id(request_id),
             trace_state_id(transaction_id)
         );
+        if !self.transactions.contains_key(&transaction_id) {
+            log::error!(
+                "dropping IndexedDB execute_request {}: unknown transaction {}",
+                trace_state_id(request_id),
+                trace_state_id(transaction_id)
+            );
+            return;
+        }
         verification::tla_log!(self.tracer, -> "IndexedDB", "AddToParallelRequestList", label);
         let active = self
             .transactions
@@ -801,8 +924,10 @@ impl IndexedDbManager {
                 if !tx.pending_requests.contains(&request_id) {
                     tx.pending_requests.push_back(request_id);
                 }
-                tx.request_list.retain(|existing| *existing != request_id);
                 tx.request_list.push(request_id);
+                if !tx.owned_requests.contains(&request_id) {
+                    tx.owned_requests.push(request_id);
+                }
                 tx.work_queue
                     .push_back(TransactionWork::Request(request_id));
             }
@@ -820,8 +945,10 @@ impl IndexedDbManager {
                     cursor: None,
                 });
             if let Some(tx) = self.transactions.get_mut(&transaction_id) {
-                tx.request_list.retain(|existing| *existing != request_id);
                 tx.request_list.push(request_id);
+                if !tx.owned_requests.contains(&request_id) {
+                    tx.owned_requests.push(request_id);
+                }
             }
         } else {
             self.send_task(&reply, IdbTask::AbortRequest { request });
@@ -845,7 +972,13 @@ impl IndexedDbManager {
             );
             verification::tla_log!(self.tracer, -> "IndexedDB", "RequestEventFinished", label);
             if let Some(tx) = self.transactions.get_mut(&id) {
-                tx.request_list.retain(|existing| *existing != request_id);
+                if let Some(position) = tx
+                    .request_list
+                    .iter()
+                    .position(|existing| *existing == request_id)
+                {
+                    tx.request_list.remove(position);
+                }
                 tx.script_inactive = true;
             }
         } else {
@@ -936,13 +1069,29 @@ impl IndexedDbManager {
         // Note: this matches the IsLive(tx) guard of
         // UpdateParallelStoreAndIndexSets in the model; a forced close can
         // remove the transaction before a late schema-change message.
-        if let Some(tx) = self.transactions.get_mut(&transaction)
-            && !tx.finished
-            && !tx.aborted
-        {
-            tx.work_queue
-                .push_back(TransactionWork::SchemaChange(change));
+        let Some(tx) = self.transactions.get_mut(&transaction) else {
+            log::error!(
+                "dropping IndexedDB schema change for unknown transaction {}",
+                trace_state_id(transaction)
+            );
+            return;
+        };
+        if tx.finished || tx.aborted {
+            log::debug!(
+                "dropping IndexedDB schema change for finished transaction {}",
+                trace_state_id(transaction)
+            );
+            return;
         }
+        if tx.mode != IdbTransactionMode::Versionchange {
+            log::error!(
+                "dropping IndexedDB schema change for non-upgrade transaction {}",
+                trace_state_id(transaction)
+            );
+            return;
+        }
+        tx.work_queue
+            .push_back(TransactionWork::SchemaChange(change));
     }
 
     /// Advances the parallel state from one worker job completion.
@@ -1047,6 +1196,11 @@ impl IndexedDbManager {
                 return false;
             };
             if other.id == transaction.id || other.finished || other.order >= transaction.order {
+                return false;
+            }
+            if other.mode == IdbTransactionMode::Readonly
+                && transaction.mode == IdbTransactionMode::Readonly
+            {
                 return false;
             }
             other
@@ -1558,10 +1712,9 @@ impl IndexedDbManager {
         );
         if current_version == target_version {
             // Step 11: Return connection.
-            let description = description.unwrap_or(IdbDatabaseDescription {
-                version: target_version,
-                stores: Vec::new(),
-            });
+            let description = description.expect(
+                "OpenADatabaseConnection: open request with matching database version has no database description",
+            );
             self.finish_open_success(id, description);
             return;
         }
@@ -1911,6 +2064,7 @@ impl IndexedDbManager {
                 committed_description: None,
                 pending_requests: VecDeque::new(),
                 request_list: Vec::new(),
+                owned_requests: Vec::new(),
                 work_queue: VecDeque::new(),
                 reply: reply.clone(),
                 database_key: (request.storage_key.clone(), request.name.clone()),
@@ -2344,6 +2498,14 @@ impl IndexedDbManager {
             );
         };
         tx.job_in_flight = true;
+        // Step 5.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Wait until request is the first item in transaction’s request list that is not processed.
+        // Note: advance_transactions checked that request is at the front of pending_requests before dispatching it.
+        verification::tla_log!(
+            self.tracer, -> "IndexedDB",
+            "DispatchExecuteRequest",
+            trace_state_id(id),
+            trace_state_id(request)
+        );
         self.pool.submit(DatabaseJob::ExecuteRequest {
             transaction: id,
             request,
@@ -2806,7 +2968,14 @@ impl IndexedDbManager {
             .map(|tx| tx.request_list.clone())
             .unwrap_or_default();
         // Step 6 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: For each request of transaction’s request list, abort the steps to asynchronously execute a request for request, set request’s processed flag to true, and queue a database task to run these steps:
-        for request in requests {
+        let mut seen = HashSet::new();
+        let mut unique_requests: Vec<IdbStateId> = requests
+            .into_iter()
+            .rev()
+            .filter(|request| seen.insert(*request))
+            .collect();
+        unique_requests.reverse();
+        for request in unique_requests {
             self.send_task(
                 reply,
                 IdbTask::AbortRequest {
@@ -2917,11 +3086,13 @@ impl IndexedDbManager {
         let Some(tx) = self.transactions.get(&id) else {
             return;
         };
-        assert!(
-            tx.changes_written,
-            "CommitIsSent: complete event reported for transaction {} before its changes were written",
-            trace_state_id(id)
-        );
+        if !tx.changes_written {
+            log::error!(
+                "dropping TransactionCommitted for transaction {} before its changes were written",
+                trace_state_id(id)
+            );
+            return;
+        }
         let description = tx.committed_description.clone();
         self.finish_transaction(id, false, true, description);
     }
@@ -2949,7 +3120,7 @@ impl IndexedDbManager {
         let connection_id = tx.connection;
         let is_upgrade = tx.mode == IdbTransactionMode::Versionchange;
         let reply = tx.reply.clone();
-        let request_list = std::mem::take(&mut tx.request_list);
+        let owned_requests = std::mem::take(&mut tx.owned_requests);
         if send_complete_task {
             self.send_task(
                 &reply,
@@ -2977,7 +3148,7 @@ impl IndexedDbManager {
                 description,
             );
         }
-        for request in request_list {
+        for request in owned_requests {
             self.requests.remove(&request);
             self.pending_operations.remove(&request);
         }

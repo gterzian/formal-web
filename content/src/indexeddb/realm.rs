@@ -1,6 +1,7 @@
 use ipc_messages::indexeddb::{IdbReplyTarget, IndexedDbRequest};
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::{Completion, ExecutionContext};
+use uuid::Uuid;
 
 use crate::indexeddb::IdbFactory;
 use crate::js::Types;
@@ -15,6 +16,9 @@ pub(crate) struct RealmIdbInfo {
 
     /// The realm's agent event loop identifier.
     pub(crate) env: ipc_messages::content::EventLoopId,
+
+    /// Token net checks before authorizing this process's storage keys.
+    pub(crate) content_process: Uuid,
 }
 
 pub(crate) fn realm_storage_key(
@@ -38,6 +42,9 @@ pub(crate) fn realm_idb_info(
         let Some(env) = global_scope.event_loop_id() else {
             return Ok(None);
         };
+        let Some(content_process) = global_scope.network_process_token() else {
+            return Ok(None);
+        };
         let factory = global_scope.indexed_db(ec)?;
         Ok(Some(RealmIdbInfo {
             reply: IdbReplyTarget {
@@ -46,6 +53,7 @@ pub(crate) fn realm_idb_info(
                 document_id,
             },
             env,
+            content_process,
         }))
     })?;
     outcome.ok_or_else(|| {

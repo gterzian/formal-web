@@ -2455,6 +2455,33 @@ impl UserAgentWorker {
             .ok_or_else(|| format!("missing agent for event loop id {event_loop_id}"))
     }
 
+    /// Authorizes this content process's IndexedDB storage key for a document's origin.
+    fn authorize_document_storage_key(
+        &self,
+        event_loop_id: EventLoopId,
+        origin: &Origin,
+        url: &str,
+    ) {
+        let Some(content_process) = window_agent(&self.state, event_loop_id)
+            .map(|agent| agent.event_loop.network_process_token)
+        else {
+            return;
+        };
+        let Some(storage_key) = origin.storage_key_for_url(url) else {
+            return;
+        };
+        if let Err(error) = self
+            .net_connection
+            .sender()
+            .send(NetworkRequest::AuthorizeStorageKey {
+                content_process,
+                storage_key,
+            })
+        {
+            error!("failed to authorize IndexedDB storage key with net: {error}");
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#create-an-agent>
     fn create_an_agent(
         &mut self,
@@ -3053,6 +3080,7 @@ impl UserAgentWorker {
                 is_initial_about_blank: true,
             },
         );
+        self.authorize_document_storage_key(event_loop_id, origin, "about:blank");
         // Step 24: Completely finish loading document.
         // Note: Ran in the content process: the UA-initiated path's
         // `CreateBrowsingContextDocument` handling executes parser-discovered
@@ -5861,6 +5889,11 @@ impl UserAgentWorker {
         self.state
             .documents
             .insert(document_id, document_state.clone());
+        self.authorize_document_storage_key(
+            traversable_event_loop_id,
+            &destination_origin,
+            &final_url,
+        );
         match self.send_event_loop_command(
             &command_sender,
             ContentCommand::CreateLoadedDocument {

@@ -38,6 +38,7 @@ Base == INSTANCE IndexedDB WITH
     MaxPromises <- TraceMaxPromises,
     MaxVersion <- TraceMaxVersion,
     MaxQueueLength <- TraceMaxQueueLength,
+    MaxSchemaChanges <- TraceMaxSchemaChanges,
     storageKeyOf <- storageKeyOf,
     openRequests <- openRequests,
     connectionQueues <- connectionQueues,
@@ -169,6 +170,17 @@ AsynchronouslyExecuteRequestTrace ==
     /\ UNCHANGED tx_alias
     /\ UNCHANGED storageKeyOf
     /\ UNCHANGED storageKeyOf
+
+DispatchExecuteRequestTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "DispatchExecuteRequest"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!DispatchExecuteRequest(TxOf(EventArg(1)), EventArg(2))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
 
 ExecuteRequestTrace ==
     /\ trace_index \in 1..TraceLength
@@ -605,6 +617,7 @@ CloseIsSent == Base!CloseIsSent
 HandlerCanAlwaysReturn == Base!HandlerCanAlwaysReturn
 SidesAgreeWhenSettled == Base!SidesAgreeWhenSettled
 RequestObjectsAgree == Base!RequestObjectsAgree
+NoPendingRequestAfterChangesWritten == Base!NoPendingRequestAfterChangesWritten
 NoStuckWork == Base!NoStuckWork
 
 Done ==
@@ -627,6 +640,7 @@ Next ==
     \/ IDBTransactionAbortTrace
     \/ AsynchronouslyExecuteRequestTrace
     \/ AsynchronouslyExecuteRequestAgainTrace
+    \/ DispatchExecuteRequestTrace
     \/ ExecuteRequestTrace
     \/ AddToConnectionQueueTrace
     \/ CreateTransactionTrace

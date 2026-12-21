@@ -110,6 +110,20 @@ impl Origin {
             Self::Tuple { .. } => self.serialization(),
         }
     }
+
+    /// The storage key for a document with this origin and URL, or `None`
+    /// when an opaque origin has no non-sandboxed `file:` storage key.
+    pub fn storage_key_for_url(&self, url: &str) -> Option<String> {
+        if !self.is_opaque() {
+            return Some(self.partition_key());
+        }
+        let mut url = Url::parse(url).ok()?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        url.set_fragment(None);
+        Some(format!("file:{url}"))
+    }
 }
 
 /// <https://html.spec.whatwg.org/#determining-the-origin>

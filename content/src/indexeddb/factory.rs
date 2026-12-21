@@ -185,6 +185,22 @@ impl IdbFactory {
             .collect()
     }
 
+    pub(crate) fn expect_request(
+        &self,
+        id: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> IdbRequest {
+        let request = self.find_request(id, ec);
+        assert!(
+            request.is_some(),
+            "IndexedDB script object invariant: request {id} has no script object"
+        );
+        match request {
+            Some(request) => request,
+            None => unreachable!("checked by the assertion above"),
+        }
+    }
+
     pub(crate) fn find_request(
         &self,
         id: u64,
@@ -197,6 +213,22 @@ impl IdbFactory {
                 IdbScriptObject::Request(request) if request.id == id => Some(request.clone()),
                 _ => None,
             })
+    }
+
+    pub(crate) fn expect_open_request(
+        &self,
+        id: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> IdbOpenDBRequest {
+        let open_request = self.find_open_request(id, ec);
+        assert!(
+            open_request.is_some(),
+            "IndexedDB script object invariant: open request {id} has no script object"
+        );
+        match open_request {
+            Some(open_request) => open_request,
+            None => unreachable!("checked by the assertion above"),
+        }
     }
 
     pub(crate) fn find_open_request(
@@ -215,6 +247,22 @@ impl IdbFactory {
             })
     }
 
+    pub(crate) fn expect_transaction(
+        &self,
+        id: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> IdbTransaction {
+        let transaction = self.find_transaction(id, ec);
+        assert!(
+            transaction.is_some(),
+            "IndexedDB script object invariant: transaction {id} has no script object"
+        );
+        match transaction {
+            Some(transaction) => transaction,
+            None => unreachable!("checked by the assertion above"),
+        }
+    }
+
     pub(crate) fn find_transaction(
         &self,
         id: u64,
@@ -229,6 +277,22 @@ impl IdbFactory {
                 }
                 _ => None,
             })
+    }
+
+    pub(crate) fn expect_database(
+        &self,
+        connection: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> IdbDatabase {
+        let database = self.find_database(connection, ec);
+        assert!(
+            database.is_some(),
+            "IndexedDB script object invariant: connection {connection} has no IDBDatabase script object"
+        );
+        match database {
+            Some(database) => database,
+            None => unreachable!("checked by the assertion above"),
+        }
     }
 
     pub(crate) fn find_database(
@@ -366,6 +430,7 @@ impl IdbFactory {
             IndexedDbRequest::Open {
                 reply: info.reply,
                 open_request: id,
+                content_process: info.content_process,
                 env: info.env,
                 storage_key,
                 name,
@@ -412,6 +477,7 @@ impl IdbFactory {
             IndexedDbRequest::DeleteDatabase {
                 reply: info.reply,
                 open_request: id,
+                content_process: info.content_process,
                 env: info.env,
                 storage_key,
                 name,
@@ -456,6 +522,7 @@ impl IdbFactory {
             IndexedDbRequest::Databases {
                 reply: info.reply,
                 promise: id,
+                content_process: info.content_process,
                 env: info.env,
                 storage_key,
             },

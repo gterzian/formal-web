@@ -275,9 +275,7 @@ impl IdbDatabase {
         })?;
         let info = realm_idb_info(ec)?;
         with_idb_factory(ec, |factory, ec| {
-            let transaction = factory.find_transaction(tx_id, ec).ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing upgrade transaction", ec)
-            })?;
+            let transaction = factory.expect_transaction(tx_id, ec);
             // Step 3: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
             if transaction.state.get() != TransactionState::Active {
                 return Err(dom_exception_named_value(
@@ -388,9 +386,7 @@ impl IdbDatabase {
         })?;
         let info = realm_idb_info(ec)?;
         with_idb_factory(ec, |factory, ec| {
-            let transaction = factory.find_transaction(tx_id, ec).ok_or_else(|| {
-                dom_exception_named_value("InvalidStateError", "missing upgrade transaction", ec)
-            })?;
+            let transaction = factory.expect_transaction(tx_id, ec);
             // Step 3: If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
             if transaction.state.get() != TransactionState::Active {
                 return Err(dom_exception_named_value(

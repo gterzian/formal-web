@@ -150,11 +150,7 @@ impl IdbIndex {
             // Step 3: Let index be this’s index.
             let old_name = self.name_value();
             let store_name = self.store_value();
-            let database = factory
-                .find_database(transaction.connection, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("InvalidStateError", "missing database", ec)
-                })?;
+            let database = factory.expect_database(transaction.connection, ec);
             // Step 4: If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
             if transaction.mode != IdbTransactionMode::Versionchange {
                 return Err(dom_exception_named_value(
@@ -213,22 +209,20 @@ impl IdbIndex {
             *self.name.borrow_mut() = name.clone();
             {
                 let mut description = database.description.borrow_mut();
-                if let Some(store_schema) = description
+                let store_schema = description
                     .stores
                     .iter_mut()
                     .find(|candidate| candidate.name == store_name)
-                {
-                    if let Some(index_schema) = store_schema
-                        .indexes
-                        .iter_mut()
-                        .find(|candidate| candidate.name == old_name)
-                    {
-                        index_schema.name = name.clone();
-                    }
-                    store_schema
-                        .indexes
-                        .sort_by(|left, right| left.name.cmp(&right.name));
-                }
+                    .expect("IndexedDB schema invariant: renamed index object store has no schema");
+                let index_schema = store_schema
+                    .indexes
+                    .iter_mut()
+                    .find(|candidate| candidate.name == old_name)
+                    .expect("IndexedDB schema invariant: renamed index has no schema");
+                index_schema.name = name.clone();
+                store_schema
+                    .indexes
+                    .sort_by(|left, right| left.name.cmp(&right.name));
             }
             let transaction_trace_id = trace_state_id(ec, transaction.id);
             log_tla_event(
@@ -300,21 +294,19 @@ impl IdbIndex {
         let transaction = self.transaction_object.get(ec);
         let store_name = self.store_value();
         let index_name = self.name_value();
-        let deleted = match factory.find_database(transaction.connection, ec) {
-            Some(database) => !database
-                .description
-                .borrow()
-                .stores
-                .iter()
-                .find(|candidate| candidate.name == store_name)
-                .is_some_and(|store_schema| {
-                    store_schema
-                        .indexes
-                        .iter()
-                        .any(|candidate| candidate.name == index_name)
-                }),
-            None => true,
-        };
+        let database = factory.expect_database(transaction.connection, ec);
+        let deleted = !database
+            .description
+            .borrow()
+            .stores
+            .iter()
+            .find(|candidate| candidate.name == store_name)
+            .is_some_and(|store_schema| {
+                store_schema
+                    .indexes
+                    .iter()
+                    .any(|candidate| candidate.name == index_name)
+            });
         if deleted {
             return Err(dom_exception_named_value(
                 "InvalidStateError",

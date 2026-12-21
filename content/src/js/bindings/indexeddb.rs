@@ -1200,10 +1200,8 @@ fn get_transaction_db(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    match transaction.db(ec)? {
-        Some(database) => database_value(&database, ec),
-        None => Ok(ec.value_null()),
-    }
+    let database = transaction.db(ec)?;
+    database_value(&database, ec)
 }
 
 fn get_transaction_error(

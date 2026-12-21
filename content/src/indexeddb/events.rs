@@ -134,10 +134,12 @@ pub(crate) fn event_parents_for_transaction(
     transaction: &IdbTransaction,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Vec<EventTarget> {
-    factory
-        .find_database(transaction.connection, ec)
-        .map(|database| vec![database.event_target.clone()])
-        .unwrap_or_default()
+    vec![
+        factory
+            .expect_database(transaction.connection, ec)
+            .event_target
+            .clone(),
+    ]
 }
 
 /// Returns the `get the parent` chain of a request event (<https://w3c.github.io/IndexedDB/#request-construct>).
@@ -150,9 +152,7 @@ pub(crate) fn event_parents_for_request(
     if transaction_id == 0 {
         return Vec::new();
     }
-    let Some(transaction) = factory.find_transaction(transaction_id, ec) else {
-        return Vec::new();
-    };
+    let transaction = factory.expect_transaction(transaction_id, ec);
     let mut parents = vec![transaction.event_target.clone()];
     parents.extend(event_parents_for_transaction(factory, &transaction, ec));
     parents

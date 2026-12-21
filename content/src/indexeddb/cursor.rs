@@ -211,27 +211,25 @@ impl IdbCursor {
                 ec,
             ));
         }
-        let source_deleted = match factory.find_database(transaction.connection, ec) {
-            Some(database) => {
-                let description = database.description.borrow();
-                match &self.source {
-                    IdbSource::ObjectStore { store } => !description
-                        .stores
-                        .iter()
-                        .any(|candidate| candidate.name == *store),
-                    IdbSource::Index { store, index } => !description
-                        .stores
-                        .iter()
-                        .find(|candidate| candidate.name == *store)
-                        .is_some_and(|store_schema| {
-                            store_schema
-                                .indexes
-                                .iter()
-                                .any(|candidate| candidate.name == *index)
-                        }),
-                }
+        let database = factory.expect_database(transaction.connection, ec);
+        let source_deleted = {
+            let description = database.description.borrow();
+            match &self.source {
+                IdbSource::ObjectStore { store } => !description
+                    .stores
+                    .iter()
+                    .any(|candidate| candidate.name == *store),
+                IdbSource::Index { store, index } => !description
+                    .stores
+                    .iter()
+                    .find(|candidate| candidate.name == *store)
+                    .is_some_and(|store_schema| {
+                        store_schema
+                            .indexes
+                            .iter()
+                            .any(|candidate| candidate.name == *index)
+                    }),
             }
-            None => true,
         };
         if source_deleted {
             return Err(dom_exception_named_value(
@@ -391,27 +389,25 @@ impl IdbCursor {
                     ec,
                 ));
             }
-            let source_deleted = match factory.find_database(transaction.connection, ec) {
-                Some(database) => {
-                    let description = database.description.borrow();
-                    match &self.source {
-                        IdbSource::ObjectStore { store } => !description
-                            .stores
-                            .iter()
-                            .any(|candidate| candidate.name == *store),
-                        IdbSource::Index { store, index } => !description
-                            .stores
-                            .iter()
-                            .find(|candidate| candidate.name == *store)
-                            .is_some_and(|store_schema| {
-                                store_schema
-                                    .indexes
-                                    .iter()
-                                    .any(|candidate| candidate.name == *index)
-                            }),
-                    }
+            let database = factory.expect_database(transaction.connection, ec);
+            let source_deleted = {
+                let description = database.description.borrow();
+                match &self.source {
+                    IdbSource::ObjectStore { store } => !description
+                        .stores
+                        .iter()
+                        .any(|candidate| candidate.name == *store),
+                    IdbSource::Index { store, index } => !description
+                        .stores
+                        .iter()
+                        .find(|candidate| candidate.name == *store)
+                        .is_some_and(|store_schema| {
+                            store_schema
+                                .indexes
+                                .iter()
+                                .any(|candidate| candidate.name == *index)
+                        }),
                 }
-                None => true,
             };
             if source_deleted {
                 return Err(dom_exception_named_value(
@@ -549,10 +545,10 @@ impl IdbCursor {
                 IdbSource::Index { store, .. } => store,
             };
             let key_path = factory
-                .find_database(transaction.connection, ec)
-                .and_then(|database| database.find_store_schema(store_name))
-                .map(|schema| schema.key_path)
-                .unwrap_or(IdbKeyPath::Null);
+                .expect_database(transaction.connection, ec)
+                .find_store_schema(store_name)
+                .expect("IndexedDB schema invariant: cursor object store has no schema")
+                .key_path;
             if key_path != IdbKeyPath::Null {
                 let extracted = match extract_a_key_from_a_value_using_a_key_path(
                     &key_path,

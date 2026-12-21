@@ -659,6 +659,11 @@ fn retrieve_multiple_items_from_an_index(
     // Step 3: Switching on direction:
     // Step 3.1: Set records to the first count of index’s list of records whose key is in range.
     // Step 3.6: Set records to the last count of index’s list of records whose key is in range.
+    if kind == IdbGetAllKind::Key {
+        let keys = sqlite::index_primary_keys(connection, index_id, range, count, direction)
+            .map_err(operation_error)?;
+        return Ok(IdbRequestResult::KeyList(keys));
+    }
     let rows = sqlite::index_records(connection, index_id, range, count, direction)
         .map_err(operation_error)?;
     // Step 4: Let list be an empty list.

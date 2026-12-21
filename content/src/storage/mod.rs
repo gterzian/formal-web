@@ -19,15 +19,11 @@ pub(crate) fn obtain_a_storage_key(global_scope: &GlobalScope) -> Option<String>
     // Step 1: Let key be the result of running obtain a storage key for non-storage purposes with environment.
     let key = obtain_a_storage_key_for_non_storage_purposes(global_scope)?;
     // Step 2: If key’s origin is an opaque origin, then return failure.
-    if key.is_opaque()
-        && !global_scope
-            .creation_url()
-            .map(|url| url.scheme() == "file")
-            .unwrap_or(false)
-        && !global_scope.storage_key_file_source()
-    {
-        // Note: A file: document and its about:srcdoc children are allowed to give an opaque origin a storage key so local verification pages can use IndexedDB; other opaque origins return failure.
-        return None;
+    if key.is_opaque() {
+        // Note: A non-sandboxed file: document and its about:srcdoc children use a
+        // stable key derived from the file URL so local pages can use IndexedDB;
+        // sandboxed file: documents and all other opaque origins fail.
+        return global_scope.file_storage_key();
     }
     // Step 3: If the user has disabled storage, then return failure.
     // Note: Storage is enabled for every realm in this implementation.

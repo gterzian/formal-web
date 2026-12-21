@@ -558,6 +558,7 @@ pub(crate) fn create_a_new_realm(
                 global_scope.content_command_sender(),
                 global_scope.indexed_db_next_id(),
                 global_scope.network_partition_event_loop_id(),
+                global_scope.network_process_token(),
             )))
         })
         .map_err(|error| {
@@ -596,6 +597,7 @@ pub(crate) fn create_a_new_realm(
         content_command_sender,
         indexed_db_next_id,
         network_partition_event_loop_id,
+        network_process_token,
     )) = creator_wiring
     {
         with_global_scope(
@@ -621,6 +623,9 @@ pub(crate) fn create_a_new_realm(
                 if let Some(network_partition_event_loop_id) = network_partition_event_loop_id {
                     global_scope
                         .set_network_partition_event_loop_id(network_partition_event_loop_id);
+                }
+                if let Some(network_process_token) = network_process_token {
+                    global_scope.set_network_process_token(network_process_token);
                 }
                 Ok(())
             },

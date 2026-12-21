@@ -162,7 +162,11 @@ impl IdbRequest {
         if self.transaction.get() == 0 {
             return Ok(None);
         }
-        with_idb_factory(ec, |factory, ec| Ok(self.transaction_object(factory, ec)))
+        with_idb_factory(ec, |factory, ec| {
+            Ok(Some(self.transaction_object(factory, ec).expect(
+                "IndexedDB request invariant: request has no transaction script object",
+            )))
+        })
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbrequest-readystate>
@@ -306,33 +310,27 @@ fn resolve_retrieve_multiple_items_source(
             .ok_or_else(|| {
                 dom_exception_named_value("InvalidStateError", "missing transaction", ec)
             })?;
-        let database = factory.find_database(transaction.connection, ec);
+        let database = factory.expect_database(transaction.connection, ec);
         // Step 2: If source has been deleted, throw an "InvalidStateError" DOMException.
         let deleted = match &source_handle {
-            RetrieveMultipleItemsSource::ObjectStore(store) => match &database {
-                Some(database) => !database
-                    .description
-                    .borrow()
-                    .stores
-                    .iter()
-                    .any(|candidate| candidate.name == store.name_value()),
-                None => true,
-            },
-            RetrieveMultipleItemsSource::Index(index) => match &database {
-                Some(database) => database
-                    .description
-                    .borrow()
-                    .stores
-                    .iter()
-                    .find(|candidate| candidate.name == index.store_value())
-                    .is_some_and(|store_schema| {
-                        !store_schema
-                            .indexes
-                            .iter()
-                            .any(|candidate| candidate.name == index.name_value())
-                    }),
-                None => false,
-            },
+            RetrieveMultipleItemsSource::ObjectStore(store) => !database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == store.name_value()),
+            RetrieveMultipleItemsSource::Index(index) => database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .find(|candidate| candidate.name == index.store_value())
+                .is_some_and(|store_schema| {
+                    !store_schema
+                        .indexes
+                        .iter()
+                        .any(|candidate| candidate.name == index.name_value())
+                }),
         };
         if deleted {
             return Err(dom_exception_named_value(
@@ -343,15 +341,12 @@ fn resolve_retrieve_multiple_items_source(
         }
         // Step 3: If source is an index and source’s object store has been deleted, throw an "InvalidStateError" DOMException.
         if let RetrieveMultipleItemsSource::Index(index) = &source_handle {
-            let store_deleted = match &database {
-                Some(database) => !database
-                    .description
-                    .borrow()
-                    .stores
-                    .iter()
-                    .any(|candidate| candidate.name == index.store_value()),
-                None => true,
-            };
+            let store_deleted = !database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == index.store_value());
             if store_deleted {
                 return Err(dom_exception_named_value(
                     "InvalidStateError",

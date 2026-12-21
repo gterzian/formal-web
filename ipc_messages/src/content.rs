@@ -1621,6 +1621,7 @@ pub enum Command {
         /// partition key: every realm of the cluster — the window agent's
         /// and its dedicated worker agents' alike — keys its fetches by it.
         event_loop_id: EventLoopId,
+        network_process_token: Uuid,
         net_sender: ipc::IpcSender<crate::network::Request>,
         /// Direct sender to the graphics process.
         graphics_sender: Option<ipc::IpcSender<crate::graphics::GraphicsCommand>>,

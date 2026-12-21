@@ -14,6 +14,7 @@ use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
 use log::error;
 use url::Url;
+use uuid::Uuid;
 
 use super::worker::WorkerType;
 use crate::dom::event::EventTarget;
@@ -175,6 +176,7 @@ pub(crate) struct DedicatedWorkerAgentConfig {
     /// own event loop id, which the worker allocates for itself when it
     /// starts.
     pub(crate) network_partition_event_loop_id: EventLoopId,
+    pub(crate) network_process_token: Uuid,
     /// The content-to-user-agent event sender, wired into the worker realm's
     /// global scope for its channel messaging, and used to report the
     /// obtained agent (and its close) to the user agent.
@@ -368,6 +370,10 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
             .worker_global_scope
             .global_scope
             .set_network_partition_event_loop_id(config.network_partition_event_loop_id);
+        dedicated_scope
+            .worker_global_scope
+            .global_scope
+            .set_network_process_token(config.network_process_token);
         dedicated_scope
             .worker_global_scope
             .global_scope

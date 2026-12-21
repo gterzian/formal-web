@@ -403,6 +403,7 @@ pub enum IndexedDbRequest {
     Open {
         reply: IdbReplyTarget,
         open_request: u64,
+        content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
         name: IdbName,
@@ -411,6 +412,7 @@ pub enum IndexedDbRequest {
     DeleteDatabase {
         reply: IdbReplyTarget,
         open_request: u64,
+        content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
         name: IdbName,
@@ -418,6 +420,7 @@ pub enum IndexedDbRequest {
     Databases {
         reply: IdbReplyTarget,
         promise: u64,
+        content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
     },

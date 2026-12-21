@@ -64,6 +64,17 @@ pub enum Request {
     /// An Indexed Database request: every database operation runs in the
     /// network process.
     IndexedDb(crate::indexeddb::IndexedDbRequest),
+    /// A content process was spawned with a fresh token; net authorizes the
+    /// storage keys the user agent registers for that token.
+    RegisterContentProcess {
+        content_process: Uuid,
+    },
+    /// Authorize a content process to use one storage key, as determined by
+    /// the user agent from the origins of documents it hosts.
+    AuthorizeStorageKey {
+        content_process: Uuid,
+        storage_key: String,
+    },
     Shutdown,
 }
 

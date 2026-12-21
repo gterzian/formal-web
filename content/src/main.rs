@@ -110,6 +110,7 @@ use std::{
 };
 use style::values::computed::{LengthPercentage, ObjectFit, Position, Size as ComputedSize};
 use url::Url;
+use uuid::Uuid;
 use verification::{TLATracer, TraceSender};
 
 use crate::webidl::bindings::create_interface_instance;
@@ -614,6 +615,8 @@ pub(crate) struct ContentProcess {
     network_extension_sender: ipc::IpcSender<ipc_messages::network::Request>,
     /// Direct sender to the graphics process (composition + media). Set during ContentBootstrap.
     graphics_sender: Option<ipc::IpcSender<ipc_messages::graphics::GraphicsCommand>>,
+    /// The token net uses to authorize this content process's IndexedDB storage keys.
+    network_process_token: Uuid,
     /// This content process's own command sender, used by net for direct response routing.
     content_command_sender: ipc::IpcSender<Command>,
     /// The process's shared Indexed Database id counter across realm factories.
@@ -648,6 +651,7 @@ impl ContentProcess {
         event_sender: ipc::IpcSender<ContentEvent>,
         _wasm_signal_sender: crossbeam_channel::Sender<()>,
         event_loop_id: EventLoopId,
+        network_process_token: Uuid,
         network_extension_sender: ipc::IpcSender<ipc_messages::network::Request>,
         graphics_sender: Option<ipc::IpcSender<ipc_messages::graphics::GraphicsCommand>>,
         content_command_sender: ipc::IpcSender<Command>,
@@ -696,6 +700,7 @@ impl ContentProcess {
             canvas_registry: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(all(boa_backend, feature = "wasm"))]
             wasm: crate::wasm::ContentWasmState::new(_wasm_signal_sender),
+            network_process_token,
             network_extension_sender,
             graphics_sender,
             content_command_sender,
@@ -773,6 +778,7 @@ impl ContentProcess {
                 global_scope.set_trace_sender(trace_sender.clone());
                 global_scope.set_worker_owner_inbox(worker_event_sender.clone());
                 global_scope.set_network_partition_event_loop_id(self.event_loop_id);
+                global_scope.set_network_process_token(self.network_process_token);
                 global_scope.set_network_extension_sender(network_extension_sender.clone());
                 global_scope.set_image_registry(Rc::clone(&self.image_registry));
                 global_scope.set_new_document_registry(new_document_registry.clone());
@@ -1908,11 +1914,11 @@ impl ContentProcess {
             .get(&traversable_id)
             .copied()
             .and_then(|document_id| self.documents.get(&document_id));
-        let storage_key_file_source = creation_url.scheme() == "file"
-            || (creation_url.scheme() == "about"
-                && creation_url.path() == "srcdoc"
-                && !active_sandboxing_flag_set.forces_opaque_origin()
-                && parent_document.is_some_and(|parent| parent.storage_key_file_source));
+        let storage_key_file_source = !active_sandboxing_flag_set.forces_opaque_origin()
+            && (creation_url.scheme() == "file"
+                || (creation_url.scheme() == "about"
+                    && creation_url.path() == "srcdoc"
+                    && parent_document.is_some_and(|parent| parent.storage_key_file_source)));
         let inherited_base_url = is_creator_origin_url(final_url).then(|| {
             parent_document
                 .and_then(|document| {
@@ -1925,6 +1931,20 @@ impl ContentProcess {
                 .or_else(|| {
                     active_document.map(|document| document.settings.creation_url.to_string())
                 })
+        });
+        let file_storage_key = storage_key_file_source.then(|| {
+            let source_url = if creation_url.scheme() == "file" {
+                Some(creation_url.clone())
+            } else {
+                inherited_base_url
+                    .as_ref()
+                    .and_then(|base_url| base_url.as_deref())
+                    .and_then(|base_url| Url::parse(base_url).ok())
+                    .or_else(|| parent_document.map(|parent| parent.settings.creation_url.clone()))
+            };
+            let mut source_url = source_url.unwrap_or_else(|| creation_url.clone());
+            source_url.set_fragment(None);
+            format!("file:{source_url}")
         });
         let base_url = inherited_base_url
             .flatten()
@@ -2037,10 +2057,11 @@ impl ContentProcess {
                 global_scope.set_trace_sender(trace_sender);
                 global_scope.set_worker_owner_inbox(worker_event_sender);
                 global_scope.set_network_partition_event_loop_id(self.event_loop_id);
+                global_scope.set_network_process_token(self.network_process_token);
                 global_scope.set_network_extension_sender(network_extension_sender);
                 global_scope.set_new_document_registry(new_document_registry);
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
-                global_scope.set_storage_key_file_source(storage_key_file_source);
+                global_scope.set_file_storage_key(file_storage_key);
                 Ok(())
             })
             .map_err(|error| {
@@ -6107,6 +6128,7 @@ pub fn run_content_process_with_server(
 
     let (
         event_loop_id,
+        network_process_token,
         network_extension_sender,
         graphics_sender,
         content_command_sender,
@@ -6117,6 +6139,7 @@ pub fn run_content_process_with_server(
             Ok(incoming) => match incoming.payload {
                 ContentBootstrap {
                     event_loop_id,
+                    network_process_token,
                     net_sender,
                     graphics_sender,
                     content_command_sender,
@@ -6124,6 +6147,7 @@ pub fn run_content_process_with_server(
                     embedder_schemes,
                 } => (
                     event_loop_id,
+                    network_process_token,
                     net_sender,
                     graphics_sender,
                     content_command_sender,
@@ -6144,6 +6168,7 @@ pub fn run_content_process_with_server(
             event_sender.clone(),
             wasm_signal_sender,
             event_loop_id,
+            network_process_token,
             network_extension_sender,
             graphics_sender,
             content_command_sender,

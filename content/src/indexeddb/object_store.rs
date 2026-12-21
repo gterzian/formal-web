@@ -132,11 +132,7 @@ impl IdbObjectStore {
             let transaction = self.transaction_object.get(ec);
             // Step 3: Let store be this’s object store.
             let old_name = self.name_value();
-            let database = factory
-                .find_database(transaction.connection, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("InvalidStateError", "missing database", ec)
-                })?;
+            let database = factory.expect_database(transaction.connection, ec);
             // Step 4: If store has been deleted, throw an "InvalidStateError" DOMException.
             let deleted = !database
                 .description
@@ -189,22 +185,23 @@ impl IdbObjectStore {
             *self.name.borrow_mut() = name.clone();
             {
                 let mut description = database.description.borrow_mut();
-                if let Some(store_schema) = description
+                let store_schema = description
                     .stores
                     .iter_mut()
                     .find(|candidate| candidate.name == old_name)
-                {
-                    store_schema.name = name.clone();
-                }
+                    .expect("IndexedDB schema invariant: renamed object store has no schema");
+                store_schema.name = name.clone();
                 description
                     .stores
                     .sort_by(|left, right| left.name.cmp(&right.name));
             }
             {
                 let mut scope = transaction.scope.borrow_mut();
-                if let Some(entry) = scope.iter_mut().find(|entry| **entry == old_name) {
-                    *entry = name.clone();
-                }
+                let entry = scope
+                    .iter_mut()
+                    .find(|entry| **entry == old_name)
+                    .expect("IndexedDB scope invariant: renamed object store is not in the transaction scope");
+                *entry = name.clone();
                 scope.sort();
             }
             for index in transaction.indexes.get(ec) {
@@ -258,10 +255,8 @@ impl IdbObjectStore {
         // Step 1: Let names be a list of the names of the indexes in this’s index set.
         let names = with_idb_factory(ec, |factory, ec| {
             let transaction = self.transaction_object.get(ec);
-            let Some(database) = factory.find_database(transaction.connection, ec) else {
-                return Ok(Vec::new());
-            };
-            let names = database
+            let database = factory.expect_database(transaction.connection, ec);
+            let names: Vec<IdbName> = database
                 .description
                 .borrow()
                 .stores
@@ -305,15 +300,13 @@ impl IdbObjectStore {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<IdbTransaction, Types> {
         let transaction = self.transaction_object.get(ec);
-        let deleted = match factory.find_database(transaction.connection, ec) {
-            Some(database) => !database
-                .description
-                .borrow()
-                .stores
-                .iter()
-                .any(|candidate| candidate.name == self.name_value()),
-            None => true,
-        };
+        let database = factory.expect_database(transaction.connection, ec);
+        let deleted = !database
+            .description
+            .borrow()
+            .stores
+            .iter()
+            .any(|candidate| candidate.name == self.name_value());
         if deleted {
             return Err(dom_exception_named_value(
                 "InvalidStateError",
@@ -796,15 +789,13 @@ impl IdbObjectStore {
             }
             // Step 4: If store has been deleted, throw an "InvalidStateError" DOMException.
             let store_name = self.name_value();
-            let deleted = match factory.find_database(transaction.connection, ec) {
-                Some(database) => !database
-                    .description
-                    .borrow()
-                    .stores
-                    .iter()
-                    .any(|candidate| candidate.name == store_name),
-                None => true,
-            };
+            let database = factory.expect_database(transaction.connection, ec);
+            let deleted = !database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == store_name);
             if deleted {
                 return Err(dom_exception_named_value(
                     "InvalidStateError",
@@ -820,11 +811,6 @@ impl IdbObjectStore {
                     ec,
                 ));
             }
-            let database = factory
-                .find_database(transaction.connection, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("InvalidStateError", "missing database", ec)
-                })?;
             // Step 6: If an index named name already exists in store, throw a "ConstraintError" DOMException.
             let index_already_exists = {
                 let description = database.description.borrow();
@@ -862,37 +848,25 @@ impl IdbObjectStore {
                     ec,
                 ));
             }
-            let store_found = {
+            {
                 let mut description = database.description.borrow_mut();
-                match description
+                let store_schema = description
                     .stores
                     .iter_mut()
                     .find(|candidate| candidate.name == store_name)
-                {
-                    Some(store_schema) => {
-                        // Step 11: Let index be a new index in store. Set index’s name to name, key path to keyPath, unique flag to unique, and multiEntry flag to multiEntry.
-                        let new_index = IdbIndexSchema {
-                            name: name.clone(),
-                            key_path: key_path.clone(),
-                            unique,
-                            multi_entry,
-                        };
-                        // Step 12: Add index to this’s index set.
-                        store_schema.indexes.push(new_index);
-                        store_schema
-                            .indexes
-                            .sort_by(|left, right| left.name.cmp(&right.name));
-                        true
-                    }
-                    None => false,
-                }
-            };
-            if !store_found {
-                return Err(dom_exception_named_value(
-                    "NotFoundError",
-                    "the object store was not found",
-                    ec,
-                ));
+                    .expect("IndexedDB schema invariant: object store schema disappeared during createIndex");
+                // Step 11: Let index be a new index in store. Set index’s name to name, key path to keyPath, unique flag to unique, and multiEntry flag to multiEntry.
+                let new_index = IdbIndexSchema {
+                    name: name.clone(),
+                    key_path: key_path.clone(),
+                    unique,
+                    multi_entry,
+                };
+                // Step 12: Add index to this’s index set.
+                store_schema.indexes.push(new_index);
+                store_schema
+                    .indexes
+                    .sort_by(|left, right| left.name.cmp(&right.name));
             }
             // Step 13: Return a new index handle associated with index and this.
             let index = IdbIndex::new(
@@ -956,15 +930,13 @@ impl IdbObjectStore {
             }
             // Step 4: If store has been deleted, throw an "InvalidStateError" DOMException.
             let store_name = self.name_value();
-            let deleted = match factory.find_database(transaction.connection, ec) {
-                Some(database) => !database
-                    .description
-                    .borrow()
-                    .stores
-                    .iter()
-                    .any(|candidate| candidate.name == store_name),
-                None => true,
-            };
+            let database = factory.expect_database(transaction.connection, ec);
+            let deleted = !database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == store_name);
             if deleted {
                 return Err(dom_exception_named_value(
                     "InvalidStateError",
@@ -980,53 +952,25 @@ impl IdbObjectStore {
                     ec,
                 ));
             }
-            let database = factory
-                .find_database(transaction.connection, ec)
-                .ok_or_else(|| {
-                    dom_exception_named_value("InvalidStateError", "missing database", ec)
-                })?;
             // Step 6: Let index be the index named name in store, or throw a "NotFoundError" DOMException if none.
             // Step 7: Remove index from this’s index set.
-            enum RemovedIndex {
-                Removed,
-                StoreNotFound,
-                IndexNotFound,
-            }
             let removed = {
                 let mut description = database.description.borrow_mut();
-                match description
+                let store_schema = description
                     .stores
                     .iter_mut()
                     .find(|candidate| candidate.name == store_name)
-                {
-                    Some(store_schema) => {
-                        let before = store_schema.indexes.len();
-                        store_schema.indexes.retain(|index| index.name != name);
-                        if store_schema.indexes.len() == before {
-                            RemovedIndex::IndexNotFound
-                        } else {
-                            RemovedIndex::Removed
-                        }
-                    }
-                    None => RemovedIndex::StoreNotFound,
-                }
+                    .expect("IndexedDB schema invariant: object store schema disappeared during deleteIndex");
+                let before = store_schema.indexes.len();
+                store_schema.indexes.retain(|index| index.name != name);
+                store_schema.indexes.len() != before
             };
-            match removed {
-                RemovedIndex::Removed => {}
-                RemovedIndex::StoreNotFound => {
-                    return Err(dom_exception_named_value(
-                        "NotFoundError",
-                        "the object store was not found",
-                        ec,
-                    ));
-                }
-                RemovedIndex::IndexNotFound => {
-                    return Err(dom_exception_named_value(
-                        "NotFoundError",
-                        "the index was not found",
-                        ec,
-                    ));
-                }
+            if !removed {
+                return Err(dom_exception_named_value(
+                    "NotFoundError",
+                    "the index was not found",
+                    ec,
+                ));
             }
             // Step 8: Destroy index.
             transaction
@@ -1068,15 +1012,13 @@ impl IdbObjectStore {
             let transaction = self.transaction_object.get(ec);
             // Step 3: If store has been deleted, throw an "InvalidStateError" DOMException.
             let store_name = self.name_value();
-            let deleted = match factory.find_database(transaction.connection, ec) {
-                Some(database) => !database
-                    .description
-                    .borrow()
-                    .stores
-                    .iter()
-                    .any(|candidate| candidate.name == store_name),
-                None => true,
-            };
+            let database = factory.expect_database(transaction.connection, ec);
+            let deleted = !database
+                .description
+                .borrow()
+                .stores
+                .iter()
+                .any(|candidate| candidate.name == store_name);
             if deleted {
                 return Err(dom_exception_named_value(
                     "InvalidStateError",

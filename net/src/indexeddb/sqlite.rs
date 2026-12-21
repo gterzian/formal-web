@@ -9,10 +9,9 @@ use ipc_messages::indexeddb::{
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::cmp::Ordering;
 
 use super::key::{
-    compare_keys, decode_key, encode_key, index_keys_for_record, key_path_from_sql, key_path_to_sql,
+    decode_key, encode_key, index_keys_for_record, key_path_from_sql, key_path_to_sql,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -1026,14 +1025,16 @@ pub(crate) fn index_first(
     }
 }
 
-/// Reads the index records selected by steps 1-3 of <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-index>.
-pub(crate) fn index_records(
+type RawIndexGetAllRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+fn query_index_get_all(
     connection: &Connection,
     index_id: i64,
     range: Option<&IdbKeyRange>,
     count: Option<u64>,
     direction: IdbCursorDirection,
-) -> Result<Vec<IndexRow>, String> {
+    need_values: bool,
+) -> Result<Vec<RawIndexGetAllRow>, String> {
     let unique = matches!(
         direction,
         IdbCursorDirection::NextUnique | IdbCursorDirection::PrevUnique
@@ -1043,69 +1044,116 @@ pub(crate) fn index_records(
         IdbCursorDirection::Prev | IdbCursorDirection::PrevUnique
     );
     let count = count.filter(|count| *count != 0);
-    let mut sql = String::from(
-        "SELECT ir.key, ir.primary_key, r.value
-         FROM index_record ir JOIN record r ON r.id = ir.record_id
-         WHERE ir.index_id = ?1",
-    );
+    let mut conditions = String::new();
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(index_id)];
     if let Some(range) = range {
         if let Some(lower) = encode_optional_key(&range.lower) {
             let operator = if range.lower_open { ">" } else { ">=" };
-            sql.push_str(&format!(" AND ir.key {operator} ?"));
+            conditions.push_str(&format!(" AND ir.key {operator} ?"));
             values.push(Box::new(lower));
         }
         if let Some(upper) = encode_optional_key(&range.upper) {
             let operator = if range.upper_open { "<" } else { "<=" };
-            sql.push_str(&format!(" AND ir.key {operator} ?"));
+            conditions.push_str(&format!(" AND ir.key {operator} ?"));
             values.push(Box::new(upper));
         }
     }
-    sql.push_str(" ORDER BY ir.key, ir.primary_key");
+    let order = if descending { "DESC" } else { "ASC" };
+    let limit = count
+        .map(|count| format!(" LIMIT {count}"))
+        .unwrap_or_default();
+    let value_column = if need_values { ", r.value" } else { "" };
+    let sql = if unique {
+        let join = if need_values {
+            " JOIN record r ON r.id = ranked.record_id"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT ranked.key, ranked.primary_key{value_column}
+             FROM (
+                 SELECT ir.record_id AS record_id, ir.key AS key,
+                        ir.primary_key AS primary_key,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY ir.key ORDER BY ir.primary_key ASC
+                        ) AS duplicate_rank
+                 FROM index_record ir
+                 WHERE ir.index_id = ?1{conditions}
+             ) ranked{join}
+             WHERE ranked.duplicate_rank = 1
+             ORDER BY ranked.key {order}{limit}"
+        )
+    } else {
+        let join = if need_values {
+            " JOIN record r ON r.id = ir.record_id"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT ir.key, ir.primary_key{value_column}
+             FROM index_record ir{join}
+             WHERE ir.index_id = ?1{conditions}
+             ORDER BY ir.key {order}, ir.primary_key {order}{limit}"
+        )
+    };
     let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
     let mut statement = connection
         .prepare(&sql)
         .map_err(|error| format!("failed to prepare index query: {error}"))?;
     let rows = statement
         .query_map(params.as_slice(), |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
+            let value = if need_values {
+                Some(row.get::<_, Vec<u8>>(2)?)
+            } else {
+                None
+            };
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, value))
         })
         .map_err(|error| format!("failed to query index records: {error}"))?;
     let mut records = Vec::new();
-    let mut last_index_key: Option<IdbKey> = None;
     for row in rows {
-        let (key, primary, value) =
-            row.map_err(|error| format!("failed to read index record: {error}"))?;
-        let key = decode_key(&key)?;
-        if unique
-            && last_index_key
-                .as_ref()
-                .is_some_and(|last| compare_keys(last, &key) == Ordering::Equal)
-        {
-            continue;
-        }
-        let primary_key = decode_key(&primary)?;
-        let value = decode_value(&value)?;
-        if unique {
-            last_index_key = Some(key.clone());
-        }
-        records.push(IndexRow {
-            key,
-            primary_key,
-            value,
-        });
-    }
-    if descending {
-        records.reverse();
-    }
-    if let Some(count) = count {
-        records.truncate(count as usize);
+        records.push(row.map_err(|error| format!("failed to read index record: {error}"))?);
     }
     Ok(records)
+}
+
+/// Reads the index records selected by steps 1-3 of <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-index>.
+pub(crate) fn index_records(
+    connection: &Connection,
+    index_id: i64,
+    range: Option<&IdbKeyRange>,
+    count: Option<u64>,
+    direction: IdbCursorDirection,
+) -> Result<Vec<IndexRow>, String> {
+    let rows = query_index_get_all(connection, index_id, range, count, direction, true)?;
+    let mut records = Vec::with_capacity(rows.len());
+    for (key, primary_key, value) in rows {
+        let Some(value) = value else {
+            return Err(String::from("index query returned no value"));
+        };
+        records.push(IndexRow {
+            key: decode_key(&key)?,
+            primary_key: decode_key(&primary_key)?,
+            value: decode_value(&value)?,
+        });
+    }
+    Ok(records)
+}
+
+/// Reads the primary keys selected by steps 1-3 of <https://w3c.github.io/IndexedDB/#retrieve-multiple-items-from-an-index> when only keys are requested.
+pub(crate) fn index_primary_keys(
+    connection: &Connection,
+    index_id: i64,
+    range: Option<&IdbKeyRange>,
+    count: Option<u64>,
+    direction: IdbCursorDirection,
+) -> Result<Vec<IdbKey>, String> {
+    let rows = query_index_get_all(connection, index_id, range, count, direction, false)?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for (_, primary_key, _) in rows {
+        keys.push(decode_key(&primary_key)?);
+    }
+    Ok(keys)
 }
 
 /// Counts the index records for step 1 of <https://w3c.github.io/IndexedDB/#count-the-records-in-a-range> for an index.

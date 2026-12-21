@@ -147,15 +147,16 @@ fn convert_value_to_key_inner(
         // Step 3.11: Let len be ? ToLength( ? Get(input, "length")).
         let length_value = EcmascriptHost::get(ec, &object, "length")?;
         let length = Types::value_as_number(&length_value).unwrap_or(0.0);
-        if !(0.0..=9_007_199_254_740_991.0).contains(&length) {
+        if !(0.0..=u32::MAX as f64).contains(&length) {
             return Err(invalid_key(ec));
         }
         // Step 3.12: Append input to seen.
         // Step 3.13: Let keys be a new empty list.
-        let mut items = Vec::with_capacity(length as usize);
+        let mut items = Vec::new();
         // Step 3.14: Let index be 0.
         // Step 3.15: While index is less than len:
-        for index in 0..length as u32 {
+        let mut index = 0u32;
+        while u64::from(index) < length as u64 {
             // Step 3.15.1: Let hop be ? HasOwnProperty(input, index).
             let property_key = ec.property_key_from_index(index);
             let hop = ec.has_own_property(object.clone(), property_key.clone())?;
@@ -171,6 +172,7 @@ fn convert_value_to_key_inner(
             // Step 3.15.7: Append key to keys.
             items.push(convert_value_to_key_inner(&item, ec, depth + 1)?);
             // Step 3.15.8: Increase index by 1.
+            index += 1;
         }
         // Step 3.16: Return a new array key with value keys.
         return Ok(IdbKey::Array(items));
@@ -366,6 +368,45 @@ fn record_identity(record: &SerializedRecord) -> usize {
     std::ptr::from_ref(record) as usize
 }
 
+fn serialized_array_index(name: &[u16]) -> Option<u64> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.len() == 1 && name[0] == u16::from(b'0') {
+        return Some(0);
+    }
+    if name[0] == u16::from(b'0') {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &unit in name {
+        if !(u16::from(b'0')..=u16::from(b'9')).contains(&unit) {
+            return None;
+        }
+        value = value.checked_mul(10)?;
+        value = value.checked_add(u64::from(unit - u16::from(b'0')))?;
+        if value >= u64::from(u32::MAX) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+fn serialized_indexed_array_properties<'r>(
+    properties: &'r [(Vec<u16>, SerializedRecord)],
+    length: u64,
+) -> Vec<(u64, &'r SerializedRecord)> {
+    let mut indexed: Vec<(u64, &'r SerializedRecord)> = properties
+        .iter()
+        .filter_map(|(name, value)| {
+            let index = serialized_array_index(name)?;
+            (index < length).then_some((index, value))
+        })
+        .collect();
+    indexed.sort_by_key(|(index, _)| *index);
+    indexed
+}
+
 fn serialized_record_to_key_in_graph<'a, 'r>(
     graph: &SerializedRecordGraph<'a>,
     record: &'r SerializedRecord,
@@ -425,14 +466,16 @@ where
                 return None;
             }
             active.push(identity);
+            let indexed = serialized_indexed_array_properties(properties, *length);
             let outcome = (|| {
-                let mut items = Vec::with_capacity(*length as usize);
-                for index in 0..*length {
-                    let key: Vec<u16> = index.to_string().encode_utf16().collect();
-                    let property = properties
-                        .iter()
-                        .find(|(name, _)| *name == key)
-                        .map(|(_, value)| value)?;
+                if indexed.len() as u64 != *length {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(indexed.len());
+                for (position, (index, property)) in indexed.into_iter().enumerate() {
+                    if index != position as u64 {
+                        return None;
+                    }
                     items.push(serialized_record_to_key_in_graph(graph, property, active)?);
                 }
                 Some(IdbKey::Array(items))
@@ -468,16 +511,9 @@ where
         let mut keys = Vec::new();
         // Step 1.4: Let index be 0.
         // Step 1.5: While index is less than len:
-        for index in 0..*length {
+        // Note: absent array indices read undefined and convert to invalid type, so iterate only the present index properties.
+        for (_, entry) in serialized_indexed_array_properties(properties, *length) {
             // Step 1.5.1: Let entry be Get(input, index).
-            let property_name: Vec<u16> = index.to_string().encode_utf16().collect();
-            let Some(entry) = properties
-                .iter()
-                .find(|(name, _)| *name == property_name)
-                .map(|(_, value)| value)
-            else {
-                continue;
-            };
             // Step 1.5.2: If entry is not an abrupt completion, then:
             // Step 1.5.2.1: Let key be the result of converting a value to a key with arguments entry and seen.
             let key = serialized_record_to_key_in_graph(graph, entry, active);

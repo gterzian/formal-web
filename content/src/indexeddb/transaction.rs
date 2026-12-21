@@ -164,10 +164,10 @@ impl IdbTransaction {
     pub(crate) fn db(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<Option<IdbDatabase>, Types> {
+    ) -> Completion<IdbDatabase, Types> {
         // The db getter steps are to return this’s connection’s associated database.
         with_idb_factory(ec, |factory, ec| {
-            Ok(factory.find_database(self.connection, ec))
+            Ok(factory.expect_database(self.connection, ec))
         })
     }
 
@@ -220,12 +220,10 @@ impl IdbTransaction {
         {
             return Ok(found);
         }
-        let database = factory.find_database(self.connection, ec).ok_or_else(|| {
-            dom_exception_named_value("InvalidStateError", "missing database", ec)
-        })?;
-        let schema = database.find_store_schema(store_name).ok_or_else(|| {
-            dom_exception_named_value("NotFoundError", "the object store was not found", ec)
-        })?;
+        let database = factory.expect_database(self.connection, ec);
+        let schema = database
+            .find_store_schema(store_name)
+            .expect("IndexedDB schema invariant: transaction object store has no schema");
         let original_name = self
             .old_description
             .borrow()
@@ -258,12 +256,10 @@ impl IdbTransaction {
         factory: &IdbFactory,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Option<IdbIndex>, Types> {
-        let Some(database) = factory.find_database(self.connection, ec) else {
-            return Ok(None);
-        };
-        let Some(store_schema) = database.find_store_schema(store_name) else {
-            return Ok(None);
-        };
+        let database = factory.expect_database(self.connection, ec);
+        let store_schema = database
+            .find_store_schema(store_name)
+            .expect("IndexedDB schema invariant: index object store has no schema");
         let Some(schema) = store_schema
             .indexes
             .iter()
@@ -404,9 +400,8 @@ impl IdbTransaction {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         with_idb_factory(ec, |factory, ec| {
-            if let Some(database) = factory.find_database(self.connection, ec) {
-                *database.description.borrow_mut() = old_description.clone();
-            }
+            let database = factory.expect_database(self.connection, ec);
+            *database.description.borrow_mut() = old_description.clone();
             Ok(())
         })?;
         *self.scope.borrow_mut() = old_description
