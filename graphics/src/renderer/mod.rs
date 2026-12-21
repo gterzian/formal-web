@@ -19,6 +19,7 @@ use ipc_messages::content::{FrameId, ImageIdentifier, WebviewId};
 use ipc_messages::graphics::{
     ChildViewport, CompositingLayerId, CompositionKind, FrameHitInfo, GraphicsEvent,
 };
+#[cfg(target_os = "macos")]
 use ipc_messages::media::VideoPaintId;
 use kurbo::Affine;
 use log::debug;

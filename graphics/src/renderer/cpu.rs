@@ -182,7 +182,17 @@ impl CpuRenderer {
             );
             return false;
         };
-        let data = buf.slice(..).get_mapped_range();
+        let data = match buf.slice(..).get_mapped_range() {
+            Ok(data) => data,
+            Err(error) => {
+                error!(
+                    "[gpu-renderer] failed to map readback slot {} for reading: {error:?}",
+                    readback_index
+                );
+                buf.unmap();
+                return false;
+            }
+        };
         // Strip alignment padding — write only the actual pixel data into
         // the destination slice, which is tightly packed (width * 4 bytes
         // per row).

@@ -13,6 +13,12 @@ use vello::Renderer as VelloRenderer;
 
 use super::{ImageDecoder, StoredImage, StoredImageResult};
 
+/// The CPU readback image decoder: decoded RGBA8 pixels stay in process
+/// memory as `ImageData` for Vello to draw into the layer surface.
+pub(crate) struct CpuImageDecoder {
+    images: HashMap<ImageIdentifier, (ImageData, DecodedImage)>,
+}
+
 impl ImageDecoder for CpuImageDecoder {
     fn new() -> Self {
         Self {
