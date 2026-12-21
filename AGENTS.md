@@ -633,6 +633,29 @@ fact rather than an inference from the test result.  Report both.
   Prefer phrasing like "symptom: X works then crashes; Y was tried and failed;
   Z was not investigated" over "the issue is likely due to X".
 
+# Prose
+
+Applies to every sentence in documentation, READMEs, code and TLA+ comments,
+and commit messages.
+
+State the action plainly, with the actor that performs it.  When no real
+actor performs the action, use the passive voice or first person ("coverage
+is checked", "we check coverage").  Do not nominalize a verb into an abstract
+noun and then make that noun do something: "a coverage check maps", "the
+transaction lifecycle decides", "the trace records", "a message or a task
+carries the values that its receiver needs".  One action then becomes two
+concepts — an invented entity and a verb — so routine engineering (reactive
+UI state, a test replay, a queue copy) is presented as self-organizing
+architecture.
+
+Operational test: underline the sentence's subject and verb.  If the subject
+is an abstract noun and the verb names the action it is made from, an actor
+has been invented: rewrite the sentence with the code, handler, process, or
+test that performs the action, or in the passive voice ("both effects are
+recorded as one trace event", "each file's result is looked up in the
+coverage map", "the values a receiver needs are copied into the message or
+task").  One action, one verb, no invented agent.
+
 # Dead Code and Comments
 
 - **Never use `#[allow(dead_code)]` on fields or functions.** A field stored only for
@@ -674,17 +697,6 @@ fact rather than an inference from the test result.  Report both.
   document" — and state behavior without justifying it by what would happen if
   the code did something else ("reporting a child id would make the embedder
   request a redraw...").
-- **The sentence's subject performs the verb.**  Never give an abstract noun
-  the action it is named for: "the trace records", "a coverage check maps",
-  "the registry decides", "the spin tells".  Underline the subject and verb;
-  when the verb is the action the subject names, the sentence has invented an
-  actor that does not exist.  Rewrite it with the actor that does perform the
-  action (the code, the handler, the process) or in the passive: "both
-  effects are recorded as one trace event", "the runner looks each file's
-  result up in the coverage map".  A false actor doubles the reader's model —
-  one action becomes an abstract thing plus a second action — so state the
-  action plainly, even if that takes the passive voice.
-
 # Logging
 
 The project uses the standard `log` crate with `env_logger` for structured logging. All crates depend on `log`; binary crates also depend on `env_logger` and call `env_logger::init()` at startup.

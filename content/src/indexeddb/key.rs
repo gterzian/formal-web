@@ -28,7 +28,7 @@ pub(crate) fn convert_value_to_key(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<IdbKey, Types> {
-    // Note: the steps run in convert_value_to_key_inner, which carries the recursion depth standing in for the seen set.
+    // Note: the steps run in convert_value_to_key_inner, which passes the recursion depth standing in for the seen set.
     convert_value_to_key_inner(value, ec, 0)
 }
 
@@ -511,7 +511,7 @@ where
         let mut keys = Vec::new();
         // Step 1.4: Let index be 0.
         // Step 1.5: While index is less than len:
-        // Note: absent array indices read undefined and convert to invalid type, so iterate only the present index properties.
+        // Note: reading an absent array index yields undefined, which converts to invalid type, so only present index properties are iterated.
         for (_, entry) in serialized_indexed_array_properties(properties, *length) {
             // Step 1.5.1: Let entry be Get(input, index).
             // Step 1.5.2: If entry is not an abrupt completion, then:

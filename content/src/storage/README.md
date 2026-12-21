@@ -8,6 +8,6 @@ storage endpoints.
 
 The opaque origin of a non-sandboxed `file:` document and of its `about:srcdoc`
 children is assigned a stable storage key derived from the file URL so local
-verification pages can use IndexedDB and persist across loads. A sandboxed
-`file:` document and every other opaque origin return failure from `obtain a
-storage key`.
+verification pages can use IndexedDB and persist across loads. For a sandboxed
+`file:` document and every other opaque origin, `obtain a storage key` returns
+failure.

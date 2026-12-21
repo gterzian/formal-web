@@ -64,7 +64,7 @@ pub(crate) fn perform_a_microtask_checkpoint(
     match outcome {
         Ok(Some(result)) => result,
         Ok(None) => Ok(()),
-        // Note: A realm without a global object drains its engine's microtask queue without IDB cleanup.
+        // Note: For a realm without a global object, the engine's microtask queue is drained without IDB cleanup.
         Err(_) => ec.perform_a_microtask_checkpoint(),
     }
 }

@@ -331,7 +331,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         wiring,
     )?;
     // The worker fetches its script over its own IPC channel to the net
-    // process: the request carries this channel's sender as its response
+    // process: this channel's sender is used as the request's response
     // recipient, and the net process sends
     // Command::CompleteDocumentFetch/FailDocumentFetch and Indexed Database
     // tasks back on it.  The receiver is bridged over crossbeam into the

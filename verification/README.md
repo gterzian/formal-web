@@ -165,71 +165,70 @@ anchor as a comment above its definition.
 
 ### IndexedDB scope
 
-`IndexedDB.tla` is the design document's model of the Indexed Database parallel
-and event-loop algorithms.  `IndexedDBLiveness.cfg` checks the transaction
-scheduling liveness property `LiveTransactionsStart` over `LivenessSpec`: a
-reduced action set (open/upgrade, transaction lifecycle, parallel-queue and task
-dispatch, without request or data branches) and minimal universes.  The
-`CanStart` constraints include the SQLite single-writer rule, so a read/write
-transaction waits only for another writer that has started; the old rule that
-waited for every unfinished writer makes two read/write transactions deadlock
-and fails `LiveTransactionsStart`.  `IndexedDBTrace.tla` replays the recorded events
-against it; `verification/indexeddb-trace-page.html` opens database `d1`,
-creates object store `s1` and adds one record during `upgradeneeded`, lets the
-upgrade transaction commit, aborts a transaction, opens a database and runs a
-read/write transaction followed by two empty read-only transactions (whose
-`complete` events must stay in creation order), closes a connection during an
-upgrade (which must fail the open request with `AbortError`), and runs two
+`IndexedDB.tla` models the Indexed Database parallel and event-loop algorithms.
+TLC checks the transaction scheduling liveness property `LiveTransactionsStart`
+over `LivenessSpec` with `IndexedDBLiveness.cfg`: a reduced action set
+(open/upgrade, transaction lifecycle, parallel-queue and task dispatch, without
+request or data branches) and minimal universes.  The `CanStart` constraints
+include the SQLite single-writer rule, so a read/write transaction waits only
+for another writer that has started; waiting for every unfinished writer would
+deadlock two read/write transactions and make `LiveTransactionsStart` fail.
+The recorded events are replayed against the model by `IndexedDBTrace.tla`;
+`verification/indexeddb-trace-page.html` opens database `d1`, creates object
+store `s1` and adds one record during `upgradeneeded`, lets the upgrade
+transaction commit, aborts a transaction, opens a database and runs a read/write
+transaction followed by two empty read-only transactions (whose `complete`
+events must stay in creation order), closes a connection during an upgrade
+(which must fail the open request with `AbortError`), and runs two
 `about:srcdoc` environments that open a shared database.  `IndexedDB.tla`'s
-`WriteOutstandingChanges` requires `CanCommit(tx)`, so an event where a later
-transaction commits before an earlier live overlapping transaction on the same
-database has finished fails trace validation; disjoint-scope transactions
-complete independently.  Content traces the
-script calls and the task and handler-return actions, recording each
-environment by its document id; net traces the parallel steps and message
-processing. Script-call events, task-dispatch events, handler-return events
-and net events are named after the Indexed Database algorithm or model action
-they run; each method traces the specific model action it performs
-(`AddToConnectionQueue`, `CreateTransaction`, `FireVersionChangeEvent`,
-`ReturnFromSuccessHandler`, and so on) rather than a generic queue processing
-or task-dispatch event. The transaction request list lives on the parallel
-side: content sends `TransactionInactive` when an event finishes or cleanup
-deactivates a transaction, net removes the request from the list, and net
-starts `AutomaticallyCommitATransaction` when the list is empty.
-The manager dispatches a request's operation to the database worker through
+`WriteOutstandingChanges` requires `CanCommit(tx)`, so trace validation rejects
+an event where a later transaction commits before an earlier live overlapping
+transaction on the same database has finished; disjoint-scope transactions
+complete independently.  Content records script calls and the task and
+handler-return actions, recording each environment by its document id; net
+records the parallel steps and message processing.  Script-call events,
+task-dispatch events, handler-return events and net events are named after the
+Indexed Database algorithm or model action they run; each method records a
+trace event for the specific model action it performs (`AddToConnectionQueue`,
+`CreateTransaction`, `FireVersionChangeEvent`, `ReturnFromSuccessHandler`, and
+so on) rather than a generic queue processing or task-dispatch event.  The
+transaction request list lives on the parallel side: content sends
+`TransactionInactive` when an event finishes or cleanup deactivates a
+transaction, net removes the request from the list, and net starts
+`AutomaticallyCommitATransaction` when the list is empty.  The manager
+dispatches a request's operation to the database worker through
 `DispatchExecuteRequest`, which records the request as in flight once it is at
 the head of the transaction's unprocessed request list, and `ExecuteRequest`
-runs when the worker returns.  The base model processes each request once and
-caps schema changes per upgrade transaction (`MaxSchemaChanges`), so repeated
-cursor re-execution is left to the trace consumer's recording.
+runs when the worker returns.  In the base model each request is processed once
+and schema changes per upgrade transaction are capped (`MaxSchemaChanges`), so
+repeated cursor re-execution is left to the trace consumer's recording.
 `CleanupATransaction` models the script-side cleanup around control returning
-to the event loop.  A task
-that finalizes script state without firing an event (the abort finalize task
-and a skipped versionchange event) traces `AbortTransactionSteps` or
-`FireVersionChangeEvent` without a return action, matching the model's
-`NoDispatch` actions.  `OpenADatabaseConnection` and `DeleteADatabase` collect the versionchange
-targets and queue their tasks in the same action: the continuation has no
-asynchronous boundary between them, so a separate action would allow
-interleavings the code cannot produce.  The
+to the event loop.  For a task that finalizes script state without firing an
+event (the abort finalize task and a skipped versionchange event),
+`AbortTransactionSteps` or `FireVersionChangeEvent` is traced without a return
+action, matching the model's `NoDispatch` actions.  `OpenADatabaseConnection`
+and `DeleteADatabase` collect the versionchange targets and queue their tasks in
+the same action: the continuation has no asynchronous boundary between them, so
+a separate action would allow interleavings the code cannot produce.  The
 content process's shared counter gives each factory's open requests, requests,
 promises and transactions distinct ids, and an upgrade transaction reuses its
 open request's id (which is also its connection id).  Every id in the recorded
 args is prefixed with the owning factory's UUID so ids from different content
 processes do not collide; the trace consumer then renumbers each kind's code
-ids into the model's id universes in trace order, and carries `tx_alias`, the
-set of `<<code id, model id>>` pairs populated when the model's
+ids into the model's id universes in trace order and passes `tx_alias`, the set
+of `<<code id, model id>>` pairs populated when the model's
 `UpgradeADatabase` or `IDBDatabaseTransaction` action creates a transaction.
-Content sends `TransactionCommitted` when step 2.5.2 sets a transaction's state to
-finished and before firing its `complete` event, so net records the commit and
-runs `WaitForUpgradeTransactionToFinish` before a `complete` handler's new
-transaction can reach the parallel side.
-The trace consumer also accepts the `IDBFactoryDatabases`, `IDBDatabaseClose`,
-`IDBObjectStoreDeleteIndex`, `IDBTransactionAbort`,
-`AsynchronouslyExecuteRequestAgain`, `FinishDeletingADatabase`,
-`ForceCloseADatabaseConnection` and `CloseADatabaseConnection` actions, and
-`IndexedDBTrace.cfg` checks the base model's invariants at every replay step.
-Opaque file: origins get their own storage key so the file: verification page
-and its srcdoc children can use IndexedDB.
+Content sends `TransactionCommitted` when step 2.5.2 sets a transaction's state
+to finished and before firing its `complete` event, so net records the commit
+and runs `WaitForUpgradeTransactionToFinish` before a `complete` handler's new
+transaction can reach the parallel side.  The trace consumer also accepts the
+`IDBFactoryDatabases`, `IDBDatabaseClose`, `IDBObjectStoreDeleteIndex`,
+`IDBTransactionAbort`, `AsynchronouslyExecuteRequestAgain`,
+`FinishDeletingADatabase`, `ForceCloseADatabaseConnection` and
+`CloseADatabaseConnection` actions, and TLC checks the base model's invariants
+from `IndexedDBTrace.cfg` at every replay step.  Opaque `file:` origins are
+given their own storage key so the `file:` verification page and its srcdoc
+children can use IndexedDB.
 
 ### MessagePort scope
 
@@ -384,18 +383,18 @@ action, and is deferred.
   the navigations the recording contains.  Unbounded input is the trace
   consumer's job.
 
-- **A liveness check gets its own reduced action set and config.**  Liveness
-  explores the temporal property over the entire reachable state graph, so
-  attaching it to the full safety model (all actions and constant universes)
-  makes TLC run for minutes over hundreds of thousands of states even after
-  shrinking the constants.  Keep the full `Next`/`Spec` and invariants for
-  safety, and define a `*Next`/`*Spec` (for example `LivenessNext` /
-  `LivenessSpec` in `IndexedDB.tla`) whose actions are only those the liveness
-  property needs, with a separate liveness config.  Such a config may collapse
-  universes the property does not distinguish (one environment, storage key
-  and database for a per-transaction liveness property) and must keep the
-  state count small enough to finish in seconds; re-run the liveness config
-  when adding an action to its reduced next relation.
+- **A liveness check gets its own reduced action set and config.**  TLC
+  explores a temporal property over the entire reachable state graph, so
+  attaching a liveness check to the full safety model (all actions and constant
+  universes) makes TLC run for minutes over hundreds of thousands of states
+  even after shrinking the constants.  Keep the full `Next`/`Spec` and
+  invariants for safety, and define a `*Next`/`*Spec` (for example `LivenessNext` /
+  `LivenessSpec` in `IndexedDB.tla`) whose actions include only those required
+  to check the liveness property, with a separate liveness config.  Universes
+  the property does not distinguish (one environment, storage key and database
+  for a per-transaction liveness property) may be collapsed in the liveness
+  config, and the state count must stay small enough to finish in seconds;
+  re-run the liveness config when adding an action to its reduced next relation.
 
 ### TLA+/TLC gotchas (all confirmed with the bundled tla2tools.jar)
 

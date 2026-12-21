@@ -78,13 +78,14 @@ pub(crate) struct IdbFactory {
     /// task that resumes on the event loop refer back to their captured ids.
     pub(crate) objects: GcCell<Vec<IdbScriptObject>>,
 
-    /// Identity this factory's captured state carries into the parallel steps in
-    /// the network process.  An algorithm such as
-    /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-open> creates its local
-    /// script object in `objects`, allocates its id from the factory's counter,
-    /// and sends `(factory_id, id)` with the message to net; net creates the
-    /// matching parallel state under that pair and queues the continuation task
-    /// back with the local id, which content looks up in `objects`.
+    /// Identity attached to the captured state in the parallel steps in the
+    /// network process.  For an algorithm such as
+    /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>, the local script
+    /// object is created in `objects`, its id is allocated from the factory's
+    /// counter, and `(factory_id, id)` is sent with the message to net; net
+    /// creates the matching parallel state under that pair and queues the
+    /// continuation task back with the local id, which content looks up in
+    /// `objects`.
     #[ignore_trace]
     pub(crate) factory_id: Uuid,
 

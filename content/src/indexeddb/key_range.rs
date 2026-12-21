@@ -257,7 +257,7 @@ pub(crate) fn is_a_potentially_valid_key_range(
         }
     }
     // Step 2: Let key be the result of converting a value to a key with value.
-    // Note: conversion collapses "invalid value" and "invalid type" into a DataError, so the check classifies the value's type instead of calling convert_value_to_key.
+    // Note: conversion collapses "invalid value" and "invalid type" into a DataError, so the value's type is classified instead of calling convert_value_to_key.
     let has_key_type =
         if Types::value_as_number(value).is_some() || Types::value_as_string(value).is_some() {
             true

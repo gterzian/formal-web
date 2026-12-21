@@ -83,8 +83,8 @@ transactions and requests are removed from the manager's maps, and connections
 of a destroyed document or exited content process are force-closed so their
 transactions roll back and the connections can unblock later versionchange or
 delete requests.  Worker threads run
-one database job at a time and send job completions back to the manager, whose
-state machine advances when they arrive.  Transactions on different databases
+one database job at a time and send job completions back to the manager, which
+advances its state machine when they arrive.  Transactions on different databases
 can execute in parallel; a single transaction's jobs are serialized in its
 creation order, and commits for one database are dispatched in transaction
 creation order so their completion tasks keep that order.

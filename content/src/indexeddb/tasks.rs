@@ -494,7 +494,7 @@ fn handle_request_success(
         return Ok(());
     }
     // Step 5.6.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Remove request from transaction’s request list.
-    // Note: the request list is parallel state in net; the message sent after the event finishes removes the request from it.
+    // Note: the request list is parallel state in net; net removes the request from it when the message sent after the event finishes arrives.
     // Step 6 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: If transaction’s state is inactive, then set transaction’s state to active.
     // Note: Runs here as part of firing the success event the request’s done flag update precedes.
     if transaction.state.get() == TransactionState::Inactive {
@@ -713,7 +713,7 @@ fn finish_request_success_handler(
             );
         }
         // Step 8.3 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: If transaction’s request list is empty, then run commit a transaction with transaction.
-        // Note: the request list is parallel state in net, which removes the request and tries to commit when the list is empty.
+        // Note: the request list is parallel state in net; net removes the request and tries to commit when the list is empty.
         transaction.notify_parallel_transaction_inactive(Some(request_id), ec)?;
     }
     Ok(())
@@ -746,7 +746,7 @@ fn finish_request_error_handler(
             return transaction.abort_a_transaction(Some(error), ec);
         }
         // Step 8.4 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s request list is empty, then run commit a transaction with transaction.
-        // Note: the request list is parallel state in net, which removes the request and tries to commit when the list is empty.
+        // Note: the request list is parallel state in net; net removes the request and tries to commit when the list is empty.
         transaction.notify_parallel_transaction_inactive(Some(request_id), ec)?;
     }
     Ok(())
@@ -777,7 +777,7 @@ fn handle_request_error(
         return Ok(());
     }
     // Step 5.6.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Remove request from transaction’s request list.
-    // Note: the request list is parallel state in net; the message sent after the event finishes removes the request from it.
+    // Note: the request list is parallel state in net; net removes the request from it when the message sent after the event finishes arrives.
     // Step 6 of <https://w3c.github.io/IndexedDB/#fire-an-error-event>: If transaction’s state is inactive, then set transaction’s state to active.
     if transaction.state.get() == TransactionState::Inactive {
         transaction.state.set(TransactionState::Active);
@@ -920,7 +920,7 @@ fn handle_transaction_aborted(
                     let undefined = ec.value_undefined();
                     request.result.set(undefined, ec);
                     // Step 7.3.4 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s processed flag to false.
-                    // Note: the processed flag lives in the network process; the open error task that follows leaves the request pending until it sets done true.
+                    // Note: the processed flag lives in the network process; the request remains pending until content handles the open error task that follows and sets done true.
                     // Step 7.3.5 of <https://w3c.github.io/IndexedDB/#abort-a-transaction>: Set request’s done flag to false.
                     request.done.set(false);
                 }
@@ -964,7 +964,7 @@ fn handle_transaction_complete(
     }
     // Step 2.5.2 of <https://w3c.github.io/IndexedDB/#commit-a-transaction>: Set transaction’s state to finished.
     transaction.state.set(TransactionState::Finished);
-    // Note: the parallel side marks the transaction committed when step 2.5.2 sets the state to finished, before the event fires, so a complete handler can create a new transaction without the old one still being live there.
+    // Note: net marks the transaction committed when step 2.5.2 sets the state to finished, before the event fires, so a complete handler can create a new transaction without the old one still being live there.
     let info = realm_idb_info(ec)?;
     send_indexeddb_request(
         ec,

@@ -1,9 +1,8 @@
 name: CodSpeed
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Manual only: an instrumented run exists to inspect its flamegraph in
+  # CodSpeed, not to gate pull requests on benchmark comparisons.
   workflow_dispatch:
 
 permissions:

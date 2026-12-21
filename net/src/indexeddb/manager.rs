@@ -795,7 +795,7 @@ impl IndexedDbManager {
         let label = format!("close {}", trace_state_id(id));
         verification::tla_log!(self.tracer, -> "IndexedDB", "SetClosePendingFlag", label);
         // Note: a repeated close can arrive after the connection was already
-        // closed and removed; the model keeps the closed connection slot.
+        // closed and removed; the closed connection slot remains in the model.
         if let Some(state) = self.connections.get_mut(&id) {
             state.close_pending = true;
         }
@@ -998,7 +998,7 @@ impl IndexedDbManager {
         let label = format!("commit {}", trace_state_id(id));
         verification::tla_log!(self.tracer, -> "IndexedDB", "BeginCommitATransaction", label);
         // Note: a forced close can remove the transaction before a late commit
-        // message arrives; the model keeps the finished transaction slot.
+        // message arrives; the finished transaction slot remains in the model.
         if let Some(tx) = self.transactions.get_mut(&id)
             && !tx.finished
         {
@@ -1049,8 +1049,8 @@ impl IndexedDbManager {
             label
         );
         // Note: a cancelled open request (destroyed document) can be removed
-        // before a late versionchange event reports; the model has no
-        // document-destruction cancellation action.
+        // before a late versionchange event reports; no document-destruction
+        // cancellation action exists in the model.
         if let Some(request) = self.open_requests.get_mut(&open_id) {
             request.awaiting_events_from.remove(&connection_id);
         }
@@ -1215,7 +1215,7 @@ impl IndexedDbManager {
 
     /// Asserts the parallel-state invariants of `verification/tla_specs/IndexedDB.tla`.
     ///
-    /// The checks map to the model's invariants:
+    /// Each check covers one invariant of the model:
     /// - `QueuesWellFormed`: connection queues name their own database, contain
     ///   only known open requests, have only their head past `Queued`, and every
     ///   open request is queued once.
@@ -1657,8 +1657,8 @@ impl IndexedDbManager {
             trace_state_id(id)
         );
         // Note: the owning document was destroyed (force close), so the open
-        // request is cancelled before step 8 creates a connection; the model
-        // has no document-destruction cancellation action.
+        // request is cancelled before step 8 creates a connection; no
+        // document-destruction cancellation action exists in the model.
         let Some(reply) = request.reply.clone() else {
             self.remove_from_queue(id);
             self.open_requests.remove(&id);
@@ -2022,8 +2022,8 @@ impl IndexedDbManager {
             }
         };
         // Note: the owning document was destroyed during the upgrade job, so
-        // the open request fails without delivering a task; the model has no
-        // document-destruction cancellation action.
+        // the open request fails without delivering a task; no
+        // document-destruction cancellation action exists in the model.
         let Some(reply) = request.reply.clone() else {
             self.finish_open_with_error(
                 id,
@@ -2928,8 +2928,8 @@ impl IndexedDbManager {
     /// <https://w3c.github.io/IndexedDB/#abort-a-transaction>
     fn request_abort(&mut self, id: IdbStateId, error: Option<IdbError>) {
         // Note: a forced close or a parallel abort can finish a transaction before
-        // a late abort message arrives; the model keeps finished slots, so no
-        // transaction is present here in that case.
+        // a late abort message arrives; finished slots remain in the model, so
+        // no transaction is present here in that case.
         let Some(tx) = self.transactions.get_mut(&id) else {
             return;
         };
@@ -3083,7 +3083,8 @@ impl IndexedDbManager {
     /// Releases the transaction after content reports its complete event of step 2.5.3 of <https://w3c.github.io/IndexedDB/#commit-a-transaction> was dispatched.
     fn complete_transaction_committed_message(&mut self, id: IdbStateId) {
         // Note: a forced close finishes a committed transaction before content
-        // sends its complete-event message; the model keeps the finished slot.
+        // sends its complete-event message; the finished slot remains in the
+        // model.
         let Some(tx) = self.transactions.get(&id) else {
             return;
         };

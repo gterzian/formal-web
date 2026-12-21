@@ -13,25 +13,25 @@
 (* key share databases.                                                  *)
 (*                                                                       *)
 (* Script objects (IDBOpenDBRequest, IDBDatabase, IDBTransaction and     *)
-(* IDBRequest) live on event loops. Parallel state (databases,           *)
+(* IDBRequest) are owned by event loops. Parallel state (databases,      *)
 (* connections, open requests, connection queues, transactions and       *)
 (* requests) is what the standard works on "in parallel".                *)
 (*                                                                       *)
 (* The two sides share no state. Script objects are changed by script    *)
 (* calls and tasks, which also add messages to the parallel queue, a     *)
 (* single first-in first-out queue. Parallel state is changed by         *)
-(* parallel steps, which also add tasks to task queues. A message or a   *)
-(* task carries the values that its receiver needs.                      *)
+(* parallel steps, which also add tasks to task queues. The values a     *)
+(* receiver needs are copied into the message or task.                   *)
 (*                                                                       *)
 (* A script call is enabled by conditions on script objects alone. It    *)
-(* can come from an event handler, a timer or any other script, and the  *)
-(* model makes no difference between them.                               *)
+(* can come from an event handler, a timer or any other script, and no   *)
+(* distinction is made between them.                                     *)
 (*                                                                       *)
-(* A task queued by the parallel steps runs native steps, which are the  *)
-(* steps of the standard that browsers implement outside script. When    *)
-(* the native steps fire an event, control passes to script, and any     *)
-(* enabled script call can happen. A separate "return from handler"      *)
-(* action then continues the native steps.                               *)
+(* Native steps, which are the steps of the standard that browsers       *)
+(* implement outside script, run when a task queued by the parallel      *)
+(* steps is taken. When the native steps fire an event, control passes  *)
+(* to script, and any enabled script call can happen. A separate         *)
+(* "return from handler" action then continues the native steps.         *)
 (*                                                                       *)
 (* Actions are named after the method or algorithm of the standard that  *)
 (* they model.                                                           *)
@@ -107,7 +107,7 @@ AbsentDatabase ==
     [exists |-> FALSE, version |-> 0, stores |-> {}, indexes |-> {},
      upgradeTransaction |-> 0]
 
-\* A task carries the values its handler needs. type names the steps to run.
+\* The values its handler needs are stored in the task; type is the action name.
 Task(type, id, succeeded) == [type |-> type, id |-> id, succeeded |-> succeeded]
 Idle == Task("idle", 0, TRUE)
 Message(type, id) == [type |-> type, id |-> id]
@@ -550,8 +550,8 @@ ScriptStep ==
 
 -----------------------------------------------------------------------------
 (* The parallel side of a transaction. A transaction is finished once it    *)
-(* has committed or aborted, as the transaction lifecycle says: "Once a    *)
-(* transaction has committed or aborted, it enters this state."            *)
+(* has committed or aborted: "Once a transaction has committed or aborted,  *)
+(* it enters this state." is a step of the transaction lifecycle.           *)
 
 \* The members of a transaction as the parallel steps see it, see
 \* https://w3c.github.io/IndexedDB/#transaction-construct
@@ -718,9 +718,9 @@ Init ==
           [created |-> FALSE, type |-> "databases", env |-> AnyEnvironment,
            state |-> "none", result |-> [outcome |-> "none", data |-> {}]]]
 
-    \* Messages carry the values that the parallel steps need: type names the
-    \* steps, id the open request, connection, transaction or request, and
-    \* the other fields are the arguments of the method.
+    \* The values that the parallel steps need are stored in the message:
+    \* type is the action name, id the open request, connection, transaction
+    \* or request, and the other fields are the arguments of the method.
     /\ parallelQueue = <<>>
     /\ taskQueues = [env \in Environments |-> <<>>]
     \* No task waits for a handler at the start.
