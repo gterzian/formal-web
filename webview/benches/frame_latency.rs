@@ -15,11 +15,9 @@ use webview::{
 };
 
 const VIEWPORT: (u32, u32, f32, ColorScheme) = (800, 600, 1.0, ColorScheme::Light);
-const TIMEOUT: Duration = Duration::from_secs(30);
 const WARMUP_FRAMES: u32 = 30;
 const FRAMES: u32 = 60;
 const FALLBACK_REFRESH: Duration = Duration::from_micros(16_667);
-const PACER_START_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(codspeed))]
 const METRIC_NAME: &str = "frame_needed/60_frame_animation";
 /// Steady-state memory growth allowed over the measured animation run before it
@@ -358,7 +356,7 @@ impl Pacer {
                     pending: None,
                     backend: Some(PacerBackend::DisplayLink(display_link)),
                 };
-                match pacer.ticks.recv_timeout(PACER_START_TIMEOUT) {
+                match pacer.ticks.recv() {
                     Ok(tick) => {
                         println!(
                             "[bench] display link pacing at {:.2} Hz",
@@ -369,7 +367,7 @@ impl Pacer {
                     }
                     Err(error) => {
                         warn!(
-                            "[bench] display link produced no tick ({error}); falling back to a timer"
+                            "[bench] display link tick channel closed ({error}); falling back to a timer"
                         );
                     }
                 }
@@ -392,11 +390,11 @@ impl Pacer {
         }
     }
 
-    fn next_tick(&mut self, timeout: Duration) -> Tick {
+    fn next_tick(&mut self) -> Tick {
         if let Some(tick) = self.pending.take() {
             return tick;
         }
-        must(self.ticks.recv_timeout(timeout), "display pacing stopped")
+        must(self.ticks.recv(), "display pacing stopped")
     }
 
     /// Counts display ticks that arrived before the frame they could have
@@ -420,8 +418,8 @@ impl Pacer {
     /// Drops queued ticks and waits for a fresh one, so the next frame starts
     /// from a current display refresh. Drained ticks count as missed refreshes.
     fn resync(&mut self) {
-        if let Err(error) = self.ticks.recv_timeout(TIMEOUT) {
-            warn!("[bench] no display tick while resyncing: {error}");
+        if let Err(error) = self.ticks.recv() {
+            warn!("[bench] display tick channel closed while resyncing: {error}");
         }
         while self.ticks.try_recv().is_ok() {
             self.missed.fetch_add(1, Ordering::Relaxed);
@@ -455,7 +453,7 @@ fn helpers_directory() -> PathBuf {
 
 fn next_frame(events: &Receiver<Event>) -> Frame {
     loop {
-        match must(events.recv_timeout(TIMEOUT), "no frame") {
+        match must(events.recv(), "no frame") {
             Event::Frame(frame) => return frame,
             Event::Aborted(message) => panic!("navigation aborted: {message}"),
             Event::Failed(message) => panic!("benchmark page failed: {message}"),
@@ -508,7 +506,7 @@ fn drain_frames(events: &Receiver<Event>) -> u64 {
 /// Load the page, wait for its animation to start, then let the pipeline settle.
 fn warm_up(provider: &WebviewProvider, events: &Receiver<Event>) -> (WebviewId, Pacer) {
     let id = loop {
-        match must(events.recv_timeout(TIMEOUT), "engine startup stalled") {
+        match must(events.recv(), "engine startup stalled") {
             Event::Committed(webview_id) => break webview_id,
             Event::Aborted(message) => panic!("navigation aborted: {message}"),
             Event::Failed(message) => panic!("benchmark page failed: {message}"),
@@ -522,7 +520,7 @@ fn warm_up(provider: &WebviewProvider, events: &Receiver<Event>) -> (WebviewId, 
     let mut pacer = Pacer::start();
     let mut animated_frames = 0;
     while animated_frames < WARMUP_FRAMES {
-        let tick = pacer.next_tick(TIMEOUT);
+        let tick = pacer.next_tick();
         must(
             provider.frame_needed(id, Some(tick.deadline)),
             "frame_needed",
@@ -610,7 +608,7 @@ impl FrameRun {
     }
 
     fn run_frame(&mut self) -> Duration {
-        let tick = self.pacer.next_tick(TIMEOUT);
+        let tick = self.pacer.next_tick();
         let start = Instant::now();
         must(
             self.provider.frame_needed(self.id, Some(tick.deadline)),
