@@ -344,36 +344,45 @@ struct Pacer {
     backend: Option<PacerBackend>,
 }
 
+/// Whether macOS pacing uses the CoreVideo display link. `FRAME_LATENCY_PACER=timer`
+/// selects the 60 Hz timer instead, which is the pacing path off macOS.
+#[cfg(target_os = "macos")]
+fn display_link_pacing() -> bool {
+    std::env::var_os("FRAME_LATENCY_PACER").is_none_or(|value| value != "timer")
+}
+
 impl Pacer {
     fn start() -> Self {
         #[cfg(target_os = "macos")]
-        match display_link::DisplayLink::start(FALLBACK_REFRESH) {
-            Ok((display_link, ticks, missed, interval)) => {
-                let mut pacer = Self {
-                    ticks,
-                    missed,
-                    interval,
-                    pending: None,
-                    backend: Some(PacerBackend::DisplayLink(display_link)),
-                };
-                match pacer.ticks.recv() {
-                    Ok(tick) => {
-                        println!(
-                            "[bench] display link pacing at {:.2} Hz",
-                            1.0 / interval.as_secs_f64()
-                        );
-                        pacer.pending = Some(tick);
-                        return pacer;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "[bench] display link tick channel closed ({error}); falling back to a timer"
-                        );
+        if display_link_pacing() {
+            match display_link::DisplayLink::start(FALLBACK_REFRESH) {
+                Ok((display_link, ticks, missed, interval)) => {
+                    let mut pacer = Self {
+                        ticks,
+                        missed,
+                        interval,
+                        pending: None,
+                        backend: Some(PacerBackend::DisplayLink(display_link)),
+                    };
+                    match pacer.ticks.recv() {
+                        Ok(tick) => {
+                            println!(
+                                "[bench] display link pacing at {:.2} Hz",
+                                1.0 / interval.as_secs_f64()
+                            );
+                            pacer.pending = Some(tick);
+                            return pacer;
+                        }
+                        Err(error) => {
+                            warn!(
+                                "[bench] display link tick channel closed ({error}); falling back to a timer"
+                            );
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                warn!("[bench] display link unavailable ({error}); falling back to a timer");
+                Err(error) => {
+                    warn!("[bench] display link unavailable ({error}); falling back to a timer");
+                }
             }
         }
         println!(
@@ -736,6 +745,9 @@ impl FrameRun {
 }
 
 fn frame_latency(criterion: &mut Criterion) {
+    if let Err(error) = env_logger::try_init() {
+        eprintln!("failed to initialize logging: {error}");
+    }
     let page = must(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("benches/frame_latency.html")

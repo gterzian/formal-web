@@ -69,6 +69,20 @@ cargo build --release --locked -p graphics -p net
 cargo bench -p webview --bench frame_latency
 ```
 
+The Linux configuration also builds on macOS, which exercises the Boa content
+backend, the CPU readback surface backend and the timer pacer locally:
+
+```bash
+cargo build --release --locked --no-default-features --features boa,media -p content
+cargo build --release --locked -p graphics --features cpu_readback
+cargo build --release --locked -p net
+FRAME_LATENCY_PACER=timer cargo bench -p webview --bench frame_latency
+```
+
+`FRAME_LATENCY_PACER=timer` selects the timer pacer on macOS instead of the
+CoreVideo display link. The benchmark initializes `env_logger`, so `RUST_LOG`
+surfaces the user-agent and helper-process logs of a run.
+
 The CodSpeed walltime path compiles the benchmark with its patched Criterion
 (`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
 runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).

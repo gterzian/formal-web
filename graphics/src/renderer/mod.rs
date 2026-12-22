@@ -416,10 +416,11 @@ impl GpuContext {
     }
 }
 
-/// The alternating double-buffer lifecycle shared by both backends: each
-/// render cycle renders into the buffer the last render did not use. The
+/// The alternating double-buffer lifecycle of the zero-copy IOSurface backend:
+/// each render cycle renders into the buffer the last render did not use. The
 /// chosen buffer therefore holds the frame from two cycles ago, which the
 /// embedder has long since consumed.
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 pub(crate) struct SurfaceRingState {
     /// Index of the buffer the most recent render used; the next render
     /// uses the other one (buffer 0 on the first frame after allocation).
@@ -428,6 +429,7 @@ pub(crate) struct SurfaceRingState {
     height: u32,
 }
 
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 impl SurfaceRingState {
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {
@@ -454,14 +456,15 @@ impl SurfaceRingState {
     }
 }
 
-/// The per-webview frame buffers for one surface backend: the shared ring
-/// lifecycle plus the backend's buffer payloads (shared-memory regions on
-/// the CPU path, IOSurface textures on the zero-copy path).
+/// The per-webview frame buffers for the IOSurface backend: the shared ring
+/// lifecycle plus the backend's texture payloads.
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 pub(crate) struct SurfaceBuffers<P> {
     ring: SurfaceRingState,
     payload: P,
 }
 
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 impl<P> SurfaceBuffers<P> {
     pub(crate) fn new(ring: SurfaceRingState, payload: P) -> Self {
         Self { ring, payload }
@@ -474,13 +477,6 @@ impl<P> SurfaceBuffers<P> {
     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
     pub(crate) fn payload(&self) -> &P {
         &self.payload
-    }
-
-    /// Mutable payload access; only the CPU readback backend writes into its
-    /// shared-memory regions when a readback completes.
-    #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
-    pub(crate) fn payload_mut(&mut self) -> &mut P {
-        &mut self.payload
     }
 
     /// The buffer to render into this cycle: the one not used by the last

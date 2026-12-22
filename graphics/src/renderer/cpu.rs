@@ -7,8 +7,7 @@
 use super::image::StoredImageResult;
 use super::{
     FrameMetadata, GpuContext, MAX_SURFACE_DIMENSION, PollRequest, ReadbackChannels, RenderError,
-    SubmitOutcome, SurfaceBuffers, SurfaceRenderer, SurfaceRingState, frame_metadata,
-    trace_composition,
+    SubmitOutcome, SurfaceRenderer, frame_metadata, trace_composition,
 };
 use ipc_messages::content::{ImageIdentifier, WebviewId};
 use ipc_messages::graphics::{CompositingLayerId, GraphicsEvent, LayerTopology, SurfacePayload};
@@ -30,31 +29,64 @@ use objc2_core_video::CVPixelBuffer;
 
 use crate::ComposedScene;
 
-/// The CPU backend's per-layer double-buffer payload: each of the two slots
-/// holds the shared-memory pixels delivered to the embedder and the GPU
-/// staging buffer the readback is copied into. Keeping the staging buffer
-/// beside the slot it reads extends the double-buffer alternation to the
-/// staging buffers: any number of layers in a cycle can be in flight at once,
-/// and a second cycle uses the other slot while the first completes.
-struct CpuLayerPayload {
-    regions: [ipc::IpcSharedRegion; 2],
-    readback_buffers: [Option<(wgpu::Buffer, u32, u32)>; 2],
-    /// Surface generation of the readback currently in flight on this slot.
-    inflight_generations: [Option<u64>; 2],
+/// One CPU readback slot for a layer: the shared-memory region delivered to
+/// the embedder and the GPU staging buffer the readback is copied into. A slot
+/// belongs either to a layer's free list or to an in-flight readback.
+struct CpuSlot {
+    region: ipc::IpcSharedRegion,
+    readback_buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
 }
 
-impl CpuLayerPayload {
-    /// Two shared-memory pixel buffers, sized for `width`×`height` RGBA8.
-    fn new(width: u32, height: u32) -> Result<Self, ipc::IpcError> {
+impl CpuSlot {
+    /// Allocate a shared-memory pixel region and a staging buffer sized for
+    /// `width`×`height` RGBA8.
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Result<Self, ipc::IpcError> {
         let byte_count = (width as usize) * (height as usize) * 4;
-        let region_zero = ipc::IpcSharedRegion::allocate(byte_count)?;
-        let region_one = ipc::IpcSharedRegion::allocate(byte_count)?;
+        let region = ipc::IpcSharedRegion::allocate(byte_count)?;
+        // bytes_per_row must be a multiple of COPY_BYTES_PER_ROW_ALIGNMENT (256).
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let bytes_per_row = (width * 4).div_ceil(alignment) * alignment;
+        let readback_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("surface-readback"),
+            size: (bytes_per_row * height) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         Ok(Self {
-            regions: [region_zero, region_one],
-            readback_buffers: [None, None],
-            inflight_generations: [None, None],
+            region,
+            readback_buffer,
+            width,
+            height,
         })
     }
+}
+
+/// A layer's free readback slots for one surface size. In-flight slots live in
+/// `pending_readbacks`, so replacing this entry when the layer's size changes
+/// leaves readbacks already in flight intact.
+struct CpuLayerBuffers {
+    width: u32,
+    height: u32,
+    free: Vec<CpuSlot>,
+}
+
+impl CpuLayerBuffers {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            free: Vec::new(),
+        }
+    }
+}
+
+/// The slot of one submitted readback, keyed by its unique surface generation
+/// until the map callback reports completion.
+struct PendingReadback {
+    layer_id: CompositingLayerId,
+    slot: CpuSlot,
 }
 
 /// Per-layer render data for the CPU readback path: delivered by the readback
@@ -67,10 +99,6 @@ pub struct CpuRenderData {
     /// Unique surface generation (also the `shmem_key` of the delivered
     /// surface) for this layer's readback.
     pub generation: u64,
-    pub layer_id: CompositingLayerId,
-    pub width: u32,
-    pub height: u32,
-    pub buffer_index: usize,
     pub result: Result<(), wgpu::BufferAsyncError>,
 }
 
@@ -101,9 +129,10 @@ pub struct CpuRenderer {
     /// Intermediate texture for Vello compute (has STORAGE_BINDING +
     /// COPY_SRC); the CPU readback source.
     render_tex: Option<(wgpu::Texture, u32, u32)>,
-    /// Per-layer shared-memory double buffers and their readback staging
-    /// buffers, reallocated on resize.
-    buffers: HashMap<CompositingLayerId, SurfaceBuffers<CpuLayerPayload>>,
+    /// Per-layer free readback slots for the layer's current surface size.
+    buffers: HashMap<CompositingLayerId, CpuLayerBuffers>,
+    /// In-flight readbacks by surface generation.
+    pending_readbacks: HashMap<u64, PendingReadback>,
     /// Cycle id of the most recent submit.
     cycle_sequence: u64,
     /// In-flight cycles: outstanding layer readbacks and the topology
@@ -147,105 +176,46 @@ impl CpuRenderer {
         self.render_tex = Some((tex, width, height));
     }
 
-    /// Release one slot's in-flight readback marker and unmap its staging
-    /// buffer. Every abort path reaches here without going through
-    /// `copy_readback`, which unmaps the buffer on its own paths; a slot
-    /// freed with its buffer still mapped would make the next copy into that
-    /// buffer fail with "buffer is still mapped".
-    fn release_readback(payload: &mut CpuLayerPayload, buffer_index: usize, generation: u64) {
-        if payload.inflight_generations[buffer_index] != Some(generation) {
-            error!(
-                "[gpu-renderer] readback slot {} gen={} is not in flight",
-                buffer_index, generation
-            );
-            return;
-        }
-        if let Some((buffer, _, _)) = payload.readback_buffers[buffer_index].as_ref() {
-            buffer.unmap();
-        }
-        payload.inflight_generations[buffer_index] = None;
-        debug!(
-            "[gpu-renderer] released readback slot {} gen={}",
-            buffer_index, generation
-        );
-    }
-
-    /// Copy the completed readback's pixels into the slot's shared-memory
-    /// region (tightly packed, `width * height * 4` bytes), unmap the staging
-    /// buffer, and clear the in-flight marker. Returns false when the slot is
-    /// not in flight or the copy fails.
-    fn copy_readback(
-        payload: &mut CpuLayerPayload,
-        buffer_index: usize,
-        generation: u64,
-        width: u32,
-        height: u32,
-    ) -> bool {
-        let CpuLayerPayload {
-            regions,
-            readback_buffers,
-            inflight_generations,
-        } = payload;
-        if inflight_generations[buffer_index] != Some(generation) {
-            error!(
-                "[gpu-renderer] readback slot {} gen={} is not in flight",
-                buffer_index, generation
-            );
-            return false;
-        }
-        let Some((buf, _, _)) = readback_buffers[buffer_index].as_ref() else {
-            error!(
-                "[gpu-renderer] readback slot {} has no buffer",
-                buffer_index
-            );
-            inflight_generations[buffer_index] = None;
-            return false;
-        };
-        let data = match buf.slice(..).get_mapped_range() {
+    /// Copy a completed readback's pixels from the slot's staging buffer into
+    /// its shared-memory region (tightly packed, `width * height * 4` bytes)
+    /// and unmap the staging buffer.
+    fn copy_readback(slot: &mut CpuSlot, generation: u64) -> Result<(), String> {
+        let CpuSlot {
+            region,
+            readback_buffer,
+            width,
+            height,
+        } = slot;
+        let data = match readback_buffer.slice(..).get_mapped_range() {
             Ok(data) => data,
             Err(error) => {
-                error!(
-                    "[gpu-renderer] failed to map readback slot {} for reading: {error:?}",
-                    buffer_index
-                );
-                buf.unmap();
-                inflight_generations[buffer_index] = None;
-                return false;
+                readback_buffer.unmap();
+                return Err(format!(
+                    "failed to map readback buffer for reading: {error:?}"
+                ));
             }
         };
-        let Some(region) = regions.get_mut(buffer_index) else {
-            error!(
-                "[gpu-renderer] no shared-memory region for readback slot {}",
-                buffer_index
-            );
-            drop(data);
-            buf.unmap();
-            inflight_generations[buffer_index] = None;
-            return false;
-        };
-        // SAFETY: this region was reserved at submit time and its pixels are
-        // delivered exactly once here, before it is marked pending; no other
-        // party reads or writes these pages in between.
+        // SAFETY: this region belongs to the slot the readback was submitted
+        // into and is written exactly once here, before the slot is returned
+        // to the layer's free list or delivered to the embedder.
         let pixels = unsafe { region.as_mut_slice() };
         // Strip alignment padding — write only the actual pixel data into
         // the destination slice, which is tightly packed (width * 4 bytes
         // per row).
-        let pixel_count = (width * height * 4) as usize;
+        let pixel_count = (*width as usize) * (*height as usize) * 4;
         if pixels.len() < pixel_count {
-            error!(
-                "[gpu-renderer] destination too small: {}B for {}x{} (need {}B)",
+            drop(data);
+            readback_buffer.unmap();
+            return Err(format!(
+                "destination too small: {}B for {}x{} (need {}B)",
                 pixels.len(),
                 width,
                 height,
                 pixel_count
-            );
-            drop(data);
-            buf.unmap();
-            inflight_generations[buffer_index] = None;
-            return false;
+            ));
         }
-        let padded_bytes_per_row = ((width * 4) as usize).div_ceil(256) * 256;
-        let row_bytes = (width * 4) as usize;
+        let padded_bytes_per_row = ((*width * 4) as usize).div_ceil(256) * 256;
+        let row_bytes = (*width * 4) as usize;
         if padded_bytes_per_row == row_bytes {
             pixels[..pixel_count].copy_from_slice(&data[..pixel_count]);
         } else {
@@ -255,42 +225,12 @@ impl CpuRenderer {
             }
         }
         drop(data);
-        buf.unmap();
-        inflight_generations[buffer_index] = None;
+        readback_buffer.unmap();
         debug!(
-            "[gpu-renderer] readback complete slot={} gen={} pixels={}B",
-            buffer_index, generation, pixel_count
+            "[gpu-renderer] readback complete gen={} pixels={}B",
+            generation, pixel_count
         );
-        true
-    }
-
-    fn ensure_readback_buffer<'a>(
-        readback_buffer: &'a mut Option<(wgpu::Buffer, u32, u32)>,
-        device_handle: &wgpu_context::DeviceHandle,
-        width: u32,
-        height: u32,
-    ) -> Option<&'a wgpu::Buffer> {
-        // bytes_per_row must be a multiple of COPY_BYTES_PER_ROW_ALIGNMENT (256).
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let bytes_per_row = (width * 4).div_ceil(alignment) * alignment;
-        let size = (bytes_per_row * height) as u64;
-        let needs_new = match readback_buffer {
-            Some((_, buffer_width, buffer_height)) => {
-                *buffer_width != width || *buffer_height != height
-            }
-            None => true,
-        };
-        if !needs_new {
-            return readback_buffer.as_ref().map(|(b, _, _)| b);
-        }
-        let buf = device_handle.device.create_buffer(&BufferDescriptor {
-            label: Some("surface-readback"),
-            size,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        *readback_buffer = Some((buf, width, height));
-        readback_buffer.as_ref().map(|(b, _, _)| b)
+        Ok(())
     }
 }
 
@@ -303,6 +243,7 @@ impl SurfaceRenderer for CpuRenderer {
             channels,
             render_tex: None,
             buffers: HashMap::new(),
+            pending_readbacks: HashMap::new(),
             cycle_sequence: 0,
             pending_cycles: HashMap::new(),
         })
@@ -378,63 +319,44 @@ impl SurfaceRenderer for CpuRenderer {
             // before the buffers borrow below.
             self.ensure_render_tex(width, height);
 
-            let needs_new = self.buffers.get(&layer_id).is_none_or(|buffers| {
-                let (buffer_width, buffer_height) = buffers.ring().size();
-                buffer_width != width || buffer_height != height
-            });
-            if needs_new {
-                let payload = CpuLayerPayload::new(width, height).map_err(|error| {
-                    error!(
-                        "[graphics] allocate surface shmem {}x{}: {error}",
-                        width, height
-                    );
-                    RenderError::Failed
-                })?;
-                self.buffers.insert(
-                    layer_id,
-                    SurfaceBuffers::new(SurfaceRingState::new(width, height), payload),
-                );
-            }
-            let buffer_index = self
+            // Take a free slot for this layer's current size, or allocate one
+            // when the layer is new, resized, or more submissions are in flight
+            // than the pool holds.
+            let layer_buffers = self
                 .buffers
-                .get_mut(&layer_id)
-                .ok_or(RenderError::Failed)?
-                .next_buffer();
+                .entry(layer_id)
+                .or_insert_with(|| CpuLayerBuffers::new(width, height));
+            if layer_buffers.width != width || layer_buffers.height != height {
+                *layer_buffers = CpuLayerBuffers::new(width, height);
+            }
+            let cached_slot = layer_buffers.free.pop();
+            let slot = match cached_slot {
+                Some(slot) => slot,
+                None => CpuSlot::new(&self.gpu.device_handle.device, width, height).map_err(
+                    |error| {
+                        error!(
+                            "[graphics] allocate surface shmem {}x{}: {error}",
+                            width, height
+                        );
+                        RenderError::Failed
+                    },
+                )?,
+            };
 
             // Vello render into the intermediate texture.
             let (src_tex, _, _) = self.render_tex.as_ref().ok_or(RenderError::Failed)?;
             if let Err(error) = self.gpu.render_into(scene, src_tex, width, height) {
                 error!("[gpu-renderer] {error}");
+                if let Some(layer_buffers) = self.buffers.get_mut(&layer_id) {
+                    layer_buffers.free.push(slot);
+                }
                 return Err(RenderError::Failed);
             }
 
-            // Submit the readback into this layer slot's staging buffer.
-            let device_handle = &self.gpu.device_handle;
-            self.gpu.generation += 1;
-            let generation = self.gpu.generation;
-            let layer_buffers = self.buffers.get_mut(&layer_id).ok_or(RenderError::Failed)?;
-            let payload = layer_buffers.payload_mut();
-            if payload.inflight_generations[buffer_index].is_some() {
-                error!(
-                    "[gpu-renderer] readback slot {} for layer {:?} is still in flight",
-                    buffer_index, layer_id
-                );
-                return Err(RenderError::Failed);
-            }
-            let CpuLayerPayload {
-                readback_buffers,
-                inflight_generations,
-                ..
-            } = payload;
-            let readback_buffer = &mut readback_buffers[buffer_index];
-            let Some(readback_buf) =
-                Self::ensure_readback_buffer(readback_buffer, device_handle, width, height)
-            else {
-                return Err(RenderError::Failed);
-            };
             let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let aligned_bytes_per_row = (width * 4).div_ceil(alignment) * alignment;
             let aligned_size = aligned_bytes_per_row * height;
+            let device_handle = &self.gpu.device_handle;
 
             let mut encoder =
                 device_handle
@@ -451,7 +373,7 @@ impl SurfaceRenderer for CpuRenderer {
                     aspect: TextureAspect::All,
                 },
                 TexelCopyBufferInfo {
-                    buffer: readback_buf,
+                    buffer: &slot.readback_buffer,
                     layout: TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(aligned_bytes_per_row),
@@ -464,9 +386,11 @@ impl SurfaceRenderer for CpuRenderer {
                     depth_or_array_layers: 1,
                 },
             );
+            self.gpu.generation += 1;
+            let generation = self.gpu.generation;
             let render_done_tx = self.channels.render_done_tx.clone();
             encoder.map_buffer_on_submit(
-                readback_buf,
+                &slot.readback_buffer,
                 wgpu::MapMode::Read,
                 0..aligned_size as u64,
                 move |result| {
@@ -474,18 +398,15 @@ impl SurfaceRenderer for CpuRenderer {
                         webview_id,
                         cycle,
                         generation,
-                        layer_id,
-                        width,
-                        height,
-                        buffer_index,
                         result,
                     }) {
                         error!("[gpu-renderer] failed to deliver readback ready: {send_error}");
                     }
                 },
             );
-            inflight_generations[buffer_index] = Some(generation);
             let submission_index = self.gpu.device_handle.queue.submit([encoder.finish()]);
+            self.pending_readbacks
+                .insert(generation, PendingReadback { layer_id, slot });
             // Ask the poll thread to block until this submission completes.
             if let Err(send_error) = self.channels.poll_tx.send(PollRequest {
                 device: self.gpu.device_handle.clone(),
@@ -558,67 +479,47 @@ impl SurfaceRenderer for CpuRenderer {
             webview_id,
             cycle,
             generation,
-            layer_id,
-            width,
-            height,
-            buffer_index,
             result,
         } = data;
-        let is_current_cycle = self.pending_cycles.contains_key(&cycle);
-        let mut usable = false;
-        let mut delivery_region = None;
-        if let Some(layer_buffers) = self.buffers.get_mut(&layer_id) {
-            let payload = layer_buffers.payload_mut();
-            if payload
-                .inflight_generations
-                .get(buffer_index)
-                .copied()
-                .flatten()
-                != Some(generation)
-            {
-                error!(
-                    "[graphics] readback for unknown slot layer={:?} slot={} gen={}",
-                    layer_id, buffer_index, generation
-                );
-                return;
-            }
-            if let Err(error) = result {
-                error!(
-                    "[graphics] readback map failed for {:?} cycle={} gen={}: {error:?}",
-                    webview_id, cycle, generation
-                );
-                Self::release_readback(payload, buffer_index, generation);
-            } else if !is_current_cycle {
-                error!(
-                    "[graphics] readback for unknown cycle {:?} cycle={} gen={}",
-                    webview_id, cycle, generation
-                );
-                Self::release_readback(payload, buffer_index, generation);
-                return;
-            } else if Self::copy_readback(payload, buffer_index, generation, width, height) {
-                delivery_region = payload.regions.get(buffer_index).cloned();
-                usable = delivery_region.is_some();
-                if !usable {
-                    error!(
-                        "[graphics] no shared-memory region for layer {:?} slot={} gen={}",
-                        layer_id, buffer_index, generation
-                    );
-                }
-            } else {
-                error!(
-                    "[graphics] readback copy failed for {:?} cycle={} gen={}",
-                    webview_id, cycle, generation
-                );
-            }
-        } else {
+        let Some(PendingReadback { layer_id, mut slot }) =
+            self.pending_readbacks.remove(&generation)
+        else {
             error!(
-                "[graphics] no surface buffers for layer {:?} gen={}",
-                layer_id, generation
+                "[graphics] readback for unknown generation {} cycle={} webview={:?}",
+                generation, cycle, webview_id
             );
             return;
+        };
+        let mut usable = false;
+        if let Err(error) = result {
+            error!(
+                "[graphics] readback map failed for {:?} cycle={} layer={:?} gen={}: {error:?}",
+                webview_id, cycle, layer_id, generation
+            );
+            slot.readback_buffer.unmap();
+        } else if let Err(error) = Self::copy_readback(&mut slot, generation) {
+            error!(
+                "[graphics] readback copy failed for {:?} cycle={} layer={:?} gen={}: {error}",
+                webview_id, cycle, layer_id, generation
+            );
+        } else {
+            usable = true;
+        }
+        let delivery_region = usable.then(|| slot.region.clone());
+        // Only a slot matching the layer's current size can be reused; an old
+        // size's slot is dropped along with readbacks of the old size.
+        if let Some(layer_buffers) = self.buffers.get_mut(&layer_id)
+            && layer_buffers.width == slot.width
+            && layer_buffers.height == slot.height
+        {
+            layer_buffers.free.push(slot);
         }
 
         let Some(cycle_state) = self.pending_cycles.get_mut(&cycle) else {
+            error!(
+                "[graphics] readback for unknown cycle {:?} cycle={} gen={}",
+                webview_id, cycle, generation
+            );
             return;
         };
         if let Some(region) = delivery_region {
@@ -712,17 +613,21 @@ impl SurfaceRenderer for CpuRenderer {
     }
 
     fn retained_report(&self) -> String {
-        let layer_bytes: usize = self
+        let free_bytes: usize = self
             .buffers
             .values()
-            .map(|buffers| {
-                let (width, height) = buffers.ring().size();
-                usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4 * 2
-            })
+            .flat_map(|buffers| buffers.free.iter())
+            .map(|slot| (slot.width as usize) * (slot.height as usize) * 4)
+            .sum();
+        let pending_bytes: usize = self
+            .pending_readbacks
+            .values()
+            .map(|pending| (pending.slot.width as usize) * (pending.slot.height as usize) * 4)
             .sum();
         format!(
-            "layer_surfaces={} layer_surface_bytes={layer_bytes} {}",
+            "layer_surfaces={} layer_surface_bytes={} {}",
             self.buffers.len(),
+            free_bytes + pending_bytes,
             self.gpu.retained_report()
         )
     }

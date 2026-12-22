@@ -53,9 +53,12 @@ must keep the model's checks true
   cycles ago — long since consumed by the embedder.  **No ack is sent**; the
   alternation guarantees the chosen buffer is free.
 - The renderer always produces a frame (sizes are clamped to ≥ 1) so the
-  UA's rendering-opportunity cycle never stalls; the CPU renderer keeps a
-  staging buffer on each per-layer double-buffer slot, so every layer of a
-  composition can have its readback in flight at once.
+  UA's rendering-opportunity cycle never stalls. The CPU renderer takes a
+  per-layer readback slot (shared-memory region plus staging buffer) for each
+  rendered layer, so every layer of a composition can have its readback in
+  flight at once; an in-flight slot belongs to its readback until the map
+  callback completes, so a layer resize or an overlapping composition never
+  loses a submitted readback.
 - The renderer holds buffers only for layers the compositor still holds.
   After each composition the event loop passes the compositor's live layer
   set (`Compositor::live_layer_ids`) to `SurfaceRenderer::retain_layers`,
