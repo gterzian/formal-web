@@ -51,25 +51,28 @@ fn create_dom_string_list(
     Ok(Types::value_from_object(array))
 }
 
+/// <https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-domstringlist-contains>
 fn dom_string_list_contains_impl(
     args: &[JsValue],
     this: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
+    // The contains(string) method steps are to return true if this's associated list contains string, and false otherwise.
     let Some(object) = Types::value_as_object(&this) else {
         return Ok(ec.value_from_bool(false));
     };
     let undefined = ec.value_undefined();
-    let needle = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    let needle = ec.to_js_string(args.first().cloned().unwrap_or(undefined))?;
+    let needle = ec.js_string_to_utf16(&needle);
     let length_value = EcmascriptHost::get(ec, &object, "length")?;
     let length = Types::value_as_number(&length_value).unwrap_or(0.0) as u32;
     for index in 0..length {
         let key = ec.property_key_from_index(index);
         let item = ExecutionContext::get(ec, object.clone(), key)?;
         if Types::value_as_string(&item)
-            .map(|string| ec.js_string_to_rust_string(&string))
+            .map(|string| ec.js_string_to_utf16(&string))
             .as_deref()
-            == Some(needle.as_str())
+            == Some(needle.as_slice())
         {
             return Ok(ec.value_from_bool(true));
         }

@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>IndexedDB names preserve lone surrogates</title>
+<link rel="help" href="https://w3c.github.io/IndexedDB/#name">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+'use strict';
+
+function delete_database(name) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function open_database(name, on_upgrade) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => on_upgrade(request.result);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+promise_test(async () => {
+  const firstName = 'surrogate-\uD800';
+  const secondName = 'surrogate-\uD801';
+  const firstStoreName = 'store-\uD800';
+  const secondStoreName = 'store-\uD801';
+  const firstIndexName = 'index-\uD800';
+  const secondIndexName = 'index-\uD801';
+  const escapedFirstName = 'surrogate-\\uD800';
+  const escapedFirstStoreName = 'store-\\uD800';
+
+  await delete_database(firstName);
+  await delete_database(secondName);
+
+  const firstDatabase = await open_database(firstName, (database) => {
+    const store = database.createObjectStore(firstStoreName);
+    store.createIndex(firstIndexName, 'value');
+  });
+  const secondDatabase = await open_database(secondName, (database) => {
+    const store = database.createObjectStore(secondStoreName);
+    store.createIndex(secondIndexName, 'value');
+  });
+
+  try {
+    assert_equals(firstDatabase.name, firstName);
+    assert_equals(secondDatabase.name, secondName);
+    assert_not_equals(firstDatabase.name, secondDatabase.name);
+
+    assert_true(firstDatabase.objectStoreNames.contains(firstStoreName));
+    assert_false(firstDatabase.objectStoreNames.contains(secondStoreName));
+    assert_false(firstDatabase.objectStoreNames.contains(escapedFirstStoreName));
+    assert_true(secondDatabase.objectStoreNames.contains(secondStoreName));
+    assert_false(secondDatabase.objectStoreNames.contains(firstStoreName));
+
+    const firstTransaction = firstDatabase.transaction(firstStoreName);
+    assert_true(firstTransaction.objectStoreNames.contains(firstStoreName));
+    assert_false(firstTransaction.objectStoreNames.contains(secondStoreName));
+    const firstStore = firstTransaction.objectStore(firstStoreName);
+    assert_true(firstStore.indexNames.contains(firstIndexName));
+    assert_false(firstStore.indexNames.contains(secondIndexName));
+
+    const secondTransaction = secondDatabase.transaction(secondStoreName);
+    const secondStore = secondTransaction.objectStore(secondStoreName);
+    assert_true(secondStore.indexNames.contains(secondIndexName));
+    assert_false(secondStore.indexNames.contains(firstIndexName));
+
+    const databases = await indexedDB.databases();
+    const names = databases.map((info) => info.name);
+    assert_equals(nameCount(names, firstName), 1);
+    assert_equals(nameCount(names, secondName), 1);
+    assert_equals(nameCount(names, escapedFirstName), 0);
+  } finally {
+    firstDatabase.close();
+    secondDatabase.close();
+    await delete_database(firstName);
+    await delete_database(secondName);
+  }
+}, 'IndexedDB names preserve lone surrogates in open, databases(), and DOMStringList.contains()');
+
+function nameCount(names, expected) {
+  return names.filter((name) => name === expected).length;
+}
+</script>
