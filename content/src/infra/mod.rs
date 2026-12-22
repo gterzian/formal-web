@@ -1,3 +1,7 @@
+mod string;
+
+pub(crate) use string::{CodeUnit, InfraString};
+
 /// <https://infra.spec.whatwg.org/#strip-and-collapse-ascii-whitespace>
 pub(crate) fn strip_and_collapse_ascii_whitespace(value: &str) -> String {
     // Step 1: "Replace any sequence of one or more consecutive code points that are ASCII whitespace in the string with a single U+0020 SPACE code point, and then remove any leading and trailing ASCII whitespace from that string."

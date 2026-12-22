@@ -8,6 +8,7 @@ use ipc_messages::indexeddb::{
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::dom::event::{EventTarget, EventTargetAccess};
+use crate::html::DOMStringList;
 use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::key::is_valid_key_path;
 use crate::indexeddb::key_path::parse_key_path_option;
@@ -100,10 +101,7 @@ impl IdbDatabase {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-objectstorenames>
-    pub(crate) fn object_store_names(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsValue, Types> {
+    pub(crate) fn object_store_names(&self) -> DOMStringList {
         // Step 1: Let names be a list of the names of the object stores in this’s object store set.
         let names: Vec<IdbName> = self
             .description
@@ -113,7 +111,7 @@ impl IdbDatabase {
             .map(|store| store.name.clone())
             .collect();
         // Step 2: Return the result (a DOMStringList) of creating a sorted name list with names.
-        create_a_sorted_name_list(&names, ec)
+        create_a_sorted_name_list(&names)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-transaction>

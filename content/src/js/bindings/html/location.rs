@@ -3,6 +3,7 @@ type JsValue = <crate::js::Types as JsTypes>::JsValue;
 use crate::dom::DOMException;
 use crate::html::environment_settings_object::Origin;
 use crate::html::{Location, LocationError};
+use crate::js::bindings::html::dom_string_list::dom_string_list_value;
 use crate::js::platform_objects::with_global_scope;
 
 use super::hyperlink_element_utils::document_creation_url;
@@ -527,12 +528,7 @@ fn get_ancestor_origins(
         location.ancestor_origins_with_origin(&entry_settings.origin)
     })?;
     let values = map_location_value(values, ec)?;
-    let array = ec.create_empty_array();
-    for value in values {
-        let js_val = ec.value_from_string(ec.js_string_from_str(value.as_str()));
-        ec.array_push(&array, js_val)?;
-    }
-    Ok(crate::js::Types::value_from_object(array))
+    dom_string_list_value(values, ec)
 }
 
 fn to_string_method(

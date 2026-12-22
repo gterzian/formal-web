@@ -10,6 +10,7 @@ use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::dom::event::{EventTarget, EventTargetAccess};
+use crate::html::DOMStringList;
 use crate::indexeddb::database::IdbDatabase;
 use crate::indexeddb::factory::{IdbFactory, IdbScriptObject};
 use crate::indexeddb::index::IdbIndex;
@@ -138,14 +139,11 @@ impl IdbTransaction {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbtransaction-objectstorenames>
-    pub(crate) fn object_store_names(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsValue, Types> {
+    pub(crate) fn object_store_names(&self) -> DOMStringList {
         // Step 1: Let names be a list of the names of the object stores in this’s scope.
         let names = self.scope.borrow().clone();
         // Step 2: Return the result (a DOMStringList) of creating a sorted name list with names.
-        create_a_sorted_name_list(&names, ec)
+        create_a_sorted_name_list(&names)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbtransaction-mode>

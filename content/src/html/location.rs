@@ -6,6 +6,7 @@ use url::{Host, Url};
 
 use js_engine::gc_struct;
 
+use super::dom_string_list::DOMStringList;
 use super::environment_settings_object::Origin;
 
 /// <https://html.spec.whatwg.org/#location>
@@ -545,10 +546,10 @@ impl Location {
     pub(crate) fn ancestor_origins_with_origin(
         &self,
         entry_settings_origin: &Origin,
-    ) -> Result<Vec<String>, LocationError> {
+    ) -> Result<DOMStringList, LocationError> {
         // Step 1: "If this's relevant Document is null, then return this's empty DOMStringList."
         if self.relevant_document_is_null() {
-            return Ok(Vec::new());
+            return Ok(DOMStringList::new(Vec::new()));
         }
 
         // Step 2: "If this's relevant Document's origin is not same origin-domain with the
@@ -559,7 +560,7 @@ impl Location {
         // Step 4: "Otherwise, return this's relevant Document's ancestor origins list."
         // Note: The implementation does not yet expose a document ancestor-origins list, so
         // this model returns an empty list.
-        Ok(Vec::new())
+        Ok(DOMStringList::new(Vec::new()))
     }
 
     /// <https://html.spec.whatwg.org/#location-object-navigate>

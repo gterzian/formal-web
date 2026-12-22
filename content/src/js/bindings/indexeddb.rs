@@ -22,12 +22,14 @@ use crate::indexeddb::request::{
 use crate::indexeddb::transaction::IdbTransaction;
 use crate::indexeddb::version_change_event::IdbVersionChangeEvent;
 use crate::js::Types;
+use crate::js::bindings::html::dom_string_list::dom_string_list_value;
 use crate::js::bindings::html::global_event_handlers::{get_event_handler, set_event_handler};
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
 use crate::webidl::dom_exception::dom_exception_named_value;
-use crate::webidl::enforce_range_unsigned_long;
-use crate::webidl::enforce_range_unsigned_long_long;
+use crate::webidl::{
+    convert_js_to_dom_string, enforce_range_unsigned_long, enforce_range_unsigned_long_long,
+};
 
 type JsValue = <Types as JsTypes>::JsValue;
 
@@ -47,8 +49,8 @@ fn js_value_to_idb_name(
     value: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<IdbName, Types> {
-    let string = ec.to_js_string(value)?;
-    Ok(IdbName(ec.js_string_to_utf16(&string)))
+    let string = convert_js_to_dom_string(value, ec)?;
+    Ok(IdbName(string.into_code_units()))
 }
 
 fn parse_string_or_sequence(
@@ -646,7 +648,8 @@ fn get_database_object_store_names(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let database = downcast_from::<IdbDatabase>(this, ec, "receiver is not an IDBDatabase")?;
-    database.object_store_names(ec)
+    let list = database.object_store_names();
+    dom_string_list_value(list, ec)
 }
 
 fn database_transaction(
@@ -777,7 +780,8 @@ fn get_object_store_index_names(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let store = downcast_from::<IdbObjectStore>(this, ec, "receiver is not an IDBObjectStore")?;
-    store.index_names(ec)
+    let list = store.index_names(ec)?;
+    dom_string_list_value(list, ec)
 }
 
 fn get_object_store_transaction(
@@ -1170,7 +1174,8 @@ fn get_transaction_object_store_names(
 ) -> Completion<JsValue, Types> {
     let transaction =
         downcast_from::<IdbTransaction>(this, ec, "receiver is not an IDBTransaction")?;
-    transaction.object_store_names(ec)
+    let list = transaction.object_store_names();
+    dom_string_list_value(list, ec)
 }
 
 fn get_transaction_mode(
