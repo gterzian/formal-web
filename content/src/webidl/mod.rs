@@ -5,6 +5,7 @@ mod buffer_source;
 mod callback;
 pub(crate) mod dictionary;
 pub(crate) mod dom_exception;
+mod dom_string;
 mod integer;
 pub(crate) mod promise;
 mod realm;
@@ -14,6 +15,7 @@ pub(crate) use async_iterable::{AsyncValueIterable, create_value_async_iterator}
 #[allow(unused_imports)]
 pub(crate) use buffer_source::{get_a_copy_of_the_buffer_source, is_buffer_source};
 pub(crate) use dictionary::convert_boolean_or_add_event_listener_options;
+pub(crate) use dom_string::{DOMString, convert_dom_string_to_js, convert_js_to_dom_string};
 
 pub(crate) use callback::{
     Callback, ExceptionBehavior, call_user_objects_operation, callback_function_value,

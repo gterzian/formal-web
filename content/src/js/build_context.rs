@@ -124,7 +124,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
-        CanvasRenderingContext2D, HTMLAnchorElement, HTMLCanvasElement, HTMLElement,
+        CanvasRenderingContext2D, DOMStringList, HTMLAnchorElement, HTMLCanvasElement, HTMLElement,
         HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
         Location, MessageChannel, MessageEvent, MessagePort, OffscreenCanvas,
         OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, WindowProxy, Worker,
@@ -201,6 +201,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
 
     reg!(EventTarget);
     reg!(DOMException);
+    reg!(DOMStringList);
     reg!(Event);
     reg!(MessageEvent);
     reg!(PageTransitionEvent);
@@ -492,9 +493,9 @@ fn setup_worker_realm(
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
-        DedicatedWorkerGlobalScope, MessageChannel, MessageEvent, MessagePort, OffscreenCanvas,
-        OffscreenCanvasRenderingContext2D, Worker, WorkerGlobalScope, WorkerLocation,
-        WorkerNavigator,
+        DOMStringList, DedicatedWorkerGlobalScope, MessageChannel, MessageEvent, MessagePort,
+        OffscreenCanvas, OffscreenCanvasRenderingContext2D, Worker, WorkerGlobalScope,
+        WorkerLocation, WorkerNavigator,
     };
     use crate::indexeddb::{
         IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange,
@@ -586,6 +587,7 @@ fn setup_worker_realm(
 
     reg!(EventTarget);
     reg!(DOMException);
+    reg!(DOMStringList);
     reg!(Event);
     reg!(MessageEvent);
     reg!(MessageChannel);

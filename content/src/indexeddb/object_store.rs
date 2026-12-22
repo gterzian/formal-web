@@ -8,6 +8,7 @@ use ipc_messages::indexeddb::{
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
+use crate::html::DOMStringList;
 use crate::indexeddb::factory::IdbFactory;
 use crate::indexeddb::index::IdbIndex;
 use crate::indexeddb::key::{
@@ -251,7 +252,7 @@ impl IdbObjectStore {
     pub(crate) fn index_names(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsValue, Types> {
+    ) -> Completion<DOMStringList, Types> {
         // Step 1: Let names be a list of the names of the indexes in this’s index set.
         let names = with_idb_factory(ec, |factory, ec| {
             let transaction = self.transaction_object.get(ec);
@@ -273,7 +274,7 @@ impl IdbObjectStore {
             Ok(names)
         })?;
         // Step 2: Return the result (a DOMStringList) of creating a sorted name list with names.
-        create_a_sorted_name_list(&names, ec)
+        Ok(create_a_sorted_name_list(&names))
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-transaction>

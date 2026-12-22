@@ -35,6 +35,7 @@ do not restate it here.
 - `callback.rs` implements <https://webidl.spec.whatwg.org/#call-a-user-objects-operation>
   (`call_user_objects_operation`), <https://webidl.spec.whatwg.org/#invoke-a-callback-function>
   (`invoke_callback_function`), and the callback-interface/type conversions.
+- `dom_string.rs` implements the Web IDL `DOMString` type as UTF-16 code units and its JavaScript conversions (`#idl-DOMString`, `#js-to-DOMString`, `#DOMString-to-js`), preserving lone surrogates.  Use `DOMString` rather than `String` where a DOMString's unmatched surrogates must survive.
 - `dom_exception.rs` creates named `DOMException` values (`syntax_error_value`,
   `security_error_value`, `invalid_state_error_value`, `data_clone_error_value`,
   `not_supported_error_value`, `dom_exception_named_value`) so domain code
