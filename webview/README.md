@@ -36,24 +36,66 @@ it.
 call to the `new_web_content_layers` callback for an animated adaptation of
 the startup demo: image layers, a canvas, a moving element, and a static
 same-origin child frame. A CoreVideo display link drives `frame_needed` at
-the display refresh rate, with a 60 Hz timer as the fallback when no display
-is available. The run always fails when the animation stops or a content
-frame re-renders no root layer. Frames over the display budget, missed
-refreshes, and deadline compositions are printed after each run without
-gating on timing. p50/p95/p99/max latencies are printed too, and p99 and max
-are also published as separate CodSpeed benchmarks, because the walltime
-instrument only uploads timings. Build the helper executables in release mode
-first, then run the benchmark; `cargo bench` does not rebuild them.
+the display refresh rate on macOS, with a 60 Hz timer as the fallback when no
+display is available. The run always fails when the animation stops or a
+content frame re-renders no root layer. Frames over the display budget, missed
+refreshes, and deadline compositions are printed after each run without gating
+on timing.
+
+The benchmark samples the resident set of the benchmark's whole process tree
+after warm-up and after every 60-frame batch. p50, p95, p99 and max frame
+latency, peak process-tree RSS, and RSS growth are published as separate
+CodSpeed benchmarks because the walltime instrument only uploads timings. The
+run fails when process-tree RSS grows by more than 64 MiB over the measured
+run, exceeds its warm-up baseline by more than 128 MiB, or when helper
+processes remain alive after the provider shuts down.
+
+Build the helper executables in release mode first, then run the benchmark;
+`cargo bench` does not rebuild them. On macOS the default build uses V8,
+IOSurface, AVFoundation and the CoreVideo display link:
 
 ```bash
-cargo build --release -p content -p graphics -p net
+cargo build --release --locked -p content -p graphics -p net
 cargo bench -p webview --bench frame_latency
 ```
+
+On Linux, content is built with the Boa backend because the V8 backend build
+is limited to aarch64-apple-darwin, and the graphics process uses the
+cross-platform CPU readback path, GStreamer and software Vulkan (lavapipe):
+
+```bash
+cargo build --release --locked --no-default-features --features boa,media -p content
+cargo build --release --locked -p graphics -p net
+cargo bench -p webview --bench frame_latency
+```
+
+The Linux configuration also builds on macOS, which exercises the Boa content
+backend, the CPU readback surface backend and the timer pacer locally:
+
+```bash
+cargo build --release --locked --no-default-features --features boa,media -p content
+cargo build --release --locked -p graphics --features cpu_readback
+cargo build --release --locked -p net
+FRAME_LATENCY_PACER=timer cargo bench -p webview --bench frame_latency
+```
+
+`FRAME_LATENCY_PACER=timer` selects the timer pacer on macOS instead of the
+CoreVideo display link. The benchmark initializes `env_logger`, so `RUST_LOG`
+surfaces the user-agent and helper-process logs of a run.
 
 The CodSpeed walltime path compiles the benchmark with its patched Criterion
 (`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
 runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
-Only the `run` command starts the engine and its helper processes.  The
-`frame-latency` job in `.github/workflows/codspeed.yml` runs both on push to
-`main`, on pull requests, and on manual `workflow_dispatch`.  The job fails only
-when the benchmark cannot complete, not on a timing comparison.
+Only the `run` command starts the engine and its helper processes. The memory
+path builds and runs the same benchmark with `-m memory`: the benchmark takes
+the Criterion `.iter` path instead of `.iter_custom`, and CodSpeed's eBPF
+memory instrument tracks the whole process tree's allocations and peak RSS.
+
+The `frame-latency` job in `.github/workflows/codspeed.yml` runs the walltime
+path on the CodSpeed macro runner
+`codspeed-macro-x64-ryzen-9950x-ubuntu-24-04`; keep that label fixed so
+CodSpeed compares against the same machine over time. The
+`frame-latency-memory` job runs the memory path on `ubuntu-24.04` (the eBPF
+memory instrument is deterministic on standard runners). Both jobs fail when
+the benchmark or its memory/teardown assertions fail, and CodSpeed reports the
+performance comparison check against the branch baseline.

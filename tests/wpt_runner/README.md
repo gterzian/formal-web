@@ -36,26 +36,46 @@ target/release/formal-web-wpt dom/nodes/Element-hasAttribute.html
 `benches/wpt_run.rs` runs the default WPT selection through
 `target/release/formal-web-wpt` once and reports the elapsed time to CodSpeed.
 Build the runner, embedder, and helper processes first; the benchmark launches
-them from `target/release`. It fails when the runner exits non-zero, so
-unexpected WPT results fail the job.
+them from `target/release`. On Linux use the Boa backend for content and build
+the embedder, because the V8 backend build is limited to aarch64-apple-darwin.
+It fails when the runner exits non-zero, so unexpected WPT results fail the
+job.
+
+A monitor thread samples the resident set of the benchmark's whole process
+tree every 500 ms and publishes the peak RSS as a separate CodSpeed benchmark
+next to the elapsed time. After the runner exits, the benchmark fails if any
+process it saw is still alive; the WPT runner also kills the browser's process
+group on teardown so helper processes exit with it.
 
 ```bash
-cargo build --release -p content -p graphics -p net -p embedder -p wpt_runner
+# macOS default fast path (V8, IOSurface, AVFoundation)
+cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
+cargo bench -p wpt_runner --bench wpt_run
+
+# Linux cross-platform path (Boa, CPU readback, GStreamer, software Vulkan)
+cargo build --release --locked --no-default-features --features boa,media -p content
+cargo build --release --locked -p graphics -p net -p embedder -p wpt_runner
 cargo bench -p wpt_runner --bench wpt_run
 ```
 
-The `wpt` job in `.github/workflows/codspeed.yml` builds and runs it with
-`cargo codspeed build/run -m walltime -p wpt_runner --bench wpt_run` on push to
-`main`, on pull requests, and on manual `workflow_dispatch`.  The job fails only
-when the WPT run reports unexpected results, not on the timing comparison.
+On Linux the embedder's winit event loop requires an X display, so the CI job
+starts `Xvfb` and sets `DISPLAY` before running the benchmark. The `wpt` job
+in `.github/workflows/codspeed.yml` builds and runs the benchmark with
+`cargo codspeed build/run -m walltime -p wpt_runner --bench wpt_run` on the
+CodSpeed macro runner `codspeed-macro-x64-ryzen-9950x-ubuntu-24-04` on push to
+`main`, on pull requests, and on manual `workflow_dispatch`. Keep that runner
+label fixed so CodSpeed compares against the same machine over time.
 
 ## Architecture
 
 `wpt_runner::run` loads the selection (`tests/wpt/include.ini`) and the
 expectations (`tests/wpt/meta/`), starts `wpt serve` through Python and the
 `formal-web-embedder` WebDriver server, and then per test navigates, waits for
-completion, and compares the result against the metadata.  `build.rs` prebuilds
-the helper binaries into `target/release/`; when the invoking binary is not
+completion, and compares the result against the metadata. The browser and
+`wpt serve` are each spawned in their own process group: dropping the browser
+kills its whole process group, and `wpt serve` is signalled as a group, so a
+crashed or restarted browser cannot leave helper processes behind. `build.rs` prebuilds the helper binaries into
+`target/release/`; when the invoking binary is not
 `target/release/formal-web-wpt`, the runner builds that binary for the target
 profile and re-execs it, so the runner and component binaries share one
 profile.

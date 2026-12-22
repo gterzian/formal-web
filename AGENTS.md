@@ -875,17 +875,46 @@ At the end of each task, run the following steps **in order**:
 
 9. **Run all verification steps** — Every end-of-task run executes ALL verification steps unconditionally, with one exception: a changeset that changes only documentation — `.md` files and comments in source — skips them. Report that the change is documentation-only. The exception follows the diff, not the clock: when the steps already ran in this session and every change since then is documentation, do not run them again — a documentation edit cannot change what a build, a test run, or a trace check produces. Every other change — executable code, tests, configuration — reruns every step, wherever it sits in the tree, because changes to seemingly unrelated files (test pages, configuration) routinely break downstream steps in this multi-process system. Do not skip a step based on a subjective assessment of relevance.
 
-   Two engines run WPT: V8 (default) and Boa (opt-in).  Default verification
-   runs use the V8 backend (the default
-   features); run Boa with `--no-default-features --features boa,media`.
+   Two engines run WPT: V8 (default) and Boa (opt-in).  Local end-of-task runs
+   use macOS with the default fast-path features (V8, IOSurface/AVFoundation,
+   CoreVideo display link, CPU readback only where the platform requires it);
+   `.github/workflows/codspeed.yml` runs the same benchmarks on Ubuntu with
+   Boa, GStreamer, CPU readback and software Vulkan.  Run Boa locally with
+   `--no-default-features --features boa,media` when checking that backend.
 
-   - **Default WPT run** —
+   - **Frame latency benchmark (macOS)** — Builds the helper processes with
+     the default macOS features and runs the benchmark through CodSpeed's
+     walltime path:
 
      ```bash
-     rustup run 1.95.0 cargo run --release -- wpt
+     rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net
+     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p webview --bench frame_latency
+     rustup run 1.95.0 cargo codspeed run -m walltime -p webview --bench frame_latency
      ```
 
-     The WPT runner requires a working Python 3 with a functioning `ssl` module and `venv` support. If the run fails with a Python-related error, check `tests/wpt_runner/README.md` for debugging guidance.
+     Review the printed p50/p95/p99/max frame latencies and process-tree RSS
+     summary.  The run fails on static or unrendered frames, RSS growth beyond
+     its leak threshold, or helper processes left behind; treat a leak
+     assertion as a bug to fix before finishing.  The CodSpeed memory
+     instrument (`-m memory`) is Linux-only and runs in CI's
+     `frame-latency-memory` job.
+
+   - **WPT run through CodSpeed (macOS)** — Builds the runner and default
+     macOS binaries, then runs the default WPT selection through the CodSpeed
+     walltime benchmark:
+
+     ```bash
+     rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
+     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p wpt_runner --bench wpt_run
+     rustup run 1.95.0 cargo codspeed run -m walltime -p wpt_runner --bench wpt_run
+     ```
+
+     The run fails on unexpected WPT results and on surviving browser helper
+     processes; review the printed elapsed time and peak process-tree RSS and
+     fix leaks before finishing.  The WPT runner requires a working Python 3
+     with a functioning `ssl` module and `venv` support. If the run fails with
+     a Python-related error, check `tests/wpt_runner/README.md` for debugging
+     guidance.
 
    - **Spec verification** — Validates all TLA+ spec traces (Navigation, RenderingOpportunity, etc.) via the headless verification script (no GUI needed, fully automated):
 

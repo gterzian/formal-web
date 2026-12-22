@@ -7357,6 +7357,7 @@ dependencies = [
  "blitz-traits",
  "codspeed",
  "codspeed-criterion-compat",
+ "env_logger",
  "ipc-channel",
  "ipc_messages",
  "keyboard-types",

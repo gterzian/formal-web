@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError, channel, syn
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(not(codspeed))]
 use codspeed::walltime_results::WalltimeBenchmark;
 use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 use log::{error, warn};
@@ -14,12 +15,21 @@ use webview::{
 };
 
 const VIEWPORT: (u32, u32, f32, ColorScheme) = (800, 600, 1.0, ColorScheme::Light);
-const TIMEOUT: Duration = Duration::from_secs(30);
 const WARMUP_FRAMES: u32 = 30;
 const FRAMES: u32 = 60;
 const FALLBACK_REFRESH: Duration = Duration::from_micros(16_667);
-const PACER_START_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(codspeed))]
 const METRIC_NAME: &str = "frame_needed/60_frame_animation";
+/// Steady-state memory growth allowed over the measured animation run before it
+/// is treated as a leak. Caches settle during warm-up; a per-frame leak adds
+/// hundreds of MiB across the measured batches.
+const MAX_RSS_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RSS_PEAK_ABOVE_BASELINE_BYTES: u64 = 128 * 1024 * 1024;
+const DESCENDANT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+mod process_tree_memory;
+
+use process_tree_memory::ProcessTreeMemory;
 
 struct Frame {
     received_at: Instant,
@@ -334,36 +344,45 @@ struct Pacer {
     backend: Option<PacerBackend>,
 }
 
+/// Whether macOS pacing uses the CoreVideo display link. `FRAME_LATENCY_PACER=timer`
+/// selects the 60 Hz timer instead, which is the pacing path off macOS.
+#[cfg(target_os = "macos")]
+fn display_link_pacing() -> bool {
+    std::env::var_os("FRAME_LATENCY_PACER").is_none_or(|value| value != "timer")
+}
+
 impl Pacer {
     fn start() -> Self {
         #[cfg(target_os = "macos")]
-        match display_link::DisplayLink::start(FALLBACK_REFRESH) {
-            Ok((display_link, ticks, missed, interval)) => {
-                let mut pacer = Self {
-                    ticks,
-                    missed,
-                    interval,
-                    pending: None,
-                    backend: Some(PacerBackend::DisplayLink(display_link)),
-                };
-                match pacer.ticks.recv_timeout(PACER_START_TIMEOUT) {
-                    Ok(tick) => {
-                        println!(
-                            "[bench] display link pacing at {:.2} Hz",
-                            1.0 / interval.as_secs_f64()
-                        );
-                        pacer.pending = Some(tick);
-                        return pacer;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "[bench] display link produced no tick ({error}); falling back to a timer"
-                        );
+        if display_link_pacing() {
+            match display_link::DisplayLink::start(FALLBACK_REFRESH) {
+                Ok((display_link, ticks, missed, interval)) => {
+                    let mut pacer = Self {
+                        ticks,
+                        missed,
+                        interval,
+                        pending: None,
+                        backend: Some(PacerBackend::DisplayLink(display_link)),
+                    };
+                    match pacer.ticks.recv() {
+                        Ok(tick) => {
+                            println!(
+                                "[bench] display link pacing at {:.2} Hz",
+                                1.0 / interval.as_secs_f64()
+                            );
+                            pacer.pending = Some(tick);
+                            return pacer;
+                        }
+                        Err(error) => {
+                            warn!(
+                                "[bench] display link tick channel closed ({error}); falling back to a timer"
+                            );
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                warn!("[bench] display link unavailable ({error}); falling back to a timer");
+                Err(error) => {
+                    warn!("[bench] display link unavailable ({error}); falling back to a timer");
+                }
             }
         }
         println!(
@@ -380,11 +399,11 @@ impl Pacer {
         }
     }
 
-    fn next_tick(&mut self, timeout: Duration) -> Tick {
+    fn next_tick(&mut self) -> Tick {
         if let Some(tick) = self.pending.take() {
             return tick;
         }
-        must(self.ticks.recv_timeout(timeout), "display pacing stopped")
+        must(self.ticks.recv(), "display pacing stopped")
     }
 
     /// Counts display ticks that arrived before the frame they could have
@@ -408,8 +427,8 @@ impl Pacer {
     /// Drops queued ticks and waits for a fresh one, so the next frame starts
     /// from a current display refresh. Drained ticks count as missed refreshes.
     fn resync(&mut self) {
-        if let Err(error) = self.ticks.recv_timeout(TIMEOUT) {
-            warn!("[bench] no display tick while resyncing: {error}");
+        if let Err(error) = self.ticks.recv() {
+            warn!("[bench] display tick channel closed while resyncing: {error}");
         }
         while self.ticks.try_recv().is_ok() {
             self.missed.fetch_add(1, Ordering::Relaxed);
@@ -443,7 +462,7 @@ fn helpers_directory() -> PathBuf {
 
 fn next_frame(events: &Receiver<Event>) -> Frame {
     loop {
-        match must(events.recv_timeout(TIMEOUT), "no frame") {
+        match must(events.recv(), "no frame") {
             Event::Frame(frame) => return frame,
             Event::Aborted(message) => panic!("navigation aborted: {message}"),
             Event::Failed(message) => panic!("benchmark page failed: {message}"),
@@ -496,7 +515,7 @@ fn drain_frames(events: &Receiver<Event>) -> u64 {
 /// Load the page, wait for its animation to start, then let the pipeline settle.
 fn warm_up(provider: &WebviewProvider, events: &Receiver<Event>) -> (WebviewId, Pacer) {
     let id = loop {
-        match must(events.recv_timeout(TIMEOUT), "engine startup stalled") {
+        match must(events.recv(), "engine startup stalled") {
             Event::Committed(webview_id) => break webview_id,
             Event::Aborted(message) => panic!("navigation aborted: {message}"),
             Event::Failed(message) => panic!("benchmark page failed: {message}"),
@@ -510,7 +529,7 @@ fn warm_up(provider: &WebviewProvider, events: &Receiver<Event>) -> (WebviewId, 
     let mut pacer = Pacer::start();
     let mut animated_frames = 0;
     while animated_frames < WARMUP_FRAMES {
-        let tick = pacer.next_tick(TIMEOUT);
+        let tick = pacer.next_tick();
         must(
             provider.frame_needed(id, Some(tick.deadline)),
             "frame_needed",
@@ -527,41 +546,216 @@ fn warm_up(provider: &WebviewProvider, events: &Receiver<Event>) -> (WebviewId, 
     (id, pacer)
 }
 
+struct FrameRun {
+    provider: WebviewProvider,
+    events: Receiver<Event>,
+    id: WebviewId,
+    pacer: Pacer,
+    budget: Duration,
+    samples: Vec<Duration>,
+    over_budget: u64,
+    missed_ticks: u64,
+    deadline_frames: u64,
+    static_frames: u64,
+    unrendered_frames: u64,
+    stale_frames: u64,
+    worst: Duration,
+    memory: ProcessTreeMemory,
+    memory_samples: Vec<u64>,
+    peak_process_count: usize,
+}
+
+impl FrameRun {
+    fn start(page: PathBuf) -> Self {
+        let (sender, events) = channel();
+        let provider = must(
+            WebviewProvider::new(
+                Arc::new(BenchEmbedder(sender)),
+                None,
+                EmbedderConfig {
+                    extensions_directory: Some(helpers_directory()),
+                    ..Default::default()
+                },
+            ),
+            "engine",
+        );
+        must(provider.set_default_viewport(Some(VIEWPORT)), "viewport");
+        must(
+            provider.start(Some(&format!("file://{}", page.display())), Vec::new()),
+            "start",
+        );
+        let (id, pacer) = warm_up(&provider, &events);
+        let budget = pacer.interval;
+        let mut memory = ProcessTreeMemory::new(std::process::id());
+        let baseline = memory.snapshot();
+        let memory_samples = vec![baseline.total_rss_bytes];
+        let peak_process_count = baseline.process_count;
+        Self {
+            provider,
+            events,
+            id,
+            pacer,
+            budget,
+            samples: Vec::new(),
+            over_budget: 0,
+            missed_ticks: 0,
+            deadline_frames: 0,
+            static_frames: 0,
+            unrendered_frames: 0,
+            stale_frames: 0,
+            worst: Duration::ZERO,
+            memory,
+            memory_samples,
+            peak_process_count,
+        }
+    }
+
+    fn sample_memory(&mut self) {
+        let snapshot = self.memory.snapshot();
+        self.memory_samples.push(snapshot.total_rss_bytes);
+        self.peak_process_count = self.peak_process_count.max(snapshot.process_count);
+    }
+
+    fn run_frame(&mut self) -> Duration {
+        let tick = self.pacer.next_tick();
+        let start = Instant::now();
+        must(
+            self.provider.frame_needed(self.id, Some(tick.deadline)),
+            "frame_needed",
+        );
+        let (frame, stale_before) = next_cycle_frame(&self.events, start);
+        self.stale_frames += stale_before;
+        if frame.kind != CompositionKind::ContentUpdate {
+            self.deadline_frames += 1;
+            println!(
+                "[bench] deadline composition at sample {}",
+                self.samples.len()
+            );
+            let late = wait_for_content_update(&self.events);
+            self.pacer.drain_stale(late.received_at);
+            self.missed_ticks += self.pacer.take_missed();
+            self.stale_frames += drain_frames(&self.events);
+            self.pacer.resync();
+            self.missed_ticks += self.pacer.take_missed();
+            return Duration::ZERO;
+        }
+        let latency = frame.received_at.duration_since(start);
+        if !frame.animating {
+            self.static_frames += 1;
+        }
+        if !frame
+            .layers
+            .iter()
+            .any(|layer| layer.topology.parent.is_none() && layer.frame.is_some())
+        {
+            self.unrendered_frames += 1;
+        }
+        self.worst = self.worst.max(latency);
+        if latency > self.budget {
+            println!(
+                "[bench] over budget at sample {}: {latency:?}",
+                self.samples.len()
+            );
+            self.over_budget += 1;
+        }
+        self.samples.push(latency);
+        self.pacer.drain_stale(frame.received_at);
+        self.missed_ticks += self.pacer.take_missed();
+        self.stale_frames += drain_frames(&self.events);
+        latency
+    }
+
+    fn run_batch(&mut self) -> Duration {
+        let mut total = Duration::ZERO;
+        for _ in 0..FRAMES {
+            total += self.run_frame();
+        }
+        self.sample_memory();
+        total
+    }
+
+    fn finish(mut self) -> ProcessTreeMemory {
+        assert!(!self.samples.is_empty(), "the benchmark measured no frames");
+        report_distribution(std::mem::take(&mut self.samples));
+        let baseline = self.memory_samples[0];
+        let final_rss = *self.memory_samples.last().unwrap_or(&baseline);
+        let peak_rss = self
+            .memory_samples
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(baseline);
+        let growth = final_rss.saturating_sub(baseline);
+        let peak_above_baseline = peak_rss.saturating_sub(baseline);
+        println!(
+            "frames over budget: {}, missed display ticks: {}, deadline compositions: {}, stale compositions: {}, static frames: {}, unrendered frames: {}, worst frame: {:?}",
+            self.over_budget,
+            self.missed_ticks,
+            self.deadline_frames,
+            self.stale_frames,
+            self.static_frames,
+            self.unrendered_frames,
+            self.worst
+        );
+        println!(
+            "process tree memory: baseline {:.1} MiB, peak {:.1} MiB, final {:.1} MiB, growth {:.1} MiB, peak above baseline {:.1} MiB, peak processes {}, samples {}",
+            mib(baseline),
+            mib(peak_rss),
+            mib(final_rss),
+            mib(growth),
+            mib(peak_above_baseline),
+            self.peak_process_count,
+            self.memory_samples.len()
+        );
+        #[cfg(not(codspeed))]
+        {
+            emit_raw_metric(
+                &format!("{METRIC_NAME}/peak_rss_bytes"),
+                u128::from(peak_rss),
+            );
+            emit_raw_metric(
+                &format!("{METRIC_NAME}/rss_growth_bytes"),
+                u128::from(growth),
+            );
+        }
+        assert_eq!(
+            self.static_frames, 0,
+            "{} frames were not animating",
+            self.static_frames
+        );
+        assert_eq!(
+            self.unrendered_frames, 0,
+            "{} frames re-rendered no root layer",
+            self.unrendered_frames
+        );
+        assert!(
+            growth <= MAX_RSS_GROWTH_BYTES,
+            "process tree RSS grew by {:.1} MiB over the measured run (limit {:.1} MiB)",
+            mib(growth),
+            mib(MAX_RSS_GROWTH_BYTES)
+        );
+        assert!(
+            peak_above_baseline <= MAX_RSS_PEAK_ABOVE_BASELINE_BYTES,
+            "process tree RSS peaked {:.1} MiB above baseline (limit {:.1} MiB)",
+            mib(peak_above_baseline),
+            mib(MAX_RSS_PEAK_ABOVE_BASELINE_BYTES)
+        );
+        self.memory
+    }
+}
+
 fn frame_latency(criterion: &mut Criterion) {
+    if let Err(error) = env_logger::try_init() {
+        eprintln!("failed to initialize logging: {error}");
+    }
     let page = must(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("benches/frame_latency.html")
             .canonicalize(),
         "test page",
     );
-    let (sender, events) = channel();
-    let provider = must(
-        WebviewProvider::new(
-            Arc::new(BenchEmbedder(sender)),
-            None,
-            EmbedderConfig {
-                extensions_directory: Some(helpers_directory()),
-                ..Default::default()
-            },
-        ),
-        "engine",
-    );
-    must(provider.set_default_viewport(Some(VIEWPORT)), "viewport");
-    must(
-        provider.start(Some(&format!("file://{}", page.display())), Vec::new()),
-        "start",
-    );
-    let (id, mut pacer) = warm_up(&provider, &events);
-    let budget = pacer.interval;
+    let mut run: Option<FrameRun> = None;
 
-    let mut samples = Vec::new();
-    let mut over_budget = 0_u64;
-    let mut missed_ticks = 0_u64;
-    let mut deadline_frames = 0_u64;
-    let mut static_frames = 0_u64;
-    let mut unrendered_frames = 0_u64;
-    let mut stale_frames = 0_u64;
-    let mut worst = Duration::ZERO;
     let mut group = criterion.benchmark_group("frame_needed");
     group
         .sampling_mode(SamplingMode::Flat)
@@ -572,78 +766,38 @@ fn frame_latency(criterion: &mut Criterion) {
         .measurement_time(Duration::from_secs(10))
         .throughput(Throughput::Elements(u64::from(FRAMES)));
     group.bench_function("60_frame_animation", |bencher| {
+        let run = run.get_or_insert_with(|| FrameRun::start(page.clone()));
+        #[cfg(codspeed)]
+        bencher.iter(|| run.run_batch());
+        #[cfg(not(codspeed))]
         bencher.iter_custom(|iterations| {
             let mut total = Duration::ZERO;
-            for _ in 0..iterations * u64::from(FRAMES) {
-                let tick = pacer.next_tick(TIMEOUT);
-                let start = Instant::now();
-                must(
-                    provider.frame_needed(id, Some(tick.deadline)),
-                    "frame_needed",
-                );
-                let (frame, stale_before) = next_cycle_frame(&events, start);
-                stale_frames += stale_before;
-                if frame.kind != CompositionKind::ContentUpdate {
-                    deadline_frames += 1;
-                    println!("[bench] deadline composition at sample {}", samples.len());
-                    let late = wait_for_content_update(&events);
-                    pacer.drain_stale(late.received_at);
-                    missed_ticks += pacer.take_missed();
-                    stale_frames += drain_frames(&events);
-                    pacer.resync();
-                    missed_ticks += pacer.take_missed();
-                    continue;
-                }
-                let latency = frame.received_at.duration_since(start);
-                if !frame.animating {
-                    static_frames += 1;
-                }
-                if !frame
-                    .layers
-                    .iter()
-                    .any(|layer| layer.topology.parent.is_none() && layer.frame.is_some())
-                {
-                    unrendered_frames += 1;
-                }
-                worst = worst.max(latency);
-                if latency > budget {
-                    println!(
-                        "[bench] over budget at sample {}: {latency:?}",
-                        samples.len()
-                    );
-                    over_budget += 1;
-                }
-                samples.push(latency);
-                total += latency;
-                pacer.drain_stale(frame.received_at);
-                missed_ticks += pacer.take_missed();
-                stale_frames += drain_frames(&events);
+            for _ in 0..iterations {
+                total += run.run_batch();
             }
             total
-        })
+        });
     });
     group.finish();
-    assert!(!samples.is_empty(), "the benchmark measured no frames");
-    let distribution = report_distribution(samples);
-    emit_latency_metric(&format!("{METRIC_NAME}/p99"), distribution.p99);
-    emit_latency_metric(&format!("{METRIC_NAME}/max"), distribution.max);
-    println!(
-        "frames over budget: {over_budget}, missed display ticks: {missed_ticks}, deadline compositions: {deadline_frames}, stale compositions: {stale_frames}, static frames: {static_frames}, unrendered frames: {unrendered_frames}, worst frame: {worst:?}"
-    );
-    assert_eq!(
-        static_frames, 0,
-        "{static_frames} frames were not animating"
-    );
-    assert_eq!(
-        unrendered_frames, 0,
-        "{unrendered_frames} frames re-rendered no root layer"
+    let Some(run) = run else {
+        return;
+    };
+    let memory = run.finish();
+    let remaining = memory.wait_for_descendants_to_exit(DESCENDANT_EXIT_TIMEOUT);
+    assert!(
+        remaining.is_empty(),
+        "helper processes still running after provider shutdown: {remaining:?}"
     );
 }
 
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Print the spread of single-frame latencies from the benchmark run.
-fn report_distribution(mut samples: Vec<Duration>) -> Distribution {
+fn report_distribution(mut samples: Vec<Duration>) {
     if samples.is_empty() {
-        return Distribution::default();
+        return;
     }
     samples.sort();
     let sample_at = |percent: usize| samples[(samples.len() - 1) * percent / 100];
@@ -657,18 +811,28 @@ fn report_distribution(mut samples: Vec<Duration>) -> Distribution {
         "per frame: p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",
         distribution.p50, distribution.p95, distribution.p99, distribution.max
     );
-    distribution
+    #[cfg(not(codspeed))]
+    {
+        emit_latency_metric(&format!("{METRIC_NAME}/p50"), distribution.p50);
+        emit_latency_metric(&format!("{METRIC_NAME}/p95"), distribution.p95);
+        emit_latency_metric(&format!("{METRIC_NAME}/p99"), distribution.p99);
+        emit_latency_metric(&format!("{METRIC_NAME}/max"), distribution.max);
+    }
 }
 
-/// CodSpeed's walltime UI only shows benchmark timings, so publish the tail
-/// latencies as their own benchmarks next to the summed latency benchmark.
+#[cfg(not(codspeed))]
 fn emit_latency_metric(name: &str, value: Duration) {
+    emit_raw_metric(name, value.as_nanos());
+}
+
+#[cfg(not(codspeed))]
+fn emit_raw_metric(name: &str, value: u128) {
     WalltimeBenchmark::collect_raw_walltime_results(
         "criterion",
         name.to_owned(),
         name.to_owned(),
         vec![1],
-        vec![value.as_nanos()],
+        vec![value],
         None,
     );
 }
