@@ -3,6 +3,10 @@ use std::{cell::Cell, rc::Rc};
 
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers};
 
+use crate::compression::{
+    CompressionStream, DecompressionStream, compress_and_enqueue_a_chunk,
+    compress_flush_and_enqueue, decompress_and_enqueue_a_chunk, decompress_flush_and_enqueue,
+};
 use crate::encoding::text_decoder::{
     TextDecoderStream, decode_and_enqueue_a_chunk, flush_and_enqueue,
 };
@@ -175,6 +179,8 @@ pub(crate) enum TransformAlgorithm {
     JavaScript(SourceMethod),
     TextDecoderStream(TextDecoderStream),
     TextEncoderStream(TextEncoderStream),
+    CompressionStream(CompressionStream),
+    DecompressionStream(DecompressionStream),
 }
 
 /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm>
@@ -184,6 +190,8 @@ pub(crate) enum FlushAlgorithm {
     JavaScript(SourceMethod),
     TextDecoderStream(TextDecoderStream),
     TextEncoderStream(TextEncoderStream),
+    CompressionStream(CompressionStream),
+    DecompressionStream(DecompressionStream),
 }
 
 /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-cancelalgorithm>
@@ -946,6 +954,18 @@ fn transform_stream_default_controller_perform_transform(
                 Err(error) => rejected_promise(error, ec)?,
             }
         }
+        Some(TransformAlgorithm::CompressionStream(ref stream)) => {
+            match compress_and_enqueue_a_chunk(stream, chunk, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
+        Some(TransformAlgorithm::DecompressionStream(ref stream)) => {
+            match decompress_and_enqueue_a_chunk(stream, chunk, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
         None => {
             return Err(ec.new_type_error(
                 "TransformStreamDefaultController is missing its transform algorithm",
@@ -1187,6 +1207,18 @@ fn transform_stream_default_sink_close_algorithm(
         }
         Some(FlushAlgorithm::TextEncoderStream(ref encoder)) => {
             match encode_and_flush(encoder, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
+        Some(FlushAlgorithm::CompressionStream(ref stream)) => {
+            match compress_flush_and_enqueue(stream, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
+        Some(FlushAlgorithm::DecompressionStream(ref stream)) => {
+            match decompress_flush_and_enqueue(stream, ec) {
                 Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
                 Err(error) => rejected_promise(error, ec)?,
             }

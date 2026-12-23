@@ -59,6 +59,44 @@ pub(crate) fn convert_js_to_allow_shared_buffer_source(
     Err(ec.new_type_error("argument is not an ArrayBuffer or buffer view"))
 }
 
+/// <https://webidl.spec.whatwg.org/#js-union>
+pub(crate) fn convert_js_to_buffer_source(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<AllowSharedBufferSource, Types> {
+    // Step 3: Let types be the flattened member types of the union type.
+    // Note: BufferSource flattens to ArrayBuffer and the ArrayBufferView member types.
+    if let Some(object) = Types::value_as_object(value) {
+        // Step 6: If V is an Object, V has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is false, then:
+        if let Some(array_buffer) = Types::object_as_array_buffer(&object) {
+            // Step 6.1: If types includes ArrayBuffer, then return the result of converting V to ArrayBuffer.
+            return Ok(AllowSharedBufferSource::ArrayBuffer(array_buffer));
+        }
+        // Step 7: If V is an Object, V, has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is true, then:
+        // Note: BufferSource excludes SharedArrayBuffer, so a SharedArrayBuffer falls through to the TypeError in Step 20.
+        // Step 8: If V is an Object and V has a [[DataView]] internal slot, then:
+        if let Some(data_view) = Types::object_as_data_view(&object) {
+            // Step 8.1: If types includes DataView, then return the result of converting V to DataView.
+            // Note: DataView is not [AllowShared], so a view over a SharedArrayBuffer is rejected.
+            if ec.data_view_buffer(&data_view).is_ok() {
+                return Ok(AllowSharedBufferSource::DataView(data_view));
+            }
+            return Err(ec.new_type_error("shared buffer views are not BufferSource values"));
+        }
+        // Step 9: If V is an Object and V has a [[TypedArrayName]] internal slot, then:
+        if let Some(typed_array) = Types::object_as_typed_array(&object) {
+            // Step 9.1: If types includes a typed array type whose name is the value of V’s [[TypedArrayName]] internal slot, then return the result of converting V to that type.
+            // Note: TypedArray is not [AllowShared], so a view over a SharedArrayBuffer is rejected.
+            if ec.typed_array_buffer(&typed_array).is_ok() {
+                return Ok(AllowSharedBufferSource::TypedArray(typed_array));
+            }
+            return Err(ec.new_type_error("shared buffer views are not BufferSource values"));
+        }
+    }
+    // Step 20: Throw a TypeError.
+    Err(ec.new_type_error("argument is not an ArrayBuffer or buffer view"))
+}
+
 impl AllowSharedBufferSource {
     /// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
     pub(crate) fn get_a_copy_of_the_buffer_source(

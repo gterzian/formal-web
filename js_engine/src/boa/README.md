@@ -37,7 +37,9 @@ full spec algorithm, plus the one generic operation Boa cannot express:
 - `is_array` does not follow a Proxy's `[[ProxyTarget]]`; Boa's public object
   API exposes no target accessor.  The `is_array_sees_through_proxy` test is
   ignored on Boa for this reason (V8 passes).
-- `set_value_in_buffer` with `Float16` throws: the `float16` feature is off.
+- `set_value_in_buffer` with `Float16` throws: Boa's Float16 write path is not
+  implemented; reading `Float16Array` view bytes works with the `float16`
+  feature enabled.
 - `species_constructor` always returns the default constructor.
 - `is_fixed_length_array_buffer` is always true (resizable ArrayBuffers are
   not supported).

@@ -1,3 +1,4 @@
+pub(crate) mod compression;
 pub(crate) mod dom;
 pub(crate) mod encoding;
 pub(crate) mod html;

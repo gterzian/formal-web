@@ -51,6 +51,10 @@ do not restate it here.
   `enforce_range_unsigned_long_long` (`[EnforceRange] unsigned long long`,
   <https://webidl.spec.whatwg.org/#js-to-unsigned-long-long>).  Bindings call
   it; they never re-implement an integer conversion or carry its steps.
+- `enumeration.rs` implements `convert_js_to_enumeration`
+  (<https://webidl.spec.whatwg.org/#js-to-enumeration>), the ToString and
+  membership check for IDL enumeration values; bindings map the returned index
+  to their domain enum.
 - `realm.rs` hosts HTML's direct-JS-call quirks — reads the HTML spec
   performs directly on realm state in place of a Web IDL step (e.g. the
   `window`/`frames`/`self` getters' "relevant realm.[[GlobalEnv]].
@@ -212,14 +216,16 @@ see `content/src/js/bindings/` for concrete examples per interface.
 | Item | Spec algorithm |
 |---|---|
 | `convert_js_to_allow_shared_buffer_source` | [#js-union](https://webidl.spec.whatwg.org/#js-union) — convert to the `AllowSharedBufferSource` typedef union |
+| `convert_js_to_buffer_source` | [#js-union](https://webidl.spec.whatwg.org/#js-union) — convert to the `BufferSource` union, rejecting `SharedArrayBuffer` and views over shared buffers |
 | `AllowSharedBufferSource::get_a_copy_of_the_buffer_source` | [#dfn-get-buffer-source-copy](https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy) — copy bytes from an `ArrayBuffer`, `SharedArrayBuffer`, or buffer view |
 | `convert_js_to_uint8_array` | [#js-buffer-source-types](https://webidl.spec.whatwg.org/#js-buffer-source-types) — convert to an `[AllowShared] Uint8Array` |
 | `create_uint8_array_from_bytes` | [#arraybufferview-create](https://webidl.spec.whatwg.org/#arraybufferview-create) — create a `Uint8Array` from a byte sequence |
 
-`convert_js_to_allow_shared_buffer_source` is the entry point for JS values;
-domain code converts the JS value first and then calls the copy, byte-length,
-or write algorithm on the IDL value.  `get_a_copy_of_the_buffer_source` is
-also re-exported as a free function for the Boa `wasm` bindings.  A
+`convert_js_to_allow_shared_buffer_source` and `convert_js_to_buffer_source`
+are the entry points for JS values; domain code converts the JS value first
+and then calls the copy, byte-length, or write algorithm on the IDL value.
+`get_a_copy_of_the_buffer_source` is also re-exported as a free function for
+the Boa `wasm` bindings.  A
 `SharedArrayBuffer` has no raw byte accessor in `JsTypes`, so its copy reads
 through a `Uint8Array` view.
 

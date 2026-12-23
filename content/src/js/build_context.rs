@@ -118,6 +118,7 @@ fn build_realm_inner(
 fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Result<(), String> {
     #[cfg(not(boa_backend))]
     let document = _document;
+    use crate::compression::{CompressionStream, DecompressionStream};
     use crate::dom::{
         AbortController, AbortSignal, DOMException, Document, Element, Event, EventTarget, Node,
     };
@@ -247,6 +248,8 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(TextEncoder);
     reg!(TextDecoderStream);
     reg!(TextEncoderStream);
+    reg!(CompressionStream);
+    reg!(DecompressionStream);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
@@ -492,6 +495,7 @@ fn setup_worker_realm(
     _name: String,
     _worker_type: crate::html::WorkerType,
 ) -> Result<(), String> {
+    use crate::compression::{CompressionStream, DecompressionStream};
     use crate::dom::{
         AbortController, AbortSignal, DOMException, Document, Element, Event, EventTarget, Node,
     };
@@ -627,6 +631,8 @@ fn setup_worker_realm(
     reg!(TextEncoder);
     reg!(TextDecoderStream);
     reg!(TextEncoderStream);
+    reg!(CompressionStream);
+    reg!(DecompressionStream);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
