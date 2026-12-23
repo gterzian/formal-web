@@ -3,7 +3,7 @@
 
 use js_engine::{Completion, ExecutionContext, IteratorKind, JsTypes, JsTypesWithRealm};
 
-/// <https://webidl.spec.whatwg.org/#es-sequence>
+/// <https://webidl.spec.whatwg.org/#es-to-sequence>
 pub(crate) fn convert_js_to_sequence<T, Ty>(
     value: Ty::JsValue,
     ec: &mut dyn ExecutionContext<Ty>,
@@ -50,19 +50,13 @@ where
             return Ok(values);
         };
         // Step 3.3: Initialize Si to the result of converting next to an IDL value of type T.
-        match convert_item(next, ec) {
-            Ok(value) => values.push(value),
-            Err(error) => {
-                // Note: Close the iterator before propagating a conversion failure.
-                let _ = ec.iterator_close(iterator_record, Err(error.clone()));
-                return Err(error);
-            }
-        }
+        let value = convert_item(next, ec)?;
+        values.push(value);
         // Step 3.4: Set i to i + 1.
     }
 }
 
-/// <https://webidl.spec.whatwg.org/#es-record>
+/// <https://webidl.spec.whatwg.org/#es-to-record>
 pub(crate) fn convert_js_to_record<K, V, Ty>(
     value: Ty::JsValue,
     ec: &mut dyn ExecutionContext<Ty>,

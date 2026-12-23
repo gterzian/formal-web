@@ -1,6 +1,8 @@
 //! <https://url.spec.whatwg.org/#percent-encoded-bytes>
 
-use crate::encoding::Encoding;
+use std::collections::VecDeque;
+
+use crate::encoding::{Encoding, encode_or_fail, get_an_encoder, utf8_encode};
 
 /// <https://url.spec.whatwg.org/#percent-encode-set>
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,9 +134,9 @@ pub(crate) fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
 /// <https://url.spec.whatwg.org/#string-percent-decode>
 pub(crate) fn percent_decode(input: &str) -> Vec<u8> {
     // Step 1: Let bytes be the UTF-8 encoding of input.
-    let bytes = input.as_bytes();
+    let bytes = utf8_encode(input);
     // Step 2: Return the percent-decoding of bytes.
-    percent_decode_bytes(bytes)
+    percent_decode_bytes(&bytes)
 }
 
 /// <https://url.spec.whatwg.org/#string-percent-encode-after-encoding>
@@ -144,9 +146,8 @@ pub(crate) fn percent_encode_after_encoding(
     percent_encode_set: PercentEncodeSet,
 ) -> String {
     // Step 1: Assert: encoding is UTF-8 or percentEncodeSet is special-query percent-encode set or application/x-www-form-urlencoded percent-encode set.
-    // Note: The URL parser defaults to UTF-8, and this build has no legacy document-encoding parameter wired into its callers.
     assert!(
-        std::ptr::eq(encoding, encoding_rs::UTF_8)
+        encoding == encoding_rs::UTF_8
             || matches!(
                 percent_encode_set,
                 PercentEncodeSet::SpecialQuery | PercentEncodeSet::FormUrlencoded
@@ -156,30 +157,45 @@ pub(crate) fn percent_encode_after_encoding(
     // Step 2: Let spaceAsPlus be true if percentEncodeSet is application/x-www-form-urlencoded percent-encode set; otherwise false.
     let space_as_plus = percent_encode_set == PercentEncodeSet::FormUrlencoded;
     // Step 3: Let encoder be the result of getting an encoder from encoding.
+    let mut encoder = get_an_encoder(encoding);
     // Step 4: Let inputQueue be input converted to an I/O queue.
+    let mut input_queue: VecDeque<Option<u32>> =
+        input.chars().map(|scalar| Some(scalar as u32)).collect();
+    input_queue.push_back(None);
     // Step 5: Let output be the empty string.
     let mut output = String::new();
     // Step 6: Let potentialError be 0.
-    // Note: UTF-8 cannot fail, so every scalar value is encoded in one pass.
-    let encoded = encoding.encode(input);
+    let mut potential_error = Some(0);
     // Step 7: While potentialError is non-null:
-    for byte in encoded.0.iter().copied() {
+    while potential_error.is_some() {
+        // Step 7.1: Let encodeOutput be an empty I/O queue.
+        let mut encode_output: Vec<u8> = Vec::new();
+        // Step 7.2: Set potentialError to the result of running encode or fail with inputQueue, encoder, and encodeOutput.
+        potential_error = encode_or_fail(&mut input_queue, &mut encoder, &mut encode_output);
         // Step 7.3: For each byte of encodeOutput converted to a byte sequence:
-        // Step 7.3.1: If spaceAsPlus is true and byte is 0x20 (SP), then append U+002B (+) to output and continue.
-        if space_as_plus && byte == 0x20 {
-            output.push('+');
-            continue;
+        for byte in encode_output {
+            // Step 7.3.1: If spaceAsPlus is true and byte is 0x20 (SP), then append U+002B (+) to output and continue.
+            if space_as_plus && byte == 0x20 {
+                output.push('+');
+                continue;
+            }
+            // Step 7.3.2: Let isomorph be a code point whose value is byte’s value.
+            let isomorph = u32::from(byte);
+            // Step 7.3.3: Assert: percentEncodeSet includes all non-ASCII code points.
+            // Step 7.3.4: If isomorph is not in percentEncodeSet, then append isomorph to output.
+            if !percent_encode_set.includes(isomorph) {
+                output.push(char::from(byte));
+                continue;
+            }
+            // Step 7.3.5: Otherwise, percent-encode byte and append the result to output.
+            output.push_str(&percent_encode(byte));
         }
-        // Step 7.3.2: Let isomorph be a code point whose value is byte’s value.
-        let isomorph = u32::from(byte);
-        // Step 7.3.3: Assert: percentEncodeSet includes all non-ASCII code points.
-        // Step 7.3.4: If isomorph is not in percentEncodeSet, then append isomorph to output.
-        if !percent_encode_set.includes(isomorph) {
-            output.push(char::from(byte));
-            continue;
+        // Step 7.4: If potentialError is non-null, then append "%26%23", followed by the shortest sequence of ASCII digits representing potentialError in base ten, followed by "%3B", to output.
+        if let Some(potential_error) = potential_error {
+            output.push_str("%26%23");
+            output.push_str(&potential_error.to_string());
+            output.push_str("%3B");
         }
-        // Step 7.3.5: Otherwise, percent-encode byte and append the result to output.
-        output.push_str(&percent_encode(byte));
     }
     // Step 8: Return output.
     output

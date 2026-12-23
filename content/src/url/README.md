@@ -18,9 +18,9 @@ host parsing (IPv4, IPv6, IDNA through `idna`), percent-encoding, the
   `%Symbol.iterator%`) come from `webidl::iterable`; every realm that
   registers `URLSearchParams` must call `define_pair_iteration_methods` after
   registration (see `build_context.rs`).
-- IDNA goes through `host::domain_parser`: ASCII domains keep web-compatible
-  relaxed handling, while invalid punycode labels still fail. Keep the
-  forbidden-domain-code-point check after ToASCII.
+- IDNA goes through `host::domain_parser`: ASCII domains are lowercased
+  directly as the spec requires; non-ASCII domains go through ToASCII. Keep
+  the forbidden-domain-code-point check after ToASCII.
 
 ## Known gaps
 
@@ -29,8 +29,7 @@ host parsing (IPv4, IPv6, IDNA through `idna`), percent-encoding, the
 - Blob URL entries are not modeled; a `blob:` URL's origin is computed by
   re-parsing its path URL.
 - The parser's encoding parameter is always UTF-8; legacy document encodings
-  are not wired into URL parsing, and the non-UTF-8 branch of
-  `percent_encode_after_encoding` is not spec-complete.
+  are not wired into URL parsing.
 - Existing HTML code (anchors, location, navigation) still parses URLs through
   the external `url` crate; migrating those call sites to this module is
   remaining work.

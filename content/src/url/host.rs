@@ -2,6 +2,9 @@
 
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 
+use crate::encoding::utf8_decode_without_bom;
+use crate::infra::ascii_lowercase;
+
 use crate::url::percent_encode::{PercentEncodeSet, percent_decode, utf8_percent_encode};
 
 /// <https://url.spec.whatwg.org/#concept-host>
@@ -16,6 +19,7 @@ pub(crate) enum Host {
 
 /// <https://url.spec.whatwg.org/#forbidden-host-code-point>
 pub(crate) fn is_forbidden_host_code_point(code_point: char) -> bool {
+    // A forbidden host code point is U+0000 NULL, U+0009 TAB, U+000A LF, U+000D CR, U+0020 SPACE, U+0023 (#), U+002F (/), U+003A (:), U+003C (<), U+003E (>), U+003F (?), U+0040 (@), U+005B ([), U+005C (\), U+005D (]), U+005E (^), or U+007C (|).
     matches!(
         code_point,
         '\0' | '\t'
@@ -39,6 +43,7 @@ pub(crate) fn is_forbidden_host_code_point(code_point: char) -> bool {
 
 /// <https://url.spec.whatwg.org/#forbidden-domain-code-point>
 pub(crate) fn is_forbidden_domain_code_point(code_point: char) -> bool {
+    // A forbidden domain code point is a forbidden host code point, a C0 control, U+0025 (%), or U+007F DELETE.
     is_forbidden_host_code_point(code_point)
         || code_point <= '\u{001F}'
         || code_point == '%'
@@ -62,9 +67,7 @@ pub(crate) fn host_parser(input: &str, is_opaque: bool) -> Option<Host> {
     assert!(!input.is_empty(), "special host input is never empty");
     // Step 4: If input contains a percent-encoded byte, domain-percent-encoded validation error.
     // Step 5: Let domain be the result of running UTF-8 decode without BOM on the percent-decoding of input.
-    // Note: The spec permits the "UTF-8 decode without BOM or fail" alternative
-    // with an early failure return; a host that is not valid UTF-8 fails here.
-    let domain = String::from_utf8(percent_decode(input)).ok()?;
+    let domain = utf8_decode_without_bom(&percent_decode(input));
     // Step 6: Let asciiDomain be the result of running domain parser with domain and false.
     let ascii_domain = domain_parser(&domain, false)?;
     // Step 7: If asciiDomain is failure, then return failure.
@@ -423,31 +426,7 @@ pub(crate) fn domain_parser(domain: &str, be_strict: bool) -> Option<String> {
     // Step 4: Let result be null.
     // Step 5: If domain is an ASCII string, then set result to domain, lowercased.
     let result = if domain.is_ascii() {
-        if strict_result.is_some() {
-            domain.to_ascii_lowercase()
-        } else {
-            // Note: The relaxed parse rejects an invalid punycode label while
-            // still allowing ASCII characters outside STD3 rules (such as "_").
-            // The idna relaxed CheckHyphens mode skips the decoded-label
-            // "xn--" check, so that label validity check is applied here.
-            let relaxed = domain_parser_to_ascii(domain, false)?;
-            if !relaxed.split('.').all(|label| {
-                if !label.starts_with("xn--") {
-                    return true;
-                }
-                let Some(decoded) = idna::punycode::decode(&label[4..]) else {
-                    return false;
-                };
-                !(decoded.len() >= 4
-                    && decoded[0] == 'x'
-                    && decoded[1] == 'n'
-                    && decoded[2] == '-'
-                    && decoded[3] == '-')
-            }) {
-                return None;
-            }
-            relaxed
-        }
+        ascii_lowercase(domain)
     } else {
         // Step 6: Otherwise:
         // Step 6.1: Set result to the result of running domain parser ToASCII with domain and false.
@@ -466,8 +445,9 @@ pub(crate) fn domain_parser(domain: &str, be_strict: bool) -> Option<String> {
     Some(result)
 }
 
-/// <https://url.spec.whatwg.org/#concept-domain-to-ascii>
+/// <https://url.spec.whatwg.org/#domain-parser-toascii>
 pub(crate) fn domain_parser_to_ascii(domain: &str, be_strict: bool) -> Option<String> {
+    // The domain parser ToASCII algorithm, given domain (a scalar value string) and beStrict (a boolean), returns the result of running Unicode ToASCII with domain_name set to domain, CheckHyphens set to beStrict, CheckBidi set to true, CheckJoiners set to true, UseSTD3ASCIIRules set to beStrict, Transitional_Processing set to false, VerifyDnsLength set to beStrict, and IgnoreInvalidPunycode set to false. [UTS46]
     let (deny_list, hyphens, dns_length) = if be_strict {
         (AsciiDenyList::STD3, Hyphens::Check, DnsLength::Verify)
     } else {

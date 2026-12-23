@@ -6,6 +6,8 @@ use std::rc::Rc;
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 
+use crate::encoding::{get_an_output_encoding, utf8_decode_without_bom, utf8_encode};
+use crate::infra::{code_unit_less_than, sort_in_ascending_order};
 use crate::js::Types;
 use crate::url::percent_encode::{
     PercentEncodeSet, percent_decode_bytes, percent_encode_after_encoding,
@@ -15,7 +17,7 @@ use crate::webidl::{PairIterable, USVString};
 
 type JsObject = <Types as js_engine::JsTypes>::JsObject;
 
-/// <https://url.spec.whatwg.org/#url-class>
+/// Shared URL record and URLSearchParams list state for a URL and its query object.
 #[derive(Debug)]
 pub(crate) struct UrlState {
     /// <https://url.spec.whatwg.org/#concept-url>
@@ -24,7 +26,7 @@ pub(crate) struct UrlState {
     pub(crate) list: Vec<(String, String)>,
 }
 
-/// <https://url.spec.whatwg.org/#dom-urlsearchparams-urlsearchparams>
+/// The URLSearchParams constructor init union type.
 pub(crate) enum UrlSearchParamsInit {
     Sequence(Vec<Vec<USVString>>),
     Record(Vec<(USVString, USVString)>),
@@ -67,7 +69,7 @@ impl UrlSearchParams {
     }
 
     /// <https://url.spec.whatwg.org/#urlsearchparams-initialize>
-    fn initialize(
+    pub(crate) fn initialize(
         &mut self,
         init: UrlSearchParamsInit,
         ec: &mut dyn ExecutionContext<Types>,
@@ -245,8 +247,8 @@ impl UrlSearchParams {
         {
             let mut state = self.state.borrow_mut();
             // Step 1: Set this’s list to the result of sorting in ascending order this’s list, with a being less than b if a’s name is code unit less than b’s name.
-            state.list.sort_by(|(name_a, _), (name_b, _)| {
-                name_a.encode_utf16().cmp(name_b.encode_utf16())
+            state.list = sort_in_ascending_order(&state.list, |(name_a, _), (name_b, _)| {
+                code_unit_less_than(name_a, name_b)
             });
         }
         // Step 2: Update this.
@@ -314,8 +316,8 @@ pub(crate) fn urlencoded_parser(input: &[u8]) -> Vec<(String, String)> {
         let name = replace_plus(name);
         let value = replace_plus(value);
         // Step 3.5: Let nameString and valueString be the result of running UTF-8 decode without BOM on the percent-decoding of name and value, respectively.
-        let name_string = String::from_utf8_lossy(&percent_decode_bytes(&name)).into_owned();
-        let value_string = String::from_utf8_lossy(&percent_decode_bytes(&value)).into_owned();
+        let name_string = utf8_decode_without_bom(&percent_decode_bytes(&name));
+        let value_string = utf8_decode_without_bom(&percent_decode_bytes(&value));
         // Step 3.6: Append (nameString, valueString) to output.
         output.push((name_string, value_string));
     }
@@ -326,13 +328,14 @@ pub(crate) fn urlencoded_parser(input: &[u8]) -> Vec<(String, String)> {
 /// <https://url.spec.whatwg.org/#concept-urlencoded-string-parser>
 pub(crate) fn parse_urlencoded_string(input: &str) -> Vec<(String, String)> {
     // The application/x-www-form-urlencoded string parser, given input (a scalar value string), UTF-8 encodes it and then returns the result of application/x-www-form-urlencoded parsing it.
-    urlencoded_parser(input.as_bytes())
+    let bytes = utf8_encode(input);
+    urlencoded_parser(&bytes)
 }
 
 /// <https://url.spec.whatwg.org/#concept-urlencoded-serializer>
 pub(crate) fn urlencoded_serializer(tuples: &[(String, String)]) -> String {
     // Step 1: Set encoding to the result of getting an output encoding from encoding.
-    let encoding = encoding_rs::UTF_8;
+    let encoding = get_an_output_encoding(encoding_rs::UTF_8);
     // Step 2: Let output be the empty string.
     let mut output = String::new();
     // Step 3: For each tuple of tuples:

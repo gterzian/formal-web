@@ -1,7 +1,11 @@
 //! <https://url.spec.whatwg.org/#urls>
 
+use ipc_messages::origin::Origin;
+
+use crate::infra::{ascii_case_insensitive_match, ascii_lowercase};
 use crate::url::host::{Host, host_serializer};
 use crate::url::parser::basic_url_parser;
+use crate::url::percent_encode::{PercentEncodeSet, utf8_percent_encode};
 
 /// <https://url.spec.whatwg.org/#concept-url-path>
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,17 +78,32 @@ impl UrlRecord {
 
     /// <https://url.spec.whatwg.org/#include-credentials>
     pub(crate) fn includes_credentials(&self) -> bool {
+        // A URL includes credentials if its username or password is not the empty string.
         !self.username.is_empty() || !self.password.is_empty()
     }
 
     /// <https://url.spec.whatwg.org/#url-opaque-path>
     pub(crate) fn has_opaque_path(&self) -> bool {
+        // A URL has an opaque path if its path is a URL path segment.
         matches!(self.path, UrlPath::Opaque(_))
     }
 
     /// <https://url.spec.whatwg.org/#cannot-have-a-username-password-port>
     pub(crate) fn cannot_have_a_username_password_port(&self) -> bool {
+        // A URL cannot have a username/password/port if its host is null or the empty string, or its scheme is "file".
         self.host.is_none() || matches!(self.host, Some(Host::Empty)) || self.scheme == "file"
+    }
+
+    /// <https://url.spec.whatwg.org/#set-the-username>
+    pub(crate) fn set_the_username(&mut self, username: &str) {
+        // Step 1: Set url’s username to the result of running UTF-8 percent-encode on the given username using the userinfo percent-encode set.
+        self.username = utf8_percent_encode(username, PercentEncodeSet::Userinfo);
+    }
+
+    /// <https://url.spec.whatwg.org/#set-the-password>
+    pub(crate) fn set_the_password(&mut self, password: &str) {
+        // Step 1: Set url’s password to the result of running UTF-8 percent-encode on the given password using the userinfo percent-encode set.
+        self.password = utf8_percent_encode(password, PercentEncodeSet::Userinfo);
     }
 
     /// <https://url.spec.whatwg.org/#shorten-a-urls-path>
@@ -129,12 +148,14 @@ impl UrlRecord {
     }
 
     /// <https://url.spec.whatwg.org/#concept-url-serializer>
-    pub(crate) fn serializer(&self) -> String {
+    pub(crate) fn serializer(&self, exclude_scheme: bool, exclude_fragment: bool) -> String {
         // Step 1: Let output be the empty string.
         let mut output = String::new();
         // Step 2: If exclude scheme is false, then append url’s scheme, followed by U+003A (:), to output.
-        output.push_str(&self.scheme);
-        output.push(':');
+        if !exclude_scheme {
+            output.push_str(&self.scheme);
+            output.push(':');
+        }
         // Step 3: If url’s host is non-null:
         if let Some(host) = &self.host {
             // Step 3.1: Append "//" to output.
@@ -176,7 +197,7 @@ impl UrlRecord {
             output.push_str(query);
         }
         // Step 7: If exclude fragment is false and url’s fragment is non-null, then append U+0023 (#), followed by url’s fragment, to output.
-        if let Some(fragment) = &self.fragment {
+        if !exclude_fragment && let Some(fragment) = &self.fragment {
             output.push('#');
             output.push_str(fragment);
         }
@@ -185,51 +206,66 @@ impl UrlRecord {
     }
 
     /// <https://url.spec.whatwg.org/#concept-url-origin>
-    pub(crate) fn origin_serialized(&self) -> String {
-        // Note: This returns the serialization of url's origin; HTML's tuple
-        // origin serialization is scheme://host[:port], and opaque origins
-        // serialize as "null".
+    pub(crate) fn origin(&self) -> Origin {
+        // Switching on url’s scheme:
         match self.scheme.as_str() {
             "blob" => {
+                // If url’s blob URL entry is non-null, then return url’s blob URL entry’s environment’s origin.
+                // Note: Blob URL entries are not modeled (see content/src/url/README.md).
+                // Let pathURL be the result of parsing the result of URL path serializing url.
                 let path = self.path_serializer();
                 let Some(path_url) = basic_url_parser(&path, None, None, None, None) else {
-                    return String::from("null");
+                    // If pathURL is failure, then return a new opaque origin.
+                    return Origin::opaque();
                 };
+                // If pathURL’s scheme is "http", "https", or "file", then return pathURL’s origin.
                 if matches!(path_url.scheme.as_str(), "http" | "https" | "file") {
-                    return path_url.origin_serialized();
+                    return path_url.origin();
                 }
-                String::from("null")
+                // Return a new opaque origin.
+                Origin::opaque()
             }
             "ftp" | "http" | "https" | "ws" | "wss" => {
-                let mut output = format!("{}://", self.scheme);
-                if let Some(host) = &self.host {
-                    output.push_str(&host_serializer(host));
+                // Return the tuple origin (url’s scheme, url’s host, url’s port, null).
+                let host = self
+                    .host
+                    .as_ref()
+                    .map(host_serializer)
+                    .expect("a special URL has a host");
+                Origin::Tuple {
+                    scheme: self.scheme.clone(),
+                    host,
+                    port: self.port,
                 }
-                if let Some(port) = self.port {
-                    output.push(':');
-                    output.push_str(&port.to_string());
-                }
-                output
             }
-            "file" => String::from("null"),
-            _ => String::from("null"),
+            "file" => {
+                // Unfortunate as it is, this is left as an exercise to the reader. When in doubt, return a new opaque origin.
+                Origin::opaque()
+            }
+            _ => {
+                // Return a new opaque origin.
+                Origin::opaque()
+            }
         }
     }
 }
 
 /// <https://url.spec.whatwg.org/#single-dot-path-segment>
 pub(crate) fn is_single_dot_path_segment(segment: &str) -> bool {
-    segment == "." || segment.eq_ignore_ascii_case("%2e")
+    // A single-dot URL path segment is a URL path segment that is "." or an ASCII case-insensitive match for "%2e".
+    segment == "." || ascii_case_insensitive_match(segment, "%2e")
 }
 
 /// <https://url.spec.whatwg.org/#double-dot-path-segment>
 pub(crate) fn is_double_dot_path_segment(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
+    // A double-dot URL path segment is a URL path segment that is ".." or an ASCII case-insensitive match for ".%2e", "%2e.", or "%2e%2e".
+    let lower = ascii_lowercase(segment);
     lower == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e"
 }
 
 /// <https://url.spec.whatwg.org/#windows-drive-letter>
 pub(crate) fn is_windows_drive_letter(value: &str) -> bool {
+    // A Windows drive letter is two code points, of which the first is an ASCII alpha and the second is either U+003A (:) or U+007C (|).
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -242,6 +278,7 @@ pub(crate) fn is_windows_drive_letter(value: &str) -> bool {
 
 /// <https://url.spec.whatwg.org/#normalized-windows-drive-letter>
 pub(crate) fn is_normalized_windows_drive_letter(value: &str) -> bool {
+    // A normalized Windows drive letter is a Windows drive letter of which the second code point is U+003A (:).
     let mut chars = value.chars();
     matches!(
         (chars.next(), chars.next(), chars.next()),
@@ -261,38 +298,4 @@ pub(crate) fn starts_with_windows_drive_letter(input: &[char]) -> bool {
     }
     // Step 3: its length is 2 or its third code point is U+002F (/), U+005C (\), U+003F (?), or U+0023 (#).
     input.len() == 2 || matches!(input[2], '/' | '\\' | '?' | '#')
-}
-
-/// <https://url.spec.whatwg.org/#url-code-points>
-pub(crate) fn is_url_code_point(code_point: char) -> bool {
-    if code_point.is_ascii_alphanumeric() {
-        return true;
-    }
-    if matches!(
-        code_point,
-        '!' | '$'
-            | '&'
-            | '\''
-            | '('
-            | ')'
-            | '*'
-            | '+'
-            | ','
-            | '-'
-            | '.'
-            | '/'
-            | ':'
-            | ';'
-            | '='
-            | '?'
-            | '@'
-            | '_'
-            | '~'
-    ) {
-        return true;
-    }
-    let value = code_point as u32;
-    (0x00A0..=0x10FFFD).contains(&value)
-        && !(0x00D800..=0x00DFFF).contains(&value)
-        && (value & 0x00FFFE) != 0x00FFFE
 }

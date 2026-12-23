@@ -91,7 +91,7 @@ fn create_iterator_result_object(
     Ok(object)
 }
 
-/// <https://webidl.spec.whatwg.org/#js-iterable>
+/// <https://webidl.spec.whatwg.org/#define-the-iteration-methods>
 pub(crate) fn define_pair_iteration_methods<I>(
     ec: &mut dyn ExecutionContext<Types>,
     target_proto: &JsValue,
@@ -102,6 +102,11 @@ where
     let target_obj = Types::value_as_object(target_proto)
         .ok_or_else(|| ec.new_type_error("interface prototype is not an object"))?;
 
+    // Step 1: If definition has an indexed property getter, then:
+    // Note: Only pair-iterator definitions are passed to this function; they
+    // have no indexed property getter.
+    // Step 2: Otherwise, if definition has a pair iterator, then:
+    // Step 2.1: Define the %Symbol.iterator% and entries methods:
     // Create the iterator prototype object for the interface.
     let intrinsics = ec.realm_intrinsics(&ec.current_realm());
     let iterator_prototype = ec.create_plain_object(Some(&intrinsics.iterator_prototype));
@@ -109,12 +114,18 @@ where
     let class_string_key = ec.property_key_from_well_known_symbol("toStringTag");
     let class_string_js = ec.js_string_from_str(&class_string);
     let class_string_value = ec.value_from_string(class_string_js);
-    define_data_property(
-        ec,
+    let class_string_descriptor = PropertyDescriptor::<Types> {
+        value: Some(class_string_value),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(true),
+        get: None,
+        set: None,
+    };
+    ec.define_property_or_throw(
         iterator_prototype.clone(),
         class_string_key,
-        class_string_value,
-        false,
+        class_string_descriptor,
     )?;
     let next_fn = ec.create_builtin_fn_static(
         pair_iterator_next_method,
@@ -127,7 +138,7 @@ where
     define_data_property(ec, iterator_prototype.clone(), next_key, next_value, true)?;
     set_iterator_prototype::<Types, I>(ec, iterator_prototype);
 
-    // Step 2.1: Define the %Symbol.iterator% and entries methods.
+    // Step 2.1.2: Let F be CreateBuiltinFunction(steps, 0, "entries", « », realm).
     let entries_fn = ec.create_builtin_fn_static(
         entries_method::<I>,
         0,
@@ -135,6 +146,7 @@ where
         false,
     );
     let entries_value = Types::value_from_object(Types::object_from_function(entries_fn));
+    // Step 2.1.3: Perform DefineMethodProperty(target, %Symbol.iterator%, F, false).
     let iterator_key = ec.property_key_from_well_known_symbol("iterator");
     define_data_property(
         ec,
@@ -143,17 +155,19 @@ where
         entries_value.clone(),
         false,
     )?;
+    // Step 2.1.4: Perform ! CreateDataPropertyOrThrow(target, "entries", F).
     let entries_key = ec.property_key_from_str("entries");
     define_data_property(ec, target_obj.clone(), entries_key, entries_value, true)?;
-
     // Step 2.2: Define the keys method.
+    // Step 2.2.2: Let F be CreateBuiltinFunction(steps, 0, "keys", « », realm).
     let keys_fn =
         ec.create_builtin_fn_static(keys_method::<I>, 0, ec.property_key_from_str("keys"), false);
     let keys_value = Types::value_from_object(Types::object_from_function(keys_fn));
+    // Step 2.2.3: Perform ! CreateDataPropertyOrThrow(target, "keys", F).
     let keys_key = ec.property_key_from_str("keys");
     define_data_property(ec, target_obj.clone(), keys_key, keys_value, true)?;
-
     // Step 2.3: Define the values method.
+    // Step 2.3.2: Let F be CreateBuiltinFunction(steps, 0, "values", « », realm).
     let values_fn = ec.create_builtin_fn_static(
         values_method::<I>,
         0,
@@ -161,10 +175,11 @@ where
         false,
     );
     let values_value = Types::value_from_object(Types::object_from_function(values_fn));
+    // Step 2.3.3: Perform ! CreateDataPropertyOrThrow(target, "values", F).
     let values_key = ec.property_key_from_str("values");
     define_data_property(ec, target_obj.clone(), values_key, values_value, true)?;
-
     // Step 2.4: Define the forEach method.
+    // Step 2.4.2: Let F be CreateBuiltinFunction(steps, 1, "forEach", « », realm).
     let for_each_fn = ec.create_builtin_fn_static(
         for_each_method::<I>,
         1,
@@ -172,6 +187,7 @@ where
         false,
     );
     let for_each_value = Types::value_from_object(Types::object_from_function(for_each_fn));
+    // Step 2.4.3: Perform ! CreateDataPropertyOrThrow(target, "forEach", F).
     let for_each_key = ec.property_key_from_str("forEach");
     define_data_property(ec, target_obj, for_each_key, for_each_value, true)?;
     Ok(())
@@ -188,6 +204,7 @@ where
     // Step 2.1.1.1: Let jsValue be ? ToObject(this value).
     let js_value = ec.to_object(this.clone())?;
     // Step 2.1.1.2: If jsValue is a platform object, then perform a security check, passing jsValue, "%Symbol.iterator%", and "method".
+    // Note: Steps 2.1.1.1–2.1.1.4 here, and the corresponding steps 2.2.1.1–2.2.1.4 and 2.3.1.1–2.3.1.4 for keys and values, share this implementation.
     // Step 2.1.1.3: If jsValue does not implement definition, then throw a TypeError.
     let implements = ec
         .with_object_any(&js_value)

@@ -1,6 +1,6 @@
 //! <https://url.spec.whatwg.org/#parsing>
 
-use crate::encoding::Encoding;
+use crate::encoding::{Encoding, get_an_output_encoding};
 use crate::url::host::{Host, host_parser};
 use crate::url::percent_encode::{
     PercentEncodeSet, percent_encode_after_encoding, utf8_percent_encode_char,
@@ -8,7 +8,7 @@ use crate::url::percent_encode::{
 use crate::url::url_record::{
     UrlPath, UrlRecord, default_port, is_double_dot_path_segment,
     is_normalized_windows_drive_letter, is_single_dot_path_segment, is_special_scheme,
-    is_url_code_point, is_windows_drive_letter, starts_with_windows_drive_letter,
+    is_windows_drive_letter, starts_with_windows_drive_letter,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,8 @@ pub(crate) fn basic_url_parser(
     run_basic_url_parser(&cleaned, base, encoding, url, state_override).ok()
 }
 
+/// Runs steps 4–10 of <https://url.spec.whatwg.org/#concept-basic-url-parser>
+/// with the prepared input, url record, and optional state override.
 fn run_basic_url_parser(
     input: &str,
     base: Option<&UrlRecord>,
@@ -76,7 +78,7 @@ fn run_basic_url_parser(
     // Step 4: Let state be state override if given, or scheme start state otherwise.
     let mut state = state_override.unwrap_or(State::SchemeStart);
     // Step 5: Set encoding to the result of getting an output encoding from encoding.
-    let mut encoding = encoding.unwrap_or(encoding_rs::UTF_8).output_encoding();
+    let mut encoding = get_an_output_encoding(encoding.unwrap_or(encoding_rs::UTF_8));
     // Step 6: Let buffer be the empty string.
     let mut buffer = String::new();
     // Step 7: Let atSignSeen, insideBrackets, and passwordTokenSeen be false.
@@ -679,7 +681,7 @@ fn run_basic_url_parser(
                     // Step 9.53: Otherwise, run these steps:
                     // Step 9.53.1: If c is not a URL code point and not U+0025 (%), invalid-URL-unit validation error.
                     // Step 9.53.2: If c is U+0025 (%) and remaining does not start with two ASCII hex digits, invalid-URL-unit validation error.
-                    let _ = is_url_code_point(c);
+                    // Note: Validation error reporting is not modeled.
                     // Step 9.53.3: UTF-8 percent-encode c using the path percent-encode set and append the result to buffer.
                     buffer.push_str(&utf8_percent_encode_char(c, PercentEncodeSet::Path));
                 }
@@ -709,7 +711,7 @@ fn run_basic_url_parser(
                     // Step 9.57: Otherwise, if c is not the EOF code point:
                     // Step 9.57.1: If c is not a URL code point and not U+0025 (%), invalid-URL-unit validation error.
                     // Step 9.57.2: If c is U+0025 (%) and remaining does not start with two ASCII hex digits, invalid-URL-unit validation error.
-                    let _ = is_url_code_point(c);
+                    // Note: Validation error reporting is not modeled.
                     // Step 9.57.3: UTF-8 percent-encode c using the C0 control percent-encode set and append the result to url’s path.
                     if let UrlPath::Opaque(path) = &mut url.path {
                         path.push_str(&utf8_percent_encode_char(c, PercentEncodeSet::C0Control));
@@ -759,7 +761,7 @@ fn run_basic_url_parser(
                 if let Some(c) = c {
                     // Step 9.61.1: If c is not a URL code point and not U+0025 (%), invalid-URL-unit validation error.
                     // Step 9.61.2: If c is U+0025 (%) and remaining does not start with two ASCII hex digits, invalid-URL-unit validation error.
-                    let _ = is_url_code_point(c);
+                    // Note: Validation error reporting is not modeled.
                     // Step 9.61.3: UTF-8 percent-encode c using the fragment percent-encode set and append the result to url’s fragment.
                     let encoded = utf8_percent_encode_char(c, PercentEncodeSet::Fragment);
                     url.fragment
@@ -778,7 +780,9 @@ fn run_basic_url_parser(
     Ok(url)
 }
 
-/// <https://url.spec.whatwg.org/#concept-basic-url-parser>
+/// Runs steps 4–10 of <https://url.spec.whatwg.org/#concept-basic-url-parser>
+/// with the state override, mutating url in place and returning whether
+/// parsing succeeded.
 pub(crate) fn basic_url_parser_in_place(
     input: &str,
     base: Option<&UrlRecord>,
@@ -806,41 +810,6 @@ pub(crate) fn basic_url_parser_in_place(
             false
         }
     }
-}
-
-/// <https://url.spec.whatwg.org/#scheme-start-state>
-pub(crate) fn scheme_start_state() -> State {
-    State::SchemeStart
-}
-
-/// <https://url.spec.whatwg.org/#host-state>
-pub(crate) fn host_state() -> State {
-    State::Host
-}
-
-/// <https://url.spec.whatwg.org/#hostname-state>
-pub(crate) fn hostname_state() -> State {
-    State::Hostname
-}
-
-/// <https://url.spec.whatwg.org/#port-state>
-pub(crate) fn port_state() -> State {
-    State::Port
-}
-
-/// <https://url.spec.whatwg.org/#path-start-state>
-pub(crate) fn path_start_state() -> State {
-    State::PathStart
-}
-
-/// <https://url.spec.whatwg.org/#query-state>
-pub(crate) fn query_state() -> State {
-    State::Query
-}
-
-/// <https://url.spec.whatwg.org/#fragment-state>
-pub(crate) fn fragment_state() -> State {
-    State::Fragment
 }
 
 /// <https://url.spec.whatwg.org/#api-url-parser>

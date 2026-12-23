@@ -137,7 +137,7 @@ pub(crate) fn convert_dictionary_to_js<T: JsTypes + JsTypesWithRealm>(
     Ok(object)
 }
 
-/// <https://webidl.spec.whatwg.org/#js-union>
+/// <https://webidl.spec.whatwg.org/#es-to-union>
 ///
 /// Convert a JavaScript value to the URLSearchParams constructor's
 /// `(sequence<sequence<USVString>> or record<USVString, USVString> or USVString)`
@@ -146,9 +146,41 @@ pub(crate) fn convert_js_to_url_search_params_init(
     value: &<Types as JsTypes>::JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<UrlSearchParamsInit, Types> {
+    // Step 1: If the union type includes undefined and V is undefined, then return the unique undefined value.
+    // Step 2: If the union type includes a nullable type and V is null or undefined, then return the IDL value null.
+    // Step 3: Let types be the flattened member types of the union type.
+    // Step 4: If V is null or undefined, then:
+    // Step 4.1: If types includes a dictionary type, then return the result of converting V to that dictionary type.
+    // Note: This union includes neither undefined, a nullable type, nor a dictionary type.
+    // Step 5: If V is a platform object, then:
+    // Step 5.1: If types includes an interface type that V implements, then return the IDL value that is a reference to the object V.
+    // Step 5.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Step 6: If V is an Object, V has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is false, then:
+    // Step 6.1: If types includes ArrayBuffer, then return the result of converting V to ArrayBuffer.
+    // Step 6.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Step 7: If V is an Object, V, has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is true, then:
+    // Step 7.1: If types includes SharedArrayBuffer, then return the result of converting V to SharedArrayBuffer.
+    // Step 7.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Step 8: If V is an Object and V has a [[DataView]] internal slot, then:
+    // Step 8.1: If types includes DataView, then return the result of converting V to DataView.
+    // Step 8.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Step 9: If V is an Object and V has a [[TypedArrayName]] internal slot, then:
+    // Step 9.1: If types includes a typed array type whose name is the value of V’s [[TypedArrayName]] internal slot, then return the result of converting V to that type.
+    // Step 9.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Step 10: If IsCallable(V) is true, then:
+    // Step 10.1: If types includes a callback function type, then return the result of converting V to that callback function type.
+    // Step 10.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no interface, object, buffer source, typed array, or callback types, so Steps 5–10 do not return.
     let is_object = Types::value_as_object(value).is_some();
     // Step 11: If V is an Object, then:
     if is_object {
+        // Step 11.1: If types includes an async sequence type, then:
+        // Step 11.1.1: If types does not include a string type or V does not have a [[StringData]] internal slot, then
+        // Step 11.1.1.1: Let asyncMethod be ? GetMethod(V, %Symbol.asyncIterator%).
+        // Step 11.1.1.2: If asyncMethod is not undefined, return an IDL async sequence value with object set to V, method set to asyncMethod, and type set to "async".
+        // Step 11.1.1.3: Let syncMethod be ? GetMethod(V, %Symbol.iterator%).
+        // Step 11.1.1.4: If syncMethod is not undefined, return an IDL async sequence value with object set to V, method set to syncMethod, and type set to "sync".
+        // Note: This union has no async sequence type.
         // Step 11.2: If types includes a sequence type, then
         // Step 11.2.1: Let method be ? GetMethod(V, %Symbol.iterator%).
         let iterator_key = ec.property_key_from_well_known_symbol("iterator");
@@ -161,6 +193,11 @@ pub(crate) fn convert_js_to_url_search_params_init(
                 })?;
             return Ok(UrlSearchParamsInit::Sequence(sequences));
         }
+        // Step 11.3: If types includes a frozen array type, then
+        // Step 11.3.1: Let method be ? GetMethod(V, %Symbol.iterator%).
+        // Step 11.3.2: If method is not undefined, return the result of creating a frozen array of that type from V and method.
+        // Step 11.4: If types includes a dictionary type, then return the result of converting V to that dictionary type.
+        // Note: This union has no frozen array type or dictionary type.
         // Step 11.5: If types includes a record type, then return the result of converting V to that record type.
         let pairs = convert_js_to_record(
             value.clone(),
@@ -169,10 +206,26 @@ pub(crate) fn convert_js_to_url_search_params_init(
             |member, ec| convert_js_to_usv_string(member, ec),
         )?;
         return Ok(UrlSearchParamsInit::Record(pairs));
+        // Step 11.6: If types includes a callback interface type, then return the result of converting V to that callback interface type.
+        // Step 11.7: If types includes object, then return the IDL value that is a reference to the object V.
+        // Note: This union has no callback interface type or object type.
     }
+    // Step 12: If V is a Boolean, then:
+    // Step 12.1: If types includes boolean, then return the result of converting V to boolean.
+    // Step 13: If V is a Number, then:
+    // Step 13.1: If types includes a numeric type, then return the result of converting V to that numeric type.
+    // Step 14: If V is a BigInt, then:
+    // Step 14.1: If types includes bigint, then return the result of converting V to bigint
+    // Note: This union includes no boolean, numeric, or bigint type.
     // Step 15: If types includes a string type, then return the result of converting V to that type.
     Ok(UrlSearchParamsInit::String(convert_js_to_usv_string(
         value.clone(),
         ec,
     )?))
+    // Step 16: If types includes a numeric type and bigint, then return the result of converting V to either that numeric type or bigint.
+    // Step 17: If types includes a numeric type, then return the result of converting V to that numeric type.
+    // Step 18: If types includes boolean, then return the result of converting V to boolean.
+    // Step 19: If types includes bigint, then return the result of converting V to bigint.
+    // Step 20: Throw a TypeError.
+    // Note: Step 15 always returns for this union type, so Steps 16–20 are unreachable.
 }

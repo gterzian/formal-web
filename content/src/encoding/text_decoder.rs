@@ -4,13 +4,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use encoding_rs::{Decoder, DecoderResult};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::encoding::encoders_and_decoders::{
-    ErrorMode, Handler, HandlerOutcome, HandlerResult, ProcessResult, process_an_item,
+    DecoderHandler, ErrorMode, ProcessResult, process_an_item,
 };
 use crate::encoding::encodings::{Encoding, encoding_name_lowercased, get_an_encoding};
 use crate::js::Types;
@@ -34,120 +33,6 @@ pub(crate) struct TextDecoderOptions {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TextDecodeOptions {
     pub(crate) stream: bool,
-}
-
-/// <https://encoding.spec.whatwg.org/#decoder>
-struct DecoderHandler {
-    decoder: Decoder,
-    error_mode: ErrorMode,
-    finished: bool,
-}
-
-impl DecoderHandler {
-    fn new(encoding: Encoding, error_mode: ErrorMode) -> Self {
-        Self {
-            decoder: encoding.new_decoder_without_bom_handling(),
-            error_mode,
-            finished: false,
-        }
-    }
-}
-
-impl Handler for DecoderHandler {
-    type Output = u16;
-
-    const IS_ENCODER: bool = false;
-
-    fn handle(&mut self, item: Option<u32>) -> HandlerOutcome<u16> {
-        if self.finished {
-            return HandlerOutcome {
-                result: HandlerResult::Finished,
-                restore_item: false,
-            };
-        }
-        let input_length = usize::from(item.is_some());
-        let buffer_length = self
-            .decoder
-            .max_utf16_buffer_length(input_length)
-            .unwrap_or(64)
-            .max(32);
-        let mut buffer = vec![0u16; buffer_length];
-        let (result, read, written) = match item {
-            Some(value) => {
-                assert!(
-                    value <= u32::from(u8::MAX),
-                    "decoder handler item is a byte"
-                );
-                let byte = value as u8;
-                self.decoder
-                    .decode_to_utf16_without_replacement(&[byte], &mut buffer, false)
-            }
-            None => {
-                let (result, read, written) =
-                    self.decoder
-                        .decode_to_utf16_without_replacement(&[], &mut buffer, true);
-                // No bytes were in the input slice.
-                assert_eq!(read, 0, "the end-of-queue call reads no input bytes");
-                (result, read, written)
-            }
-        };
-        let items = buffer[..written].to_vec();
-        match result {
-            DecoderResult::InputEmpty => {
-                if item.is_none() {
-                    self.finished = true;
-                    if items.is_empty() {
-                        HandlerOutcome {
-                            result: HandlerResult::Finished,
-                            restore_item: false,
-                        }
-                    } else {
-                        HandlerOutcome {
-                            result: HandlerResult::Items(items),
-                            restore_item: false,
-                        }
-                    }
-                } else if items.is_empty() {
-                    HandlerOutcome {
-                        result: HandlerResult::Continue,
-                        restore_item: false,
-                    }
-                } else {
-                    HandlerOutcome {
-                        result: HandlerResult::Items(items),
-                        restore_item: false,
-                    }
-                }
-            }
-            DecoderResult::Malformed(_, _) => {
-                let restore_item = read == 0 && item.is_some();
-                // Note: encoding_rs can report output items together with a
-                // malformed sequence in one call. Replacement mode appends
-                // U+FFFD here so the combined result is one item list; fatal
-                // mode returns the error.
-                if !items.is_empty() && self.error_mode == ErrorMode::Replacement {
-                    let mut items = items;
-                    items.push(0xFFFD);
-                    HandlerOutcome {
-                        result: HandlerResult::Items(items),
-                        restore_item,
-                    }
-                } else {
-                    HandlerOutcome {
-                        result: HandlerResult::Error,
-                        restore_item,
-                    }
-                }
-            }
-            DecoderResult::OutputFull => {
-                panic!("UTF-16 output buffer sized by max_utf16_buffer_length is too small")
-            }
-        }
-    }
-
-    fn replacement_item() -> u16 {
-        0xFFFD
-    }
 }
 
 /// <https://encoding.spec.whatwg.org/#interface-mixin-textdecodercommon>
@@ -347,12 +232,12 @@ impl TextDecoder {
                 process_an_item(item, decoder, &mut input_queue, &mut output, error_mode)
             };
             // Step 5.4: If result is finished, then return the result of running serialize I/O queue with this and output.
-            if result == ProcessResult::Finished {
+            if matches!(result, ProcessResult::Finished) {
                 let serialized = self.common.serialize_io_queue(output);
                 return Ok(DOMString::new(serialized));
             }
             // Step 5.5: If result is error:
-            if result == ProcessResult::Error {
+            if matches!(result, ProcessResult::Error(_)) {
                 // Step 5.5.1: Set this’s do not flush to false.
                 self.do_not_flush.set(false);
                 if options.stream {
@@ -538,7 +423,7 @@ pub(crate) fn decode_and_enqueue_a_chunk(
             )
         };
         // Step 4.4: If result is error, then throw a TypeError.
-        if result == ProcessResult::Error {
+        if matches!(result, ProcessResult::Error(_)) {
             return Err(ec.new_type_error("The encoded data was not valid."));
         }
     }
@@ -574,7 +459,7 @@ pub(crate) fn flush_and_enqueue(
             )
         };
         // Step 2.3: If result is finished:
-        if result == ProcessResult::Finished {
+        if matches!(result, ProcessResult::Finished) {
             // Step 2.3.1: Let outputChunk be the result of running serialize I/O queue with decoder and output.
             let output_units = decoder.common().serialize_io_queue(output);
             // Step 2.3.2: If outputChunk is not the empty string, then enqueue outputChunk in decoder’s transform.
@@ -588,7 +473,7 @@ pub(crate) fn flush_and_enqueue(
             return Ok(());
         }
         // Step 2.4: Otherwise, if result is error, throw a TypeError.
-        if result == ProcessResult::Error {
+        if matches!(result, ProcessResult::Error(_)) {
             return Err(ec.new_type_error("The encoded data was not valid."));
         }
     }

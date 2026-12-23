@@ -9,13 +9,11 @@ use js_engine::{Completion, ExecutionContext};
 
 use crate::js::Types;
 use crate::url::host::host_serializer;
-use crate::url::parser::{
-    api_url_parser, basic_url_parser, basic_url_parser_in_place, fragment_state, host_state,
-    hostname_state, path_start_state, port_state, query_state, scheme_start_state,
-};
-use crate::url::percent_encode::{PercentEncodeSet, utf8_percent_encode};
+use crate::url::parser::{State, api_url_parser, basic_url_parser, basic_url_parser_in_place};
 use crate::url::url_record::{UrlPath, UrlRecord};
-use crate::url::url_search_params::{UrlSearchParams, UrlState, parse_urlencoded_string};
+use crate::url::url_search_params::{
+    UrlSearchParams, UrlSearchParamsInit, UrlState, parse_urlencoded_string,
+};
 use crate::webidl::USVString;
 use crate::webidl::bindings::create_interface_instance;
 
@@ -60,10 +58,9 @@ impl Url {
         // Step 1: Let query be urlRecord’s query, if that is non-null; otherwise the empty string.
         let query = url_record.query.clone().unwrap_or_default();
         // Step 2: Set url’s URL to urlRecord.
-        let list = parse_urlencoded_string(&query);
         let state = Rc::new(RefCell::new(UrlState {
             record: Some(url_record),
-            list,
+            list: Vec::new(),
         }));
         // Step 3: Set url’s query object to a new URLSearchParams object.
         let params = UrlSearchParams {
@@ -71,15 +68,15 @@ impl Url {
             state: Rc::clone(&state),
         };
         let params_object = create_interface_instance::<Types, UrlSearchParams>(params, ec)?;
-        let params = ec
+        let mut params = ec
             .with_object_any(&params_object)
             .and_then(|data| data.downcast_ref::<UrlSearchParams>().cloned())
             .ok_or_else(|| ec.new_type_error("URLSearchParams object has no platform data"))?;
         // Step 4: Initialize url’s query object with query.
-        // Note: The query object shares `state` with this URL, whose list was
-        // initialized from query above; its URL object link is the shared
-        // record.
+        params.initialize(UrlSearchParamsInit::String(USVString::from_str(&query)), ec)?;
         // Step 5: Set url’s query object’s URL object to url.
+        // Note: The query object shares `state` with this URL; `state.record`
+        // is the URL object link that update writes to.
         let query_object = gc_cell_new(Some(params), ec);
         Ok(Self {
             reflector: None,
@@ -130,13 +127,13 @@ impl Url {
     /// <https://url.spec.whatwg.org/#dom-url-href>
     pub(crate) fn href(&self) -> String {
         // The href getter steps and the toJSON() method steps are to return the serialization of this’s URL.
-        self.with_record(UrlRecord::serializer)
+        self.with_record(|record| record.serializer(false, false))
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-tojson>
     pub(crate) fn to_json(&self) -> String {
         // The href getter steps and the toJSON() method steps are to return the serialization of this’s URL.
-        self.with_record(UrlRecord::serializer)
+        self.with_record(|record| record.serializer(false, false))
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-href>
@@ -171,7 +168,7 @@ impl Url {
     /// <https://url.spec.whatwg.org/#dom-url-origin>
     pub(crate) fn origin(&self) -> String {
         // The origin getter steps are to return the serialization of this’s URL’s origin.
-        self.with_record(UrlRecord::origin_serialized)
+        self.with_record(|record| record.origin().serialization())
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-protocol>
@@ -187,7 +184,7 @@ impl Url {
         input.push(':');
         let mut state = self.state.borrow_mut();
         let record = state.record.as_mut().expect("a URL always has a record");
-        let _ = basic_url_parser_in_place(&input, None, None, record, scheme_start_state());
+        basic_url_parser_in_place(&input, None, None, record, State::SchemeStart);
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-username>
@@ -205,7 +202,7 @@ impl Url {
         if record.cannot_have_a_username_password_port() {
             return;
         }
-        record.username = utf8_percent_encode(&value.to_rust_string(), PercentEncodeSet::Userinfo);
+        record.set_the_username(&value.to_rust_string());
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-password>
@@ -223,7 +220,7 @@ impl Url {
         if record.cannot_have_a_username_password_port() {
             return;
         }
-        record.password = utf8_percent_encode(&value.to_rust_string(), PercentEncodeSet::Userinfo);
+        record.set_the_password(&value.to_rust_string());
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-host>
@@ -253,8 +250,7 @@ impl Url {
             return;
         }
         // Step 2: Basic URL parse the given value with this’s URL as url and host state as state override.
-        let _ =
-            basic_url_parser_in_place(&value.to_rust_string(), None, None, record, host_state());
+        basic_url_parser_in_place(&value.to_rust_string(), None, None, record, State::Host);
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-hostname>
@@ -279,13 +275,7 @@ impl Url {
             return;
         }
         // Step 2: Basic URL parse the given value with this’s URL as url and hostname state as state override.
-        let _ = basic_url_parser_in_place(
-            &value.to_rust_string(),
-            None,
-            None,
-            record,
-            hostname_state(),
-        );
+        basic_url_parser_in_place(&value.to_rust_string(), None, None, record, State::Hostname);
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-port>
@@ -312,7 +302,7 @@ impl Url {
             return;
         }
         // Step 3: Otherwise, basic URL parse the given value with this’s URL as url and port state as state override.
-        let _ = basic_url_parser_in_place(&value, None, None, record, port_state());
+        basic_url_parser_in_place(&value, None, None, record, State::Port);
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-pathname>
@@ -332,12 +322,12 @@ impl Url {
         // Step 2: Empty this’s URL’s path.
         record.path = UrlPath::List(Vec::new());
         // Step 3: Basic URL parse the given value with this’s URL as url and path start state as state override.
-        let _ = basic_url_parser_in_place(
+        basic_url_parser_in_place(
             &value.to_rust_string(),
             None,
             None,
             record,
-            path_start_state(),
+            State::PathStart,
         );
     }
 
@@ -370,7 +360,7 @@ impl Url {
         // Step 4: Set url’s query to the empty string.
         record.query = Some(String::new());
         // Step 5: Basic URL parse input with url as url and query state as state override.
-        let _ = basic_url_parser_in_place(input, None, None, record, query_state());
+        basic_url_parser_in_place(input, None, None, record, State::Query);
         // Step 6: Set this’s query object’s list to the result of parsing url’s query.
         let query = record.query.clone().unwrap_or_default();
         state.list = parse_urlencoded_string(&query);
@@ -414,6 +404,6 @@ impl Url {
         // Step 3: Set this’s URL’s fragment to the empty string.
         record.fragment = Some(String::new());
         // Step 4: Basic URL parse input with this’s URL as url and fragment state as state override.
-        let _ = basic_url_parser_in_place(input, None, None, record, fragment_state());
+        basic_url_parser_in_place(input, None, None, record, State::Fragment);
     }
 }

@@ -40,7 +40,9 @@ fn required_usv_string(
     index: usize,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<USVString, Types> {
-    let value = undefined_value(args, index, ec);
+    let Some(value) = args.get(index).cloned() else {
+        return Err(ec.new_type_error("missing required argument"));
+    };
     convert_js_to_usv_string(value, ec)
 }
 
