@@ -204,6 +204,10 @@ impl DeflateCompressor {
                 .map_err(|_| ())?;
             let consumed_now = (self.compressor.total_in() - before_in) as usize;
             consumed += consumed_now;
+            assert!(
+                consumed <= input.len(),
+                "the compressor consumed no more than its input"
+            );
             let produced = (self.compressor.total_out() - before_out) as usize;
             match status {
                 Status::StreamEnd => {
@@ -294,6 +298,10 @@ impl FlateDecompressor {
             };
             let consumed_now = (self.inflate.total_in() - before_in) as usize;
             consumed += consumed_now;
+            assert!(
+                consumed <= input.len(),
+                "the decompressor consumed no more than its input"
+            );
             let produced = (self.inflate.total_out() - before_out) as usize;
             bytes.extend_from_slice(&buffer[..produced]);
             match status {
@@ -423,6 +431,10 @@ impl GzipHeaderParser {
     fn feed(&mut self, byte: u8) -> Result<(), ()> {
         match &mut self.state {
             GzipHeaderState::Fixed => {
+                assert!(
+                    self.fixed_length < self.fixed.len(),
+                    "gzip fixed header parser index is in bounds"
+                );
                 self.fixed[self.fixed_length] = byte;
                 self.fixed_length += 1;
                 if self.fixed_length < self.fixed.len() {
@@ -447,6 +459,10 @@ impl GzipHeaderParser {
                 if let Some(crc) = self.crc.as_mut() {
                     crc.update(&[byte]);
                 }
+                assert!(
+                    *length < buffer.len(),
+                    "gzip extra length parser index is in bounds"
+                );
                 buffer[*length] = byte;
                 *length += 1;
                 if *length == 2 {
@@ -465,6 +481,10 @@ impl GzipHeaderParser {
                 if let Some(crc) = self.crc.as_mut() {
                     crc.update(&[byte]);
                 }
+                assert!(
+                    *remaining > 0,
+                    "gzip extra field parser has bytes remaining"
+                );
                 *remaining -= 1;
                 if *remaining == 0 {
                     self.advance_after_extra();
@@ -490,10 +510,18 @@ impl GzipHeaderParser {
                 Ok(())
             }
             GzipHeaderState::HeaderCrc { buffer, length } => {
+                assert!(
+                    *length < buffer.len(),
+                    "gzip header CRC parser index is in bounds"
+                );
                 buffer[*length] = byte;
                 *length += 1;
                 if *length == 2 {
                     let stored = u16::from_le_bytes(*buffer);
+                    assert!(
+                        self.crc.is_some(),
+                        "gzip header CRC parser carries a running CRC when FHCRC is set"
+                    );
                     let computed = self
                         .crc
                         .as_ref()
@@ -638,6 +666,10 @@ impl GzipDecompressor {
                 };
                 let consumed = (self.inflate.total_in() - before_in) as usize;
                 index += consumed;
+                assert!(
+                    index <= input.len(),
+                    "the gzip decompressor consumed no more than its input"
+                );
                 let produced = (self.inflate.total_out() - before_out) as usize;
                 if produced > 0 {
                     let decoded = &buffer[..produced];
@@ -676,6 +708,10 @@ impl GzipDecompressor {
             }
         }
         while self.trailer_length < self.trailer.len() && index < input.len() {
+            assert!(
+                self.trailer_length < self.trailer.len(),
+                "gzip trailer parser index is in bounds"
+            );
             self.trailer[self.trailer_length] = input[index];
             self.trailer_length += 1;
             index += 1;
@@ -808,6 +844,7 @@ impl BrotliCompressor {
                                 _: &mut StandardAlloc| {};
         if finish {
             loop {
+                let had_more_output = self.state.has_more_output();
                 let mut output_buffer = [0u8; BUFFER_SIZE];
                 let mut available_in = 0usize;
                 let mut input_offset = 0usize;
@@ -832,7 +869,7 @@ impl BrotliCompressor {
                     self.finished = true;
                     break;
                 }
-                if output_offset == 0 && !self.state.has_more_output() {
+                if output_offset == 0 && (had_more_output || !self.state.has_more_output()) {
                     return Err(());
                 }
             }
@@ -840,6 +877,8 @@ impl BrotliCompressor {
             let mut available_in = input.len();
             let mut input_offset = 0usize;
             while available_in != 0 {
+                let before_available_in = available_in;
+                let before_input_offset = input_offset;
                 let mut output_buffer = [0u8; BUFFER_SIZE];
                 let mut available_out = output_buffer.len();
                 let mut output_offset = 0usize;
@@ -858,6 +897,12 @@ impl BrotliCompressor {
                     return Err(());
                 }
                 output.extend_from_slice(&output_buffer[..output_offset]);
+                if available_in == before_available_in
+                    && input_offset == before_input_offset
+                    && output_offset == 0
+                {
+                    return Err(());
+                }
             }
         }
         Ok(output)
@@ -936,7 +981,17 @@ impl BrotliDecompressor {
                         ended: false,
                     };
                 }
-                BrotliResult::NeedsMoreOutput => continue,
+                BrotliResult::NeedsMoreOutput => {
+                    if output_offset == 0 {
+                        return DecompressionOutcome {
+                            bytes: Vec::new(),
+                            failed: true,
+                            trailing: false,
+                            ended: false,
+                        };
+                    }
+                    continue;
+                }
                 BrotliResult::NeedsMoreInput => {
                     return DecompressionOutcome {
                         bytes,
@@ -994,7 +1049,17 @@ impl BrotliDecompressor {
                         ended: false,
                     };
                 }
-                BrotliResult::NeedsMoreOutput => continue,
+                BrotliResult::NeedsMoreOutput => {
+                    if output_offset == 0 {
+                        return DecompressionOutcome {
+                            bytes,
+                            failed: true,
+                            trailing: false,
+                            ended: false,
+                        };
+                    }
+                    continue;
+                }
                 BrotliResult::NeedsMoreInput => {
                     return DecompressionOutcome {
                         bytes,
@@ -1004,6 +1069,155 @@ impl BrotliDecompressor {
                     };
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Crc;
+
+    use super::{
+        CompressionContext, CompressionFormat, DecompressionContext, GZIP_FLAG_FCOMMENT,
+        GZIP_FLAG_FEXTRA, GZIP_FLAG_FHCRC, GZIP_FLAG_FNAME, GZIP_FLAG_RESERVED, GZIP_HEADER,
+    };
+
+    fn compress_payload(format: CompressionFormat, payload: &[u8]) -> Vec<u8> {
+        let mut context = CompressionContext::new(format);
+        let mut compressed = context
+            .compress(payload, false)
+            .expect("test compression produces the payload chunk");
+        compressed.extend(
+            context
+                .compress(&[], true)
+                .expect("test compression finishes"),
+        );
+        compressed
+    }
+
+    fn gzip_with_header_flags(
+        payload: &[u8],
+        flags: u8,
+        extra: &[u8],
+        name: &[u8],
+        comment: &[u8],
+    ) -> Vec<u8> {
+        let compressed = compress_payload(CompressionFormat::Gzip, payload);
+        let body = &compressed[GZIP_HEADER.len()..];
+        let mut header = GZIP_HEADER.to_vec();
+        header[3] = flags;
+        if flags & GZIP_FLAG_FEXTRA != 0 {
+            header.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            header.extend_from_slice(extra);
+        }
+        if flags & GZIP_FLAG_FNAME != 0 {
+            header.extend_from_slice(name);
+            header.push(0);
+        }
+        if flags & GZIP_FLAG_FCOMMENT != 0 {
+            header.extend_from_slice(comment);
+            header.push(0);
+        }
+        if flags & GZIP_FLAG_FHCRC != 0 {
+            let mut crc = Crc::new();
+            crc.update(&header);
+            header.extend_from_slice(&(crc.sum() as u16).to_le_bytes());
+        }
+        header.extend_from_slice(body);
+        header
+    }
+
+    fn decompress_chunks(format: CompressionFormat, chunks: &[&[u8]]) -> (Vec<u8>, bool, bool) {
+        let mut context = DecompressionContext::new(format);
+        let mut bytes = Vec::new();
+        let mut failed = false;
+        for chunk in chunks {
+            let outcome = context.decompress(chunk);
+            bytes.extend(outcome.bytes);
+            failed |= outcome.failed;
+        }
+        let outcome = context.finish();
+        bytes.extend(outcome.bytes);
+        failed |= outcome.failed;
+        (bytes, failed, outcome.ended)
+    }
+
+    #[test]
+    fn gzip_optional_header_fields_parse_across_chunks() {
+        let payload = b"the quick brown fox jumps over the lazy dog";
+        let flags = 1 | GZIP_FLAG_FHCRC | GZIP_FLAG_FEXTRA | GZIP_FLAG_FNAME | GZIP_FLAG_FCOMMENT;
+        let stream = gzip_with_header_flags(payload, flags, b"extra", b"name", b"comment");
+        for chunk_size in [1usize, 3, stream.len()] {
+            let chunks: Vec<&[u8]> = stream.chunks(chunk_size).collect();
+            let (decoded, failed, ended) = decompress_chunks(CompressionFormat::Gzip, &chunks);
+            assert!(!failed, "valid gzip header fields must decode");
+            assert!(ended, "valid gzip stream must reach the end");
+            assert_eq!(decoded, payload);
+        }
+    }
+
+    #[test]
+    fn gzip_rejects_bad_header_crc_and_reserved_flags() {
+        let payload = b"header validation";
+        let mut bad_crc = gzip_with_header_flags(payload, GZIP_FLAG_FHCRC, b"", b"", b"");
+        let crc_offset = GZIP_HEADER.len();
+        bad_crc[crc_offset] ^= 0xff;
+        let (_, failed, ended) = decompress_chunks(CompressionFormat::Gzip, &[&bad_crc]);
+        assert!(failed || !ended, "a bad gzip header CRC must fail");
+
+        let mut reserved = gzip_with_header_flags(payload, 0, b"", b"", b"");
+        reserved[3] = GZIP_FLAG_RESERVED;
+        let (_, failed, ended) = decompress_chunks(CompressionFormat::Gzip, &[&reserved]);
+        assert!(failed || !ended, "reserved gzip header flags must fail");
+    }
+
+    #[test]
+    fn gzip_truncated_inputs_never_panic_or_complete() {
+        let stream = gzip_with_header_flags(
+            b"truncated",
+            GZIP_FLAG_FEXTRA | GZIP_FLAG_FNAME | GZIP_FLAG_FHCRC,
+            b"a-long-extra-field",
+            b"filename",
+            b"",
+        );
+        for length in 0..stream.len() {
+            let (_, failed, ended) =
+                decompress_chunks(CompressionFormat::Gzip, &[&stream[..length]]);
+            assert!(
+                failed || !ended,
+                "a truncated gzip stream must not complete"
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_header_with_huge_extra_length_is_rejected_without_panic() {
+        let mut input = gzip_with_header_flags(b"x", GZIP_FLAG_FEXTRA, b"", b"", b"");
+        input.truncate(14);
+        input[10] = 0xff;
+        input[11] = 0xff;
+        let (_, failed, ended) = decompress_chunks(CompressionFormat::Gzip, &[&input]);
+        assert!(
+            failed || !ended,
+            "a truncated extra field must not complete"
+        );
+    }
+
+    #[test]
+    fn all_formats_decompress_byte_by_byte() {
+        let payload = b"streaming compression across single-byte chunks";
+        for format in [
+            CompressionFormat::Brotli,
+            CompressionFormat::Deflate,
+            CompressionFormat::DeflateRaw,
+            CompressionFormat::Gzip,
+        ] {
+            let compressed = compress_payload(format, payload);
+            let chunks: Vec<&[u8]> = compressed.chunks(1).collect();
+            let (decoded, failed, ended) = decompress_chunks(format, &chunks);
+            assert!(!failed, "{format:?} single-byte chunks must decode");
+            assert!(ended, "{format:?} single-byte chunks must complete");
+            assert_eq!(decoded, payload, "{format:?} output must match");
         }
     }
 }

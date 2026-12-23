@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>CompressionStream and DecompressionStream reject non-BufferSource input</title>
+<link rel="help" href="https://compression.spec.whatwg.org/#compress-and-enqueue-a-chunk">
+<link rel="help" href="https://compression.spec.whatwg.org/#decompress-and-enqueue-a-chunk">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+'use strict';
+
+const formats = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
+const badChunks = [
+  { name: 'undefined', value: undefined },
+  { name: 'null', value: null },
+  { name: 'numeric', value: 3.14 },
+  { name: 'object', value: {} },
+  { name: 'array', value: [65] },
+  { name: 'SharedArrayBuffer', value: new SharedArrayBuffer(8) },
+  { name: 'shared Uint8Array', value: new Uint8Array(new SharedArrayBuffer(8)) },
+  { name: 'shared DataView', value: new DataView(new SharedArrayBuffer(8)) },
+];
+
+for (const [interfaceName, createStream] of [
+  ['CompressionStream', (format) => new CompressionStream(format)],
+  ['DecompressionStream', (format) => new DecompressionStream(format)],
+]) {
+  for (const format of formats) {
+    for (const chunk of badChunks) {
+      promise_test(async (t) => {
+        const stream = createStream(format);
+        const writer = stream.writable.getWriter();
+        const reader = stream.readable.getReader();
+        const writePromise = writer.write(chunk.value);
+        const readPromise = reader.read();
+        await promise_rejects_js(t, TypeError, writePromise, 'write should reject');
+        await promise_rejects_js(t, TypeError, readPromise, 'read should reject');
+      }, `${interfaceName} rejects ${chunk.name} for ${format}`);
+    }
+  }
+}
+</script>

@@ -25,10 +25,11 @@ patterns.
 ## Tests
 
 WPT is this crate's test surface, run end to end by the embedder (see
-`tests/wpt_runner/README.md`).  Put every behavior test in WPT — a test file
-under `tests/wpt/` selected in `tests/wpt/include.ini` — and add no test
-module to `content/src` other than `generic_js_test.rs`, which validates the
-`js_engine` API itself.
+`tests/wpt_runner/README.md`).  Put every Web-exposed behavior test in WPT —
+a test file under `tests/wpt/` selected in `tests/wpt/include.ini` — and add
+no test module to `content/src` other than `generic_js_test.rs`, which
+validates the `js_engine` API itself, and the codec framing tests in
+`content/src/compression/formats.rs`.
 
 ## GcCell borrow discipline
 
@@ -368,4 +369,5 @@ demo page's "Animate sources".
 - `content/src/js` holds the content crate's JS integration layer: type aliases pointing to the concrete `js_engine` backend, generic platform-object resolution and downcast helpers, and JavaScript dispatch glue. The `js_engine` trait itself lives in the top-level `js_engine/` crate (see its `README.md`).
 - `content/src/webidl` holds shared Web IDL callback and promise algorithms (implements Web IDL §3 JavaScript binding).
 - `content/src/streams` holds native Streams [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object) and Streams Standard algorithms.
+- `content/src/compression` holds the Compression Standard codecs and `CompressionStream`/`DecompressionStream` algorithms.
 - `content/src/infra` holds shared Infra Standard helpers.
