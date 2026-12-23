@@ -1086,6 +1086,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "html5ever",
+ "idna",
  "ipc",
  "ipc_messages",
  "js_engine",

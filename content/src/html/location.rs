@@ -2,7 +2,7 @@ use ipc::IpcSender;
 use ipc_messages::content::UserNavigationInvolvement;
 use ipc_messages::content::{Event as ContentEvent, NavigableId};
 use log::error;
-use url::{Host, Url};
+use url_crate::{Host, Url};
 
 use js_engine::gc_struct;
 

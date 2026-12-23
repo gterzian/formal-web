@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
-use url::Url;
+use url_crate::Url;
 
 use crate::html::HTMLElement;
 use crate::html::images_processing_model::{self, ImageElement};

@@ -239,6 +239,12 @@ fn with_platform_reflector_slot_mut<R>(
     if let Some(record) = data.downcast_mut::<IdbRecord>() {
         return Some(f(&mut record.reflector));
     }
+    if let Some(url) = data.downcast_mut::<crate::url::Url>() {
+        return Some(f(&mut url.reflector));
+    }
+    if let Some(params) = data.downcast_mut::<crate::url::UrlSearchParams>() {
+        return Some(f(&mut params.reflector));
+    }
     if let Some(cursor) = data.downcast_mut::<IdbCursor>() {
         return Some(f(&mut cursor.reflector));
     }

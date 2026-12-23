@@ -454,10 +454,10 @@ pub struct GlobalScope {
     #[ignore_trace]
     paint_dirty: Rc<RefCell<Option<Rc<PaintDirty>>>>,
 
-    /// <https://html.spec.whatwg.org/#concept-document-creation-url>
+    /// <https://html.spec.whatwg.org/#concept-environment-creation-url>
     /// The creation URL of this window's Document.
     #[ignore_trace]
-    creation_url: Rc<RefCell<Option<url::Url>>>,
+    creation_url: Rc<RefCell<Option<url_crate::Url>>>,
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
     /// The structured origin of this global's environment settings object.
@@ -585,7 +585,7 @@ impl GlobalScope {
         document: Rc<RefCell<BaseDocument>>,
         document_object: JsObject,
         document_id: DocumentId,
-        creation_url: url::Url,
+        creation_url: url_crate::Url,
         origin: Origin,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
@@ -2004,11 +2004,11 @@ impl GlobalScope {
         }
     }
 
-    pub(crate) fn set_creation_url(&self, url: url::Url) {
+    pub(crate) fn set_creation_url(&self, url: url_crate::Url) {
         self.creation_url.borrow_mut().replace(url);
     }
 
-    pub(crate) fn creation_url(&self) -> Option<url::Url> {
+    pub(crate) fn creation_url(&self) -> Option<url_crate::Url> {
         self.creation_url.borrow().clone()
     }
 

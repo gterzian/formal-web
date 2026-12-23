@@ -1,7 +1,7 @@
 use ipc::IpcSender;
 use ipc_messages::content::{Event as ContentEvent, NavigableId};
 use js_engine::JsTypes;
-use url::Url;
+use url_crate::Url;
 
 use crate::html::GlobalScope;
 use crate::js::{Engine, Types};

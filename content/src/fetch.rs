@@ -20,7 +20,7 @@ use ipc_messages::content::{
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
 use log::error;
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url_crate::Url;
 use uuid::Uuid;
 
 use crate::{LocalContentStateRef, PendingNetworkHandler};
@@ -350,6 +350,8 @@ fn data_url_processor(data_url: &Url) -> Result<(String, Vec<u8>), String> {
     // Step 1: Assert: dataURL’s scheme is "data".
     assert_eq!(data_url.scheme(), "data");
     // Step 2: Let input be the result of running the URL serializer on dataURL with exclude fragment set to true.
+    let mut input_url = data_url.clone();
+    input_url.set_fragment(None);
     // Step 3: Remove the leading "data:" from input.
     // Step 4: Let position point at the start of input.
     // Step 5: Let mimeType be the result of collecting a sequence of code points that are not equal to U+002C (,), given position.
@@ -369,8 +371,8 @@ fn data_url_processor(data_url: &Url) -> Result<(String, Vec<u8>), String> {
     // Step 13: Let mimeTypeRecord be the result of parsing mimeType.
     // Step 14: If mimeTypeRecord is failure, then set mimeTypeRecord to text/plain;charset=US-ASCII.
     // Step 15: Return a new data: URL struct whose MIME type is mimeTypeRecord and body is body.
-    // Note: Steps 2-15 are implemented by the `data_url` crate.
-    let data_url = DataUrl::process(data_url.as_str())
+    // Note: Steps 3-15 are implemented by the `data_url` crate on the fragment-excluded serialization.
+    let data_url = DataUrl::process(input_url.as_str())
         .map_err(|error| format!("invalid data URL: {error}"))?;
     let mime_type = data_url.mime_type().to_string();
     let (body, _fragment) = data_url

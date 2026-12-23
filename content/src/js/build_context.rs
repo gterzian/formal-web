@@ -144,9 +144,10 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         WritableStreamDefaultWriter,
     };
     use crate::ui_events::{MouseEvent, UIEvent};
+    use crate::url::{Url, UrlSearchParams};
     use crate::webidl::bindings::{
-        get_registry_prototype, initialize_registry, register_interface_spec,
-        wire_registry_constructor_prototype, wire_registry_prototype,
+        get_registry_constructor, get_registry_prototype, initialize_registry,
+        register_interface_spec, wire_registry_constructor_prototype, wire_registry_prototype,
     };
     use js_engine::ExecutionContext as _;
 
@@ -250,6 +251,8 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(TextEncoderStream);
     reg!(CompressionStream);
     reg!(DecompressionStream);
+    reg!(UrlSearchParams);
+    reg!(Url);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
@@ -330,6 +333,42 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         {
             error!("failed to wire DOMException to Error.prototype: {error:?}");
         }
+    }
+
+    if let Some(params_proto) = get_registry_prototype::<crate::js::Types, UrlSearchParams>(engine)
+    {
+        let params_proto_value =
+            <crate::js::Types as js_engine::JsTypes>::value_from_object(params_proto);
+        crate::webidl::define_pair_iteration_methods::<UrlSearchParams>(
+            engine,
+            &params_proto_value,
+        )
+        .map_err(|error| {
+            format!(
+                "failed to define URLSearchParams iteration methods: {:?}",
+                error
+            )
+        })?;
+    }
+
+    if let Some(url_constructor) = get_registry_constructor::<crate::js::Types, Url>(engine) {
+        let alias_desc = js_engine::records::PropertyDescriptor::<crate::js::Types> {
+            value: Some(<crate::js::Types as js_engine::JsTypes>::value_from_object(
+                url_constructor,
+            )),
+            writable: Some(true),
+            enumerable: Some(false),
+            configurable: Some(true),
+            get: None,
+            set: None,
+        };
+        engine
+            .define_property_or_throw(
+                engine.global_object(),
+                engine.property_key_from_str("webkitURL"),
+                alias_desc,
+            )
+            .map_err(|error| format!("failed to install webkitURL alias: {:?}", error))?;
     }
 
     // Step 7: Set the global object's prototype to Window.prototype so
@@ -519,6 +558,7 @@ fn setup_worker_realm(
         TransformStreamDefaultController, WritableStream, WritableStreamDefaultController,
         WritableStreamDefaultWriter,
     };
+    use crate::url::{Url, UrlSearchParams};
     use crate::webidl::bindings::{
         get_registry_prototype, initialize_registry, register_interface_spec,
         wire_registry_constructor_prototype, wire_registry_prototype,
@@ -633,6 +673,8 @@ fn setup_worker_realm(
     reg!(TextEncoderStream);
     reg!(CompressionStream);
     reg!(DecompressionStream);
+    reg!(UrlSearchParams);
+    reg!(Url);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
@@ -695,6 +737,22 @@ fn setup_worker_realm(
         {
             error!("failed to wire DOMException to Error.prototype: {error:?}");
         }
+    }
+
+    if let Some(params_proto) = get_registry_prototype::<crate::js::Types, UrlSearchParams>(engine)
+    {
+        let params_proto_value =
+            <crate::js::Types as js_engine::JsTypes>::value_from_object(params_proto);
+        crate::webidl::define_pair_iteration_methods::<UrlSearchParams>(
+            engine,
+            &params_proto_value,
+        )
+        .map_err(|error| {
+            format!(
+                "failed to define URLSearchParams iteration methods: {:?}",
+                error
+            )
+        })?;
     }
 
     // Step 7: Set the global object's prototype to

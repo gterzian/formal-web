@@ -1,6 +1,12 @@
 use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesWithRealm};
 
 use crate::dom::AbortSignal;
+use crate::js::Types;
+use crate::url::UrlSearchParamsInit;
+use crate::webidl::{
+    convert_js_to_record, convert_js_to_sequence, convert_js_to_usv_string,
+    create_sequence_from_iterable,
+};
 
 /// <https://webidl.spec.whatwg.org/#js-dictionary>
 pub(crate) enum DictionaryAccess<T: JsTypes> {
@@ -62,8 +68,8 @@ pub(crate) fn convert_boolean_or_add_event_listener_options<T: JsTypes + JsTypes
         return Ok(crate::dom::BooleanOrAddEventListenerOptions::Boolean(b));
     }
 
-    // Step 4.1: If V is null or undefined and types includes dictionary, convert.
-    // Step 11.4: If V is an Object and types includes dictionary, convert.
+    // Step 4.1: If types includes a dictionary type, then return the result of converting V to that dictionary type.
+    // Step 11.4: If types includes a dictionary type, then return the result of converting V to that dictionary type.
     let access = convert_js_to_dictionary::<T>(value, ec)?;
 
     let mut dict = crate::dom::AddEventListenerOptions::default();
@@ -129,4 +135,44 @@ pub(crate) fn convert_dictionary_to_js<T: JsTypes + JsTypesWithRealm>(
     }
     // Step 4: Return O.
     Ok(object)
+}
+
+/// <https://webidl.spec.whatwg.org/#js-union>
+///
+/// Convert a JavaScript value to the URLSearchParams constructor's
+/// `(sequence<sequence<USVString>> or record<USVString, USVString> or USVString)`
+/// union type.
+pub(crate) fn convert_js_to_url_search_params_init(
+    value: &<Types as JsTypes>::JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<UrlSearchParamsInit, Types> {
+    let is_object = Types::value_as_object(value).is_some();
+    // Step 11: If V is an Object, then:
+    if is_object {
+        // Step 11.2: If types includes a sequence type, then
+        // Step 11.2.1: Let method be ? GetMethod(V, %Symbol.iterator%).
+        let iterator_key = ec.property_key_from_well_known_symbol("iterator");
+        let method = ec.get_method(value.clone(), iterator_key)?;
+        // Step 11.2.2: If method is not undefined, return the result of creating a sequence of that type from V and method.
+        if let Some(method) = method {
+            let sequences =
+                create_sequence_from_iterable(value.clone(), method, ec, |inner, ec| {
+                    convert_js_to_sequence(inner, ec, |item, ec| convert_js_to_usv_string(item, ec))
+                })?;
+            return Ok(UrlSearchParamsInit::Sequence(sequences));
+        }
+        // Step 11.5: If types includes a record type, then return the result of converting V to that record type.
+        let pairs = convert_js_to_record(
+            value.clone(),
+            ec,
+            |key, ec| convert_js_to_usv_string(key, ec),
+            |member, ec| convert_js_to_usv_string(member, ec),
+        )?;
+        return Ok(UrlSearchParamsInit::Record(pairs));
+    }
+    // Step 15: If types includes a string type, then return the result of converting V to that type.
+    Ok(UrlSearchParamsInit::String(convert_js_to_usv_string(
+        value.clone(),
+        ec,
+    )?))
 }

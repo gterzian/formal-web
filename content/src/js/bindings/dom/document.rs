@@ -452,7 +452,7 @@ pub(crate) fn install_document_property(
 // is an artifact of Rust's ownership model (the spec has no such concept).
 pub(crate) fn create_document_platform_object(
     blitz_document: Rc<RefCell<blitz_dom::BaseDocument>>,
-    creation_url: url::Url,
+    creation_url: url_crate::Url,
     ec: &mut dyn ExecutionContext<crate::js::Types>,
 ) -> Completion<
     (

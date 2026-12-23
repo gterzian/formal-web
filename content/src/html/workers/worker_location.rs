@@ -1,5 +1,5 @@
 use js_engine::gc_struct;
-use url::Url;
+use url_crate::Url;
 
 /// <https://html.spec.whatwg.org/#workerlocation>
 #[gc_struct]

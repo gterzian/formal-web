@@ -93,6 +93,7 @@ pub struct RealmIntrinsics<T: JsTypes> {
     pub object_prototype: T::JsObject,
     pub function_prototype: T::JsObject,
     pub async_iterator_prototype: T::JsObject,
+    pub iterator_prototype: T::JsObject,
 }
 
 /// <https://html.spec.whatwg.org/#hostloadimportedmodule>

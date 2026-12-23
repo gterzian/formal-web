@@ -1612,6 +1612,12 @@ impl ExecutionContext<BoaTypes> for BoaContext {
             object_prototype: constructors.object().prototype(),
             function_prototype: constructors.function().prototype(),
             async_iterator_prototype: intrinsics.objects().iterator_prototypes().async_iterator(),
+            iterator_prototype: intrinsics
+                .objects()
+                .iterator_prototypes()
+                .array()
+                .prototype()
+                .unwrap_or_else(|| constructors.object().prototype()),
         }
     }
 

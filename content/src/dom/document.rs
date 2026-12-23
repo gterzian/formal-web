@@ -3,7 +3,7 @@ use std::{cell::Cell, cell::RefCell, rc::Rc};
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
 use html5ever::{LocalName, QualName, ns};
-use url::Url;
+use url_crate::Url;
 
 use super::{Element, Node};
 use crate::infra::strip_and_collapse_ascii_whitespace;

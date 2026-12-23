@@ -13,6 +13,7 @@ pub(crate) struct InterfaceEntry<T: JsTypes> {
     pub(crate) constructor: T::JsObject,
     /// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
     pub(crate) unforgeables: Option<T::JsObject>,
+    pub(crate) iterator_prototype: Option<T::JsObject>,
 }
 
 /// Registry of Web IDL interfaces.
@@ -43,6 +44,7 @@ impl<T: JsTypes> InterfaceRegistry<T> {
                 prototype,
                 constructor,
                 unforgeables: None,
+                iterator_prototype: None,
             },
         );
     }
@@ -64,6 +66,18 @@ impl<T: JsTypes> InterfaceRegistry<T> {
     pub(crate) fn set_unforgeables<U: 'static>(&mut self, unforgeables: T::JsObject) {
         if let Some(entry) = self.map.get_mut(&TypeId::of::<U>()) {
             entry.unforgeables = Some(unforgeables);
+        }
+    }
+
+    pub(crate) fn get_iterator_prototype<U: 'static>(&self) -> Option<&T::JsObject> {
+        self.map
+            .get(&TypeId::of::<U>())
+            .and_then(|e| e.iterator_prototype.as_ref())
+    }
+
+    pub(crate) fn set_iterator_prototype<U: 'static>(&mut self, prototype: T::JsObject) {
+        if let Some(entry) = self.map.get_mut(&TypeId::of::<U>()) {
+            entry.iterator_prototype = Some(prototype);
         }
     }
 }
@@ -208,4 +222,37 @@ where
     I: 'static,
 {
     get_prototype_from_host_defined::<Ty, I>(ec)
+}
+
+/// Store the default iterator prototype object for an interface with a pair iterator.
+pub(crate) fn set_iterator_prototype<Ty, I>(
+    ec: &mut dyn ExecutionContext<Ty>,
+    prototype: Ty::JsObject,
+) where
+    Ty: JsTypes + JsTypesWithRealm,
+    I: WebIdlInterface<Ty> + 'static,
+{
+    with_registry_mut::<Ty, _>(ec, |registry| {
+        registry.set_iterator_prototype::<I>(prototype);
+    });
+}
+
+/// Get the default iterator prototype object for an interface with a pair iterator.
+pub(crate) fn get_iterator_prototype<Ty, I>(ec: &dyn ExecutionContext<Ty>) -> Option<Ty::JsObject>
+where
+    Ty: JsTypes + JsTypesWithRealm,
+    I: 'static,
+{
+    with_registry_ref::<Ty, _>(ec, |registry| {
+        registry.get_iterator_prototype::<I>().cloned()
+    })
+}
+
+/// Get an interface constructor from the registry.
+pub(crate) fn get_registry_constructor<Ty, I>(ec: &dyn ExecutionContext<Ty>) -> Option<Ty::JsObject>
+where
+    Ty: JsTypes + JsTypesWithRealm,
+    I: 'static,
+{
+    with_registry_ref::<Ty, _>(ec, |registry| registry.get_constructor::<I>().cloned())
 }
