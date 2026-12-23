@@ -158,6 +158,11 @@ fn run_server(listener: TcpListener, state: Arc<WebDriverState>, stop: Arc<Atomi
 }
 
 fn handle_connection(mut stream: TcpStream, state: &WebDriverState) -> Result<(), String> {
+    // Accepted sockets inherit the non-blocking listener flag on macOS, which
+    // turns a large response body's write_all into a WouldBlock error.
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| format!("failed to make WebDriver connection blocking: {error}"))?;
     let Some(request) = read_http_request(&mut stream)? else {
         return Ok(());
     };

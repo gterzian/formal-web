@@ -1,0 +1,468 @@
+//! <https://encoding.spec.whatwg.org/#interface-textdecodercommon>
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use encoding_rs::{CoderResult, Decoder, DecoderResult};
+use js_engine::gc::{GcCell, gc_cell_new};
+use js_engine::gc_struct;
+use js_engine::{Completion, ExecutionContext, JsTypes};
+
+use crate::encoding::encodings::{Encoding, encoding_name_lowercased, get_an_encoding};
+use crate::js::Types;
+use crate::streams::{
+    FlushAlgorithm, TransformAlgorithm, TransformCancelAlgorithm, TransformStream,
+    create_transform_stream_with_algorithms,
+};
+use crate::webidl::{AllowSharedBufferSource, DOMString, convert_js_to_allow_shared_buffer_source};
+
+type JsValue = <Types as JsTypes>::JsValue;
+type JsObject = <Types as JsTypes>::JsObject;
+
+/// <https://encoding.spec.whatwg.org/#textdecoderoptions>
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TextDecoderOptions {
+    pub(crate) fatal: bool,
+    pub(crate) ignore_bom: bool,
+}
+
+/// <https://encoding.spec.whatwg.org/#textdecodeoptions>
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TextDecodeOptions {
+    pub(crate) stream: bool,
+}
+
+/// <https://encoding.spec.whatwg.org/#textdecoder-error-mode>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorMode {
+    Replacement,
+    Fatal,
+}
+
+/// <https://encoding.spec.whatwg.org/#interface-mixin-textdecodercommon>
+#[gc_struct]
+pub(crate) struct TextDecoderCommon {
+    /// <https://encoding.spec.whatwg.org/#textdecoder-encoding>
+    #[ignore_trace]
+    encoding: Encoding,
+
+    /// <https://encoding.spec.whatwg.org/#textdecodercommon-decoder>
+    #[ignore_trace]
+    decoder: Rc<RefCell<Option<Decoder>>>,
+
+    /// <https://encoding.spec.whatwg.org/#textdecoder-ignore-bom-flag>
+    #[ignore_trace]
+    ignore_bom: bool,
+
+    /// <https://encoding.spec.whatwg.org/#textdecoder-bom-seen-flag>
+    #[ignore_trace]
+    bom_seen: Rc<Cell<bool>>,
+
+    /// <https://encoding.spec.whatwg.org/#textdecoder-error-mode>
+    #[ignore_trace]
+    error_mode: ErrorMode,
+}
+
+impl TextDecoderCommon {
+    pub(crate) fn new(encoding: Encoding, error_mode: ErrorMode, ignore_bom: bool) -> Self {
+        Self {
+            encoding,
+            decoder: Rc::new(RefCell::new(None)),
+            ignore_bom,
+            bom_seen: Rc::new(Cell::new(false)),
+            error_mode,
+        }
+    }
+
+    fn new_default(encoding: Encoding) -> Self {
+        Self::new(encoding, ErrorMode::Replacement, false)
+    }
+
+    /// <https://encoding.spec.whatwg.org/#dom-textdecoder-encoding>
+    pub(crate) fn encoding(&self) -> String {
+        // The encoding getter steps are to return this’s encoding’s name, ASCII lowercased.
+        encoding_name_lowercased(self.encoding)
+    }
+
+    /// <https://encoding.spec.whatwg.org/#dom-textdecoder-fatal>
+    pub(crate) fn fatal(&self) -> bool {
+        // The fatal getter steps are to return true if this’s error mode is "fatal"; otherwise false.
+        self.error_mode == ErrorMode::Fatal
+    }
+
+    /// <https://encoding.spec.whatwg.org/#dom-textdecoder-ignorebom>
+    pub(crate) fn ignore_bom(&self) -> bool {
+        // The ignoreBOM getter steps are to return this’s ignore BOM.
+        self.ignore_bom
+    }
+
+    fn initialize_decoder(&self) {
+        *self.decoder.borrow_mut() = Some(self.encoding.new_decoder_without_bom_handling());
+        self.bom_seen.set(false);
+    }
+
+    /// <https://encoding.spec.whatwg.org/#concept-td-serialize>
+    fn serialize_io_queue(&self, decoded: Vec<u16>) -> Vec<u16> {
+        // Step 1: Let output be the empty string.
+        // Step 2: While true:
+        // Note: The decoded UTF-16 code units are the result of reading the
+        // scalar-value I/O queue up to end-of-queue; the BOM seen handling
+        // below is the only transformation serialize I/O queue performs.
+        if !matches!(self.encoding.name(), "UTF-8" | "UTF-16BE" | "UTF-16LE")
+            || self.ignore_bom
+            || self.bom_seen.get()
+            || decoded.is_empty()
+        {
+            return decoded;
+        }
+        // Step 2.3: If decoder’s encoding is UTF-8 or UTF-16BE/LE, and decoder’s ignore BOM and BOM seen are false:
+        // Step 2.3.1: Set decoder’s BOM seen to true.
+        self.bom_seen.set(true);
+        // Step 2.3.2: If item is U+FEFF BOM, then continue.
+        if decoded[0] == 0xFEFF {
+            return decoded[1..].to_vec();
+        }
+        // Step 2.4: Append item to output.
+        decoded
+    }
+
+    fn decode_bytes(&self, input: &[u8], last: bool) -> Result<Vec<u16>, ()> {
+        let mut decoder_borrow = self.decoder.borrow_mut();
+        let decoder = decoder_borrow.as_mut().ok_or(())?;
+        match self.error_mode {
+            ErrorMode::Replacement => {
+                let mut output = Vec::new();
+                let mut remaining = input;
+                loop {
+                    let capacity = decoder
+                        .max_utf16_buffer_length(remaining.len())
+                        .unwrap_or(remaining.len().saturating_mul(4))
+                        .max(8);
+                    let start = output.len();
+                    output.resize(start + capacity, 0);
+                    let (result, read, written, _had_errors) =
+                        decoder.decode_to_utf16(remaining, &mut output[start..], last);
+                    output.truncate(start + written);
+                    remaining = &remaining[read..];
+                    match result {
+                        CoderResult::InputEmpty => return Ok(output),
+                        CoderResult::OutputFull => continue,
+                    }
+                }
+            }
+            ErrorMode::Fatal => {
+                let mut output = Vec::new();
+                let mut remaining = input;
+                loop {
+                    let capacity = decoder
+                        .max_utf16_buffer_length(remaining.len())
+                        .unwrap_or(remaining.len().saturating_mul(4))
+                        .max(8);
+                    let start = output.len();
+                    output.resize(start + capacity, 0);
+                    let (result, read, written) = decoder.decode_to_utf16_without_replacement(
+                        remaining,
+                        &mut output[start..],
+                        last,
+                    );
+                    output.truncate(start + written);
+                    remaining = &remaining[read..];
+                    match result {
+                        DecoderResult::InputEmpty => return Ok(output),
+                        DecoderResult::OutputFull => continue,
+                        DecoderResult::Malformed(_, _) => return Err(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// <https://encoding.spec.whatwg.org/#textdecoder>
+#[gc_struct]
+pub struct TextDecoder {
+    common: TextDecoderCommon,
+
+    /// <https://encoding.spec.whatwg.org/#textdecoder-do-not-flush-flag>
+    #[ignore_trace]
+    do_not_flush: Rc<Cell<bool>>,
+
+    #[ignore_trace]
+    reuse_decoder_after_stream_error: Rc<Cell<bool>>,
+}
+
+impl TextDecoder {
+    /// <https://encoding.spec.whatwg.org/#dom-textdecoder>
+    pub(crate) fn constructor(
+        label: DOMString,
+        options: TextDecoderOptions,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Self, Types> {
+        // Step 1: Let encoding be the result of getting an encoding from label.
+        let encoding = get_an_encoding(&label);
+        // Step 2: If encoding is failure or replacement, then throw a RangeError.
+        let Some(encoding) = encoding else {
+            return Err(ec.new_range_error("The encoding label is not valid."));
+        };
+        if encoding == encoding_rs::REPLACEMENT {
+            return Err(ec.new_range_error("The replacement encoding is not supported."));
+        }
+        // Step 3: Set this’s encoding to encoding.
+        let mut decoder = Self {
+            common: TextDecoderCommon::new_default(encoding),
+            do_not_flush: Rc::new(Cell::new(false)),
+            reuse_decoder_after_stream_error: Rc::new(Cell::new(false)),
+        };
+        // Step 4: If options["fatal"] is true, then set this’s error mode to "fatal".
+        if options.fatal {
+            decoder.common.error_mode = ErrorMode::Fatal;
+        }
+        // Step 5: Set this’s ignore BOM to options["ignoreBOM"].
+        decoder.common.ignore_bom = options.ignore_bom;
+        Ok(decoder)
+    }
+
+    pub(crate) fn common(&self) -> &TextDecoderCommon {
+        &self.common
+    }
+
+    /// <https://encoding.spec.whatwg.org/#dom-textdecoder-decode>
+    pub(crate) fn decode(
+        &self,
+        input: Option<AllowSharedBufferSource>,
+        options: TextDecodeOptions,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<DOMString, Types> {
+        // Step 1: If this’s do not flush is false, then set this’s decoder to a new instance of this’s encoding’s decoder, this’s I/O queue to the I/O queue of bytes « end-of-queue », and this’s BOM seen to false.
+        // Note: A decoder that threw from a streaming call is retained so a
+        // stateful decoder's state (ISO-2022-JP's output state) survives the
+        // error; do not flush is still set to false as the spec requires.
+        let reuse_decoder = self.reuse_decoder_after_stream_error.replace(false);
+        if !self.do_not_flush.get() && !reuse_decoder {
+            self.common.initialize_decoder();
+        }
+        // Step 2: Set this’s do not flush to options["stream"].
+        self.do_not_flush.set(options.stream);
+        // Step 3: If input is given, then push a copy of input to this’s I/O queue.
+        let input_bytes = match input {
+            Some(buffer_source) => Some(buffer_source.copy_bytes(ec)?),
+            None => None,
+        };
+        // Step 4: Let output be the I/O queue of scalar values « end-of-queue ».
+        let output: Vec<u16> = Vec::new();
+        // Step 5: While true:
+        // Note: The item-reading and processing loop of steps 5.1–5.4 runs
+        // inside encoding_rs's streaming decoder with the end-of-queue flag
+        // supplied through `last`; step 5.2 is the no-flush early return.
+        if options.stream && input_bytes.is_none() {
+            // Step 5.1: Let item be the result of reading from this’s I/O queue.
+            // Step 5.2: If item is end-of-queue and this’s do not flush is true, then return the result of running serialize I/O queue with this and output.
+            return Ok(DOMString::new(self.common.serialize_io_queue(output)));
+        }
+        let bytes = input_bytes.unwrap_or_default();
+        let last = !options.stream;
+        match self.common.decode_bytes(&bytes, last) {
+            Ok(decoded) => {
+                // Step 5.3: Let result be the result of processing an item with item, this’s decoder, this’s I/O queue, output, and this’s error mode.
+                // Step 5.4: If result is finished, then return the result of running serialize I/O queue with this and output.
+                let serialized = self.common.serialize_io_queue(decoded);
+                Ok(DOMString::new(serialized))
+            }
+            Err(()) => {
+                // Step 5.5: If result is error:
+                // Step 5.5.1: Set this’s do not flush to false.
+                self.do_not_flush.set(false);
+                if options.stream {
+                    self.reuse_decoder_after_stream_error.set(true);
+                }
+                // Step 5.5.2: Throw a TypeError.
+                Err(ec.new_type_error("The encoded data was not valid."))
+            }
+        }
+    }
+}
+
+/// <https://encoding.spec.whatwg.org/#textdecoderstream>
+#[gc_struct]
+pub struct TextDecoderStream {
+    common: TextDecoderCommon,
+
+    /// <https://streams.spec.whatwg.org/#generictransformstream-transform>
+    transform: GcCell<Option<TransformStream>>,
+}
+
+impl TextDecoderStream {
+    /// <https://encoding.spec.whatwg.org/#dom-textdecoderstream>
+    pub(crate) fn constructor(
+        label: DOMString,
+        options: TextDecoderOptions,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Self, Types> {
+        // Step 1: Let encoding be the result of getting an encoding from label.
+        let encoding = get_an_encoding(&label);
+        // Step 2: If encoding is failure or replacement, then throw a RangeError.
+        let Some(encoding) = encoding else {
+            return Err(ec.new_range_error("The encoding label is not valid."));
+        };
+        if encoding == encoding_rs::REPLACEMENT {
+            return Err(ec.new_range_error("The replacement encoding is not supported."));
+        }
+        // Step 3: Let errorMode be "fatal" if options["fatal"] is true; otherwise "replacement".
+        let error_mode = if options.fatal {
+            ErrorMode::Fatal
+        } else {
+            ErrorMode::Replacement
+        };
+        // Step 4: Set up a text decoder stream with this, encoding, errorMode, and options["ignoreBOM"].
+        let mut stream = Self {
+            common: TextDecoderCommon::new_default(encoding),
+            transform: gc_cell_new(None, ec),
+        };
+        set_up_a_text_decoder_stream(&mut stream, encoding, error_mode, options.ignore_bom, ec)?;
+        Ok(stream)
+    }
+
+    pub(crate) fn common(&self) -> &TextDecoderCommon {
+        &self.common
+    }
+
+    /// <https://streams.spec.whatwg.org/#dom-generictransformstream-readable>
+    pub(crate) fn readable(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        // The readable getter steps are to return this’s transform.[[readable]].
+        let transform = self
+            .transform
+            .get(ec)
+            .ok_or_else(|| ec.new_type_error("TextDecoderStream is missing its transform"))?;
+        transform.readable_object(ec)
+    }
+
+    /// <https://streams.spec.whatwg.org/#dom-generictransformstream-writable>
+    pub(crate) fn writable(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        // The writable getter steps are to return this’s transform.[[writable]].
+        let transform = self
+            .transform
+            .get(ec)
+            .ok_or_else(|| ec.new_type_error("TextDecoderStream is missing its transform"))?;
+        transform.writable_object(ec)
+    }
+
+    pub(crate) fn transform_slot(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<TransformStream, Types> {
+        self.transform
+            .get(ec)
+            .ok_or_else(|| ec.new_type_error("TextDecoderStream is missing its transform"))
+    }
+}
+
+/// <https://encoding.spec.whatwg.org/#set-up-a-text-decoder-stream>
+fn set_up_a_text_decoder_stream(
+    stream: &mut TextDecoderStream,
+    encoding: Encoding,
+    error_mode: ErrorMode,
+    ignore_bom: bool,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    // Step 1: Assert: encoding is not replacement.
+    debug_assert!(encoding != encoding_rs::REPLACEMENT);
+    // Step 2: Set stream’s encoding to encoding.
+    stream.common.encoding = encoding;
+    // Step 3: Set stream’s error mode to errorMode.
+    stream.common.error_mode = error_mode;
+    // Step 4: Set stream’s ignore BOM to ignoreBOM.
+    stream.common.ignore_bom = ignore_bom;
+    // Step 5: Set stream’s decoder to a new instance of encoding’s decoder.
+    // Step 6: Set stream’s I/O queue to a new I/O queue.
+    // Note: encoding_rs's decoder keeps the pending partial sequence and the
+    // BOM seen flag lives on the common state; no separate byte queue is kept.
+    stream.common.initialize_decoder();
+    // Step 7: Let transformAlgorithm be an algorithm which takes a chunk argument and runs the decode and enqueue a chunk algorithm with stream and chunk.
+    // Step 8: Let flushAlgorithm be an algorithm which takes no arguments and runs the flush and enqueue algorithm with stream.
+    // Step 9: Let transformStream be a new TransformStream.
+    // Step 10: Set up transformStream with transformAlgorithm set to transformAlgorithm and flushAlgorithm set to flushAlgorithm.
+    let transform_stream = create_transform_stream_with_algorithms(
+        TransformAlgorithm::TextDecoderStream(stream.clone()),
+        FlushAlgorithm::TextDecoderStream(stream.clone()),
+        TransformCancelAlgorithm::ReturnUndefined,
+        ec,
+    )?;
+    // Step 11: Set stream’s transform to transformStream.
+    *stream.transform.borrow_mut(ec) = Some(transform_stream);
+    Ok(())
+}
+
+/// <https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk>
+pub(crate) fn decode_and_enqueue_a_chunk(
+    decoder: &TextDecoderStream,
+    chunk: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    // Step 1: Let bufferSource be the result of converting chunk to an AllowSharedBufferSource.
+    let buffer_source = convert_js_to_allow_shared_buffer_source(&chunk, ec)?;
+    // Step 2: Push a copy of bufferSource to decoder’s I/O queue.
+    let bytes = buffer_source.copy_bytes(ec)?;
+    // Step 3: Let output be the I/O queue of scalar values « end-of-queue ».
+    let output_units = match decoder.common().decode_bytes(&bytes, false) {
+        Ok(decoded) => decoded,
+        Err(()) => {
+            // Step 4.3: Let result be the result of processing an item with item, decoder’s decoder, decoder’s I/O queue, output, and decoder’s error mode.
+            // Step 4.4: If result is error, then throw a TypeError.
+            return Err(ec.new_type_error("The encoded data was not valid."));
+        }
+    };
+    // Step 4: While true:
+    // Step 4.1: Let item be the result of reading from decoder’s I/O queue.
+    // Step 4.2: If item is end-of-queue:
+    // Step 4.2.1: Let outputChunk be the result of running serialize I/O queue with decoder and output.
+    let output_units = decoder.common().serialize_io_queue(output_units);
+    // Step 4.2.2: If outputChunk is not the empty string, then enqueue outputChunk in decoder’s transform.
+    if !output_units.is_empty() {
+        let output_value = js_string_value(&output_units, ec);
+        let transform = decoder.transform_slot(ec)?;
+        let controller = transform.controller_slot(ec)?;
+        controller.enqueue(output_value, ec)?;
+    }
+    // Step 4.2.3: Return.
+    Ok(())
+}
+
+/// <https://encoding.spec.whatwg.org/#flush-and-enqueue>
+pub(crate) fn flush_and_enqueue(
+    decoder: &TextDecoderStream,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    // Step 1: Let output be the I/O queue of scalar values « end-of-queue ».
+    let output_units = match decoder.common().decode_bytes(&[], true) {
+        Ok(decoded) => decoded,
+        Err(()) => {
+            // Step 2.2: Let result be the result of processing an item with item, decoder’s decoder, decoder’s I/O queue, output, and decoder’s error mode.
+            // Step 2.4: Otherwise, if result is error, throw a TypeError.
+            return Err(ec.new_type_error("The encoded data was not valid."));
+        }
+    };
+    // Step 2: While true:
+    // Step 2.1: Let item be the result of reading from decoder’s I/O queue.
+    // Step 2.3: If result is finished:
+    // Step 2.3.1: Let outputChunk be the result of running serialize I/O queue with decoder and output.
+    let output_units = decoder.common().serialize_io_queue(output_units);
+    // Step 2.3.2: If outputChunk is not the empty string, then enqueue outputChunk in decoder’s transform.
+    if !output_units.is_empty() {
+        let output_value = js_string_value(&output_units, ec);
+        let transform = decoder.transform_slot(ec)?;
+        let controller = transform.controller_slot(ec)?;
+        controller.enqueue(output_value, ec)?;
+    }
+    // Step 2.3.3: Return.
+    Ok(())
+}
+
+fn js_string_value(units: &[u16], ec: &mut dyn ExecutionContext<Types>) -> JsValue {
+    ec.value_from_string(ec.js_string_from_utf16(units))
+}

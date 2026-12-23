@@ -1,65 +1,247 @@
 //! <https://webidl.spec.whatwg.org/#js-buffer-source-types>
 
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext, JsTypes, TypedArrayElementType};
 
 use crate::js::Types;
 
-#[allow(dead_code)]
 type JsValue = <Types as JsTypes>::JsValue;
+type JsObject = <Types as JsTypes>::JsObject;
+type ArrayBuffer = <Types as JsTypes>::ArrayBuffer;
+type SharedArrayBuffer = <Types as JsTypes>::SharedArrayBuffer;
+type TypedArray = <Types as JsTypes>::TypedArray;
+
+/// <https://webidl.spec.whatwg.org/#AllowSharedBufferSource>
+#[derive(Clone)]
+pub(crate) enum AllowSharedBufferSource {
+    ArrayBuffer(ArrayBuffer),
+    SharedArrayBuffer(SharedArrayBuffer),
+    TypedArray(TypedArray),
+    DataView(<Types as JsTypes>::DataView),
+}
+
+/// <https://webidl.spec.whatwg.org/#js-buffer-source-types>
+pub(crate) fn convert_js_to_allow_shared_buffer_source(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<AllowSharedBufferSource, Types> {
+    // If V is not an Object, then throw a TypeError.
+    let object = Types::value_as_object(value)
+        .ok_or_else(|| ec.new_type_error("argument is not an ArrayBuffer or buffer view"))?;
+    // If V has an [[ArrayBufferData]] internal slot, then return the IDL ArrayBuffer or IDL SharedArrayBuffer value that is a reference to the same object as V.
+    if let Some(array_buffer) = Types::object_as_array_buffer(&object) {
+        return Ok(AllowSharedBufferSource::ArrayBuffer(array_buffer));
+    }
+    if let Some(shared_array_buffer) = Types::object_as_shared_array_buffer(&object) {
+        return Ok(AllowSharedBufferSource::SharedArrayBuffer(
+            shared_array_buffer,
+        ));
+    }
+    // If V has a [[ViewedArrayBuffer]] internal slot, then return the IDL ArrayBufferView value that is a reference to the same object as V.
+    if let Some(data_view) = Types::object_as_data_view(&object) {
+        return Ok(AllowSharedBufferSource::DataView(data_view));
+    }
+    if let Some(typed_array) = Types::object_as_typed_array(&object) {
+        return Ok(AllowSharedBufferSource::TypedArray(typed_array));
+    }
+    Err(ec.new_type_error("argument is not an ArrayBuffer or buffer view"))
+}
+
+impl AllowSharedBufferSource {
+    /// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
+    pub(crate) fn copy_bytes(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Vec<u8>, Types> {
+        // Step 1: Let jsBufferSource be the result of converting bufferSource to a JavaScript value.
+        // Step 2: Let jsArrayBuffer be jsBufferSource.
+        // Step 3: Let offset be 0.
+        // Step 4: Let length be 0.
+        // Step 5: If jsBufferSource has a [[ViewedArrayBuffer]] internal slot, then:
+        // Step 5.1: Set jsArrayBuffer to jsBufferSource.[[ViewedArrayBuffer]].
+        // Step 5.2: Set offset to jsBufferSource.[[ByteOffset]].
+        // Step 5.3: Set length to jsBufferSource.[[ByteLength]].
+        // Step 6: Otherwise:
+        // Step 6.1: Assert: jsBufferSource is an ArrayBuffer or SharedArrayBuffer object.
+        // Step 6.2: Set length to jsBufferSource.[[ArrayBufferByteLength]].
+        // Step 7: If IsDetachedBuffer(jsArrayBuffer) is true, then return the empty byte sequence.
+        // Step 8: Let bytes be a new byte sequence of length equal to length.
+        // Step 9: For i in the range offset to offset + length, exclusive, set bytes[i − offset] to GetValueFromBuffer(jsArrayBuffer, i, Uint8, true, Unordered).
+        // Step 10: Return bytes.
+        match self {
+            Self::ArrayBuffer(array_buffer) => {
+                Ok(ec.array_buffer_data(array_buffer).unwrap_or_default())
+            }
+            Self::SharedArrayBuffer(shared_array_buffer) => {
+                copy_shared_array_buffer_bytes(shared_array_buffer.clone(), ec)
+            }
+            Self::TypedArray(typed_array) => ec.typed_array_copy_bytes(typed_array),
+            Self::DataView(data_view) => ec.data_view_copy_bytes(data_view),
+        }
+    }
+}
+
+fn copy_shared_array_buffer_bytes(
+    shared_array_buffer: SharedArrayBuffer,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Vec<u8>, Types> {
+    let shared_object = Types::object_from_shared_array_buffer(shared_array_buffer);
+    let shared_value = Types::value_from_object(shared_object);
+    let realm = ec.current_realm();
+    let intrinsics = ec.realm_intrinsics(&realm);
+    let view = ec.construct(intrinsics.uint8_array, &[shared_value], None)?;
+    let typed_array = Types::object_as_typed_array(&view)
+        .ok_or_else(|| ec.new_type_error("Uint8Array construction failed"))?;
+    let length = ec.typed_array_byte_length(&typed_array)? as usize;
+    copy_uint8_array_properties(&view, length, ec)
+}
+
+fn copy_uint8_array_properties(
+    view: &JsObject,
+    length: usize,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Vec<u8>, Types> {
+    let mut bytes = Vec::with_capacity(length);
+    for index in 0..length {
+        let key = ec.property_key_from_index(index as u32);
+        let value = ExecutionContext::get(ec, view.clone(), key)?;
+        bytes.push(Types::value_as_number(&value).unwrap_or(0.0) as u8);
+    }
+    Ok(bytes)
+}
 
 /// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
-#[allow(dead_code)]
+#[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) fn get_a_copy_of_the_buffer_source(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<Vec<u8>, Types> {
-    // Step 1: "Let jsBufferSource be the result of converting bufferSource
-    //          to a JavaScript value."
-    let object = <Types as JsTypes>::value_as_object(value)
-        .ok_or_else(|| ec.new_type_error("argument must be an ArrayBuffer or typed array"))?;
-
-    // Step 5: "If jsBufferSource has a [[ViewedArrayBuffer]] internal slot, then:"
-    if let Some(typed_array) = <Types as JsTypes>::object_as_typed_array(&object) {
-        // Step 5.1: "Set jsArrayBuffer to jsBufferSource.[[ViewedArrayBuffer]]."
-        let array_buffer = ec.typed_array_buffer(&typed_array)?;
-
-        // Step 5.2: "Set offset to jsBufferSource.[[ByteOffset]]."
-        let offset = ec.typed_array_byte_offset(&typed_array)? as usize;
-
-        // Step 5.3: "Set length to jsBufferSource.[[ByteLength]]."
-        let length = ec.typed_array_byte_length(&typed_array)? as usize;
-
-        // Step 7: "If IsDetachedBuffer(jsArrayBuffer) is true, then return
-        //          the empty byte sequence."
-        // Step 8: "Let bytes be a new byte sequence of length equal to length."
-        // Step 9: "For i in the range offset to offset + length − 1, ..."
-        if let Some(all_bytes) = ec.array_buffer_data(&array_buffer) {
-            // Step 10: "Return bytes."
-            return Ok(all_bytes[offset..offset + length].to_vec());
-        }
-        return Ok(Vec::new());
-    }
-
-    // Step 6: "Otherwise:"
-    // Step 6.1: "Assert: jsBufferSource is an ArrayBuffer or SharedArrayBuffer object."
-    if let Some(array_buffer) = <Types as JsTypes>::object_as_array_buffer(&object) {
-        // Step 6.2: "Set length to jsBufferSource.[[ArrayBufferByteLength]]."
-        // Step 7: "If IsDetachedBuffer(jsArrayBuffer) is true, then return
-        //          the empty byte sequence."
-        // Step 8-9: "Let bytes be a new byte sequence ..."
-        // Step 10: "Return bytes."
-        return Ok(ec.array_buffer_data(&array_buffer).unwrap_or_default());
-    }
-
-    Err(ec.new_type_error("argument must be an ArrayBuffer or typed array"))
+    let source = convert_js_to_allow_shared_buffer_source(value, ec)?;
+    source.copy_bytes(ec)
 }
 
 /// <https://webidl.spec.whatwg.org/#dfn-buffer-source-type>
-#[allow(dead_code)]
+#[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) fn is_buffer_source(value: &JsValue, _ec: &mut dyn ExecutionContext<Types>) -> bool {
-    let Some(object) = <Types as JsTypes>::value_as_object(value) else {
+    let Some(object) = Types::value_as_object(value) else {
         return false;
     };
     <Types as JsTypes>::object_as_array_buffer(&object).is_some()
+        || <Types as JsTypes>::object_as_shared_array_buffer(&object).is_some()
         || <Types as JsTypes>::object_as_typed_array(&object).is_some()
+        || <Types as JsTypes>::object_as_data_view(&object).is_some()
+}
+
+/// <https://webidl.spec.whatwg.org/#idl-Uint8Array>
+#[derive(Clone)]
+pub(crate) struct Uint8Array(TypedArray);
+
+/// <https://webidl.spec.whatwg.org/#js-buffer-source-types>
+pub(crate) fn convert_js_to_uint8_array(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Uint8Array, Types> {
+    let object = Types::value_as_object(value)
+        .ok_or_else(|| ec.new_type_error("destination is not a Uint8Array"))?;
+    let typed_array = Types::object_as_typed_array(&object)
+        .ok_or_else(|| ec.new_type_error("destination is not a Uint8Array"))?;
+    match ec.typed_array_element_type(&typed_array) {
+        Some(TypedArrayElementType::Uint8) => Ok(Uint8Array(typed_array)),
+        _ => Err(ec.new_type_error("destination is not a Uint8Array")),
+    }
+}
+
+impl Uint8Array {
+    /// <https://webidl.spec.whatwg.org/#buffersource-byte-length>
+    pub(crate) fn byte_length(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<usize, Types> {
+        Ok(ec.typed_array_byte_length(&self.0)? as usize)
+    }
+
+    /// <https://webidl.spec.whatwg.org/#arraybufferview-write>
+    pub(crate) fn write_bytes(
+        &self,
+        starting_offset: usize,
+        bytes: &[u8],
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Step 1: Let jsView be the result of converting view to a JavaScript value.
+        // Step 2: Assert: bytes’s length ≤ jsView.[[ByteLength]] − startingOffset.
+        // Step 3: Assert: if view is not a DataView, then bytes’s length modulo the element size of view’s type is 0.
+        // Step 4: Let arrayBuffer be the result of converting jsView.[[ViewedArrayBuffer]] to an IDL value of type ArrayBuffer.
+        // Step 5: Write bytes into arrayBuffer with startingOffset set to jsView.[[ByteOffset]] + startingOffset.
+        if let Ok(array_buffer) = ec.typed_array_buffer(&self.0) {
+            if ec.array_buffer_data(&array_buffer).is_none() {
+                return Ok(());
+            }
+            let byte_offset = ec.typed_array_byte_offset(&self.0)? as usize;
+            return ec.set_buffer_bytes(
+                &array_buffer,
+                (byte_offset + starting_offset) as u64,
+                bytes,
+            );
+        }
+        let object = Types::object_from_typed_array(self.0.clone());
+        for (index, byte) in bytes.iter().enumerate() {
+            let key = ec.property_key_from_index((starting_offset + index) as u32);
+            let value = ec.value_from_number(f64::from(*byte));
+            ec.set(object.clone(), key, value, true)?;
+        }
+        Ok(())
+    }
+}
+
+/// <https://webidl.spec.whatwg.org/#arraybuffer-create>
+pub(crate) fn create_array_buffer_from_bytes(
+    bytes: &[u8],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<ArrayBuffer, Types> {
+    // Step 1: Let jsArrayBuffer be ? AllocateArrayBuffer(realm.[[Intrinsics]].[[%ArrayBuffer%]], bytes’s length).
+    let realm = ec.current_realm();
+    let intrinsics = ec.realm_intrinsics(&realm);
+    let array_buffer =
+        ec.allocate_array_buffer(intrinsics.array_buffer, bytes.len() as u64, None)?;
+    // Step 2: Let arrayBuffer be the result of converting jsArrayBuffer to an IDL value of type ArrayBuffer.
+    // Step 3: Write bytes into arrayBuffer.
+    array_buffer_write(&array_buffer, 0, bytes, ec)?;
+    // Step 4: Return arrayBuffer.
+    Ok(array_buffer)
+}
+
+/// <https://webidl.spec.whatwg.org/#arraybuffer-write>
+pub(crate) fn array_buffer_write(
+    array_buffer: &ArrayBuffer,
+    starting_offset: usize,
+    bytes: &[u8],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    // Step 1: Let jsArrayBuffer be the result of converting arrayBuffer to a JavaScript value.
+    // Step 2: Assert: bytes’s length ≤ jsArrayBuffer.[[ArrayBufferByteLength]] − startingOffset.
+    assert!(
+        starting_offset + bytes.len() <= ec.array_buffer_byte_length(array_buffer) as usize,
+        "bytes must fit in the ArrayBuffer"
+    );
+    // Step 3: For i in the range startingOffset to startingOffset + bytes’s length, exclusive, perform SetValueInBuffer(jsArrayBuffer, i, Uint8, bytes[i - startingOffset], true, Unordered).
+    ec.set_buffer_bytes(array_buffer, starting_offset as u64, bytes)
+}
+
+/// <https://webidl.spec.whatwg.org/#arraybufferview-create>
+pub(crate) fn create_uint8_array_from_bytes(
+    bytes: &[u8],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 1: Assert: if the type is not DataView, then bytes’s length modulo the element size of that type is 0.
+    // Step 2: Let arrayBuffer be the result of creating an ArrayBuffer from bytes in realm.
+    let array_buffer = create_array_buffer_from_bytes(bytes, ec)?;
+    // Step 3: Let jsArrayBuffer be the result of converting arrayBuffer to a JavaScript value.
+    let js_array_buffer = Types::value_from_object(Types::object_from_array_buffer(array_buffer));
+    // Step 4: Let constructor be the appropriate constructor from realm.[[Intrinsics]] for the type of ArrayBufferView being created.
+    let realm = ec.current_realm();
+    let intrinsics = ec.realm_intrinsics(&realm);
+    let constructor = intrinsics.uint8_array;
+    // Step 5: Let jsView be ! Construct(constructor, « jsArrayBuffer »).
+    let js_view = ec.construct(constructor, &[js_array_buffer], None)?;
+    // Step 6: Return the result of converting jsView into the given type.
+    Ok(js_view)
 }

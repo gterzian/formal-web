@@ -1,0 +1,10 @@
+//! <https://encoding.spec.whatwg.org/>
+
+pub(crate) mod encodings;
+pub(crate) mod text_decoder;
+pub(crate) mod text_encoder;
+
+pub(crate) use text_decoder::{
+    TextDecodeOptions, TextDecoder, TextDecoderOptions, TextDecoderStream,
+};
+pub(crate) use text_encoder::{TextEncoder, TextEncoderStream};

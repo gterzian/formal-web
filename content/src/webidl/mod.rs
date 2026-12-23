@@ -12,10 +12,17 @@ mod realm;
 
 pub(crate) use array_index::is_array_index_key;
 pub(crate) use async_iterable::{AsyncValueIterable, create_value_async_iterator};
-#[allow(unused_imports)]
+pub(crate) use buffer_source::{
+    AllowSharedBufferSource, Uint8Array, convert_js_to_allow_shared_buffer_source,
+    convert_js_to_uint8_array, create_uint8_array_from_bytes,
+};
+#[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) use buffer_source::{get_a_copy_of_the_buffer_source, is_buffer_source};
 pub(crate) use dictionary::convert_boolean_or_add_event_listener_options;
-pub(crate) use dom_string::{DOMString, convert_dom_string_to_js, convert_js_to_dom_string};
+pub(crate) use dom_string::{
+    DOMString, USVString, convert_dom_string_to_js, convert_js_to_dom_string,
+    convert_js_to_usv_string,
+};
 
 pub(crate) use callback::{
     Callback, ExceptionBehavior, call_user_objects_operation, callback_function_value,

@@ -735,6 +735,52 @@ impl JsEngine<BoaTypes> for BoaContext {
 // §9.6 jobs, §25 queries, §27 promises, value construction)
 // ═══════════════════════════════════════════════════════════════════════════
 
+impl BoaContext {
+    fn copy_view_bytes_from_value(
+        &mut self,
+        buffer_value: JsValue,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> Completion<Vec<u8>, BoaTypes> {
+        if byte_length == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(buffer_object) = buffer_value.as_object()
+            && let Ok(array_buffer) = JsArrayBuffer::from_object(buffer_object.clone())
+            && array_buffer.data().is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let global = self.context.global_object();
+        let constructor_value = into_completion(
+            global.get(boa_engine::JsString::from("Uint8Array"), &mut self.context),
+            &mut self.context,
+        )?;
+        let constructor_object = constructor_value
+            .as_object()
+            .ok_or_else(|| self.new_type_error("Uint8Array constructor is not an object"))?
+            .clone();
+        let view_value = into_completion(
+            constructor_object.construct(
+                &[
+                    buffer_value,
+                    JsValue::from(byte_offset as f64),
+                    JsValue::from(byte_length as f64),
+                ],
+                None,
+                &mut self.context,
+            ),
+            &mut self.context,
+        )?;
+        let view = JsUint8Array::from_object(view_value)
+            .map_err(|_| self.new_type_error("Uint8Array construction failed"))?;
+        match view.to_vec(&mut self.context) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+}
+
 impl ExecutionContext<BoaTypes> for BoaContext {
     fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
         self
@@ -1789,6 +1835,23 @@ impl ExecutionContext<BoaTypes> for BoaContext {
 
     // ── §23.2 TypedArray Objects ──────────────────────────────────────────
 
+    fn typed_array_copy_bytes(
+        &mut self,
+        typed_array: &JsTypedArray,
+    ) -> Completion<Vec<u8>, BoaTypes> {
+        let buffer_value =
+            into_completion(typed_array.buffer(&mut self.context), &mut self.context)?;
+        let byte_offset = into_completion(
+            typed_array.byte_offset(&mut self.context),
+            &mut self.context,
+        )? as u64;
+        let byte_length = into_completion(
+            typed_array.byte_length(&mut self.context),
+            &mut self.context,
+        )? as u64;
+        self.copy_view_bytes_from_value(buffer_value, byte_offset, byte_length)
+    }
+
     fn typed_array_buffer(
         &mut self,
         typed_array: &JsTypedArray,
@@ -1913,6 +1976,15 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     }
 
     // ── §25.3 DataView Objects ────────────────────────────────────────────
+
+    fn data_view_copy_bytes(&mut self, data_view: &JsDataView) -> Completion<Vec<u8>, BoaTypes> {
+        let buffer_value = into_completion(data_view.buffer(&mut self.context), &mut self.context)?;
+        let byte_offset =
+            into_completion(data_view.byte_offset(&mut self.context), &mut self.context)?;
+        let byte_length =
+            into_completion(data_view.byte_length(&mut self.context), &mut self.context)?;
+        self.copy_view_bytes_from_value(buffer_value, byte_offset, byte_length)
+    }
 
     fn data_view_buffer(&mut self, data_view: &JsDataView) -> Completion<JsArrayBuffer, BoaTypes> {
         let buffer_val = into_completion(data_view.buffer(&mut self.context), &mut self.context)?;

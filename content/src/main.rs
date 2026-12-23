@@ -9,6 +9,7 @@ pub mod js;
 pub mod testutils;
 
 pub mod dom;
+pub mod encoding;
 #[cfg(test)]
 mod generic_js_test;
 pub mod html;
