@@ -580,6 +580,7 @@ fn get_search_params(
     let params = url.search_params(ec)?;
     let reflector = params
         .reflector
+        .clone()
         .ok_or_else(|| ec.new_type_error("URL searchParams has no reflector"))?;
     Ok(Types::value_from_object(reflector))
 }
