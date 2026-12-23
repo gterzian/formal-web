@@ -10,7 +10,7 @@ use crate::encoding::{
 };
 use crate::js::Types;
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
-use crate::webidl::dictionary::convert_js_to_dictionary;
+use crate::webidl::dictionary::{convert_dictionary_to_js, convert_js_to_dictionary};
 use crate::webidl::{
     DOMString, USVString, convert_dom_string_to_js, convert_js_to_allow_shared_buffer_source,
     convert_js_to_dom_string, convert_js_to_uint8_array, convert_js_to_usv_string,
@@ -419,15 +419,10 @@ fn encode_into_method(
     let destination_value = args.get(1).cloned().unwrap_or_else(|| ec.value_undefined());
     let destination = convert_js_to_uint8_array(&destination_value, ec)?;
     let result = encoder.encode_into(source, destination, ec)?;
-    let realm = ec.current_realm();
-    let intrinsics = ec.realm_intrinsics(&realm);
-    let result_object = ec.create_plain_object(Some(&intrinsics.object_prototype));
-    let read_key = ec.property_key_from_str("read");
     let read_value = ec.value_from_number(result.read as f64);
-    ec.create_data_property(result_object.clone(), read_key, read_value)?;
-    let written_key = ec.property_key_from_str("written");
     let written_value = ec.value_from_number(result.written as f64);
-    ec.create_data_property(result_object.clone(), written_key, written_value)?;
+    let result_object =
+        convert_dictionary_to_js(&[("read", read_value), ("written", written_value)], ec)?;
     Ok(Types::value_from_object(result_object))
 }
 

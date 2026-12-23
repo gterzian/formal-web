@@ -1,5 +1,6 @@
 //! <https://encoding.spec.whatwg.org/>
 
+pub(crate) mod encoders_and_decoders;
 pub(crate) mod encodings;
 pub(crate) mod text_decoder;
 pub(crate) mod text_encoder;

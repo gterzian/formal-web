@@ -209,7 +209,7 @@ fn instantiate_fn(
     };
 
     // Dispatch to the right overload based on the first argument's type.
-    if is_buffer_source(first, ec) {
+    if is_buffer_source(first) {
         let stable_bytes = match get_a_copy_of_the_buffer_source(first, ec) {
             Ok(bytes) => bytes,
             Err(opaque) => {

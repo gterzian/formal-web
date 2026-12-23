@@ -19,36 +19,49 @@ pub(crate) enum AllowSharedBufferSource {
     DataView(<Types as JsTypes>::DataView),
 }
 
-/// <https://webidl.spec.whatwg.org/#js-buffer-source-types>
+/// <https://webidl.spec.whatwg.org/#js-union>
 pub(crate) fn convert_js_to_allow_shared_buffer_source(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<AllowSharedBufferSource, Types> {
-    // If V is not an Object, then throw a TypeError.
-    let object = Types::value_as_object(value)
-        .ok_or_else(|| ec.new_type_error("argument is not an ArrayBuffer or buffer view"))?;
-    // If V has an [[ArrayBufferData]] internal slot, then return the IDL ArrayBuffer or IDL SharedArrayBuffer value that is a reference to the same object as V.
-    if let Some(array_buffer) = Types::object_as_array_buffer(&object) {
-        return Ok(AllowSharedBufferSource::ArrayBuffer(array_buffer));
+    // Step 3: Let types be the flattened member types of the union type.
+    // Note: AllowSharedBufferSource flattens to ArrayBuffer, SharedArrayBuffer,
+    // and the ArrayBufferView member types.
+    if let Some(object) = Types::value_as_object(value) {
+        // Step 6: If V is an Object, V has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is false, then:
+        if let Some(array_buffer) = Types::object_as_array_buffer(&object) {
+            // Step 6.1: If types includes ArrayBuffer, then return the result of converting V to ArrayBuffer.
+            return Ok(AllowSharedBufferSource::ArrayBuffer(array_buffer));
+        }
+        // Step 7: If V is an Object, V, has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is true, then:
+        if let Some(shared_array_buffer) = Types::object_as_shared_array_buffer(&object) {
+            // Step 7.1: If types includes SharedArrayBuffer, then return the result of converting V to SharedArrayBuffer.
+            return Ok(AllowSharedBufferSource::SharedArrayBuffer(
+                shared_array_buffer,
+            ));
+        }
+        // Step 8: If V is an Object and V has a [[DataView]] internal slot, then:
+        if let Some(data_view) = Types::object_as_data_view(&object) {
+            // Step 8.1: If types includes DataView, then return the result of converting V to DataView.
+            // Note: DataView conversion accepts a shared viewed buffer because the
+            // AllowSharedBufferSource member carries [AllowShared].
+            return Ok(AllowSharedBufferSource::DataView(data_view));
+        }
+        // Step 9: If V is an Object and V has a [[TypedArrayName]] internal slot, then:
+        if let Some(typed_array) = Types::object_as_typed_array(&object) {
+            // Step 9.1: If types includes a typed array type whose name is the value of V’s [[TypedArrayName]] internal slot, then return the result of converting V to that type.
+            // Note: Typed array conversion accepts a shared viewed buffer because
+            // the AllowSharedBufferSource member carries [AllowShared].
+            return Ok(AllowSharedBufferSource::TypedArray(typed_array));
+        }
     }
-    if let Some(shared_array_buffer) = Types::object_as_shared_array_buffer(&object) {
-        return Ok(AllowSharedBufferSource::SharedArrayBuffer(
-            shared_array_buffer,
-        ));
-    }
-    // If V has a [[ViewedArrayBuffer]] internal slot, then return the IDL ArrayBufferView value that is a reference to the same object as V.
-    if let Some(data_view) = Types::object_as_data_view(&object) {
-        return Ok(AllowSharedBufferSource::DataView(data_view));
-    }
-    if let Some(typed_array) = Types::object_as_typed_array(&object) {
-        return Ok(AllowSharedBufferSource::TypedArray(typed_array));
-    }
+    // Step 20: Throw a TypeError.
     Err(ec.new_type_error("argument is not an ArrayBuffer or buffer view"))
 }
 
 impl AllowSharedBufferSource {
     /// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
-    pub(crate) fn copy_bytes(
+    pub(crate) fn get_a_copy_of_the_buffer_source(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Vec<u8>, Types> {
@@ -56,26 +69,56 @@ impl AllowSharedBufferSource {
         // Step 2: Let jsArrayBuffer be jsBufferSource.
         // Step 3: Let offset be 0.
         // Step 4: Let length be 0.
-        // Step 5: If jsBufferSource has a [[ViewedArrayBuffer]] internal slot, then:
-        // Step 5.1: Set jsArrayBuffer to jsBufferSource.[[ViewedArrayBuffer]].
-        // Step 5.2: Set offset to jsBufferSource.[[ByteOffset]].
-        // Step 5.3: Set length to jsBufferSource.[[ByteLength]].
-        // Step 6: Otherwise:
-        // Step 6.1: Assert: jsBufferSource is an ArrayBuffer or SharedArrayBuffer object.
-        // Step 6.2: Set length to jsBufferSource.[[ArrayBufferByteLength]].
-        // Step 7: If IsDetachedBuffer(jsArrayBuffer) is true, then return the empty byte sequence.
-        // Step 8: Let bytes be a new byte sequence of length equal to length.
-        // Step 9: For i in the range offset to offset + length, exclusive, set bytes[i − offset] to GetValueFromBuffer(jsArrayBuffer, i, Uint8, true, Unordered).
-        // Step 10: Return bytes.
+        // Note: The variant holds the JavaScript buffer source; Steps 1–4 are
+        // represented by the match below and each view arm reads its offset and length.
         match self {
+            Self::TypedArray(typed_array) => {
+                // Step 5: If jsBufferSource has a [[ViewedArrayBuffer]] internal slot, then:
+                // Step 5.1: Set jsArrayBuffer to jsBufferSource.[[ViewedArrayBuffer]].
+                // Step 5.2: Set offset to jsBufferSource.[[ByteOffset]].
+                // Step 5.3: Set length to jsBufferSource.[[ByteLength]].
+                // Step 7: If IsDetachedBuffer(jsArrayBuffer) is true, then return the empty byte sequence.
+                // Step 8: Let bytes be a new byte sequence of length equal to length.
+                // Step 9: For i in the range offset to offset + length, exclusive, set bytes[i − offset] to GetValueFromBuffer(jsArrayBuffer, i, Uint8, true, Unordered).
+                // Step 10: Return bytes.
+                // Note: typed_array_copy_bytes performs Steps 5–10 for the view.
+                ec.typed_array_copy_bytes(typed_array)
+            }
+            Self::DataView(data_view) => {
+                // Step 5: If jsBufferSource has a [[ViewedArrayBuffer]] internal slot, then:
+                // Step 5.1: Set jsArrayBuffer to jsBufferSource.[[ViewedArrayBuffer]].
+                // Step 5.2: Set offset to jsBufferSource.[[ByteOffset]].
+                // Step 5.3: Set length to jsBufferSource.[[ByteLength]].
+                // Step 7: If IsDetachedBuffer(jsArrayBuffer) is true, then return the empty byte sequence.
+                // Step 8: Let bytes be a new byte sequence of length equal to length.
+                // Step 9: For i in the range offset to offset + length, exclusive, set bytes[i − offset] to GetValueFromBuffer(jsArrayBuffer, i, Uint8, true, Unordered).
+                // Step 10: Return bytes.
+                // Note: data_view_copy_bytes performs Steps 5–10 for the view.
+                ec.data_view_copy_bytes(data_view)
+            }
             Self::ArrayBuffer(array_buffer) => {
+                // Step 6: Otherwise:
+                // Step 6.1: Assert: jsBufferSource is an ArrayBuffer or SharedArrayBuffer object.
+                // Step 6.2: Set length to jsBufferSource.[[ArrayBufferByteLength]].
+                // Step 7: If IsDetachedBuffer(jsArrayBuffer) is true, then return the empty byte sequence.
+                // Step 8: Let bytes be a new byte sequence of length equal to length.
+                // Step 9: For i in the range offset to offset + length, exclusive, set bytes[i − offset] to GetValueFromBuffer(jsArrayBuffer, i, Uint8, true, Unordered).
+                // Step 10: Return bytes.
+                // Note: `array_buffer_data` returns None when the buffer is detached.
                 Ok(ec.array_buffer_data(array_buffer).unwrap_or_default())
             }
             Self::SharedArrayBuffer(shared_array_buffer) => {
+                // Step 6: Otherwise:
+                // Step 6.1: Assert: jsBufferSource is an ArrayBuffer or SharedArrayBuffer object.
+                // Step 6.2: Set length to jsBufferSource.[[ArrayBufferByteLength]].
+                // Step 7: If IsDetachedBuffer(jsArrayBuffer) is true, then return the empty byte sequence.
+                // Step 8: Let bytes be a new byte sequence of length equal to length.
+                // Step 9: For i in the range offset to offset + length, exclusive, set bytes[i − offset] to GetValueFromBuffer(jsArrayBuffer, i, Uint8, true, Unordered).
+                // Step 10: Return bytes.
+                // Note: The engine traits have no raw SharedArrayBuffer byte accessor,
+                // so copy_shared_array_buffer_bytes reads through a Uint8Array view.
                 copy_shared_array_buffer_bytes(shared_array_buffer.clone(), ec)
             }
-            Self::TypedArray(typed_array) => ec.typed_array_copy_bytes(typed_array),
-            Self::DataView(data_view) => ec.data_view_copy_bytes(data_view),
         }
     }
 }
@@ -116,12 +159,12 @@ pub(crate) fn get_a_copy_of_the_buffer_source(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<Vec<u8>, Types> {
     let source = convert_js_to_allow_shared_buffer_source(value, ec)?;
-    source.copy_bytes(ec)
+    source.get_a_copy_of_the_buffer_source(ec)
 }
 
 /// <https://webidl.spec.whatwg.org/#dfn-buffer-source-type>
 #[cfg(all(boa_backend, feature = "wasm"))]
-pub(crate) fn is_buffer_source(value: &JsValue, _ec: &mut dyn ExecutionContext<Types>) -> bool {
+pub(crate) fn is_buffer_source(value: &JsValue) -> bool {
     let Some(object) = Types::value_as_object(value) else {
         return false;
     };
@@ -140,14 +183,27 @@ pub(crate) fn convert_js_to_uint8_array(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<Uint8Array, Types> {
-    let object = Types::value_as_object(value)
-        .ok_or_else(|| ec.new_type_error("destination is not a Uint8Array"))?;
-    let typed_array = Types::object_as_typed_array(&object)
-        .ok_or_else(|| ec.new_type_error("destination is not a Uint8Array"))?;
-    match ec.typed_array_element_type(&typed_array) {
-        Some(TypedArrayElementType::Uint8) => Ok(Uint8Array(typed_array)),
-        _ => Err(ec.new_type_error("destination is not a Uint8Array")),
+    // Step 1: Let T be the IDL type V is being converted to.
+    // Note: T is Uint8Array (with [AllowShared]).
+    // Step 2: If V is not an Object, or V does not have a [[TypedArrayName]] internal slot with a value equal to T’s name, then throw a TypeError.
+    let Some(object) = Types::value_as_object(value) else {
+        return Err(ec.new_type_error("destination is not a Uint8Array"));
+    };
+    let Some(typed_array) = Types::object_as_typed_array(&object) else {
+        return Err(ec.new_type_error("destination is not a Uint8Array"));
+    };
+    if !matches!(
+        ec.typed_array_element_type(&typed_array),
+        Some(TypedArrayElementType::Uint8)
+    ) {
+        return Err(ec.new_type_error("destination is not a Uint8Array"));
     }
+    // Step 3: If the conversion is not to an IDL type associated with the [AllowShared] extended attribute, and IsSharedArrayBuffer(V.[[ViewedArrayBuffer]]) is true, then throw a TypeError.
+    // Note: The destination parameter is [AllowShared], so a shared viewed buffer is accepted.
+    // Step 4: If the conversion is not to an IDL type associated with the [AllowResizable] extended attribute, and IsFixedLengthArrayBuffer(V.[[ViewedArrayBuffer]]) is false, then throw a TypeError.
+    // Note: Resizable ArrayBuffer views are not checked.
+    // Step 5: Return the IDL value of type T that is a reference to the same object as V.
+    Ok(Uint8Array(typed_array))
 }
 
 impl Uint8Array {
@@ -156,6 +212,10 @@ impl Uint8Array {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<usize, Types> {
+        // Step 1: Let jsBufferSource be the result of converting bufferSource to a JavaScript value.
+        // Note: The wrapper already holds the JavaScript Uint8Array view.
+        // Step 2: If jsBufferSource has a [[ViewedArrayBuffer]] internal slot, then return jsBufferSource.[[ByteLength]].
+        // Note: A Uint8Array always has a [[ViewedArrayBuffer]] internal slot, so Step 3 does not run.
         Ok(ec.typed_array_byte_length(&self.0)? as usize)
     }
 
@@ -168,9 +228,17 @@ impl Uint8Array {
     ) -> Completion<(), Types> {
         // Step 1: Let jsView be the result of converting view to a JavaScript value.
         // Step 2: Assert: bytes’s length ≤ jsView.[[ByteLength]] − startingOffset.
+        let view_byte_length = ec.typed_array_byte_length(&self.0)? as usize;
+        assert!(
+            bytes.len() <= view_byte_length.saturating_sub(starting_offset),
+            "bytes must fit in the Uint8Array view"
+        );
         // Step 3: Assert: if view is not a DataView, then bytes’s length modulo the element size of view’s type is 0.
+        // Note: A Uint8Array has element size 1, so every byte length satisfies this assertion.
         // Step 4: Let arrayBuffer be the result of converting jsView.[[ViewedArrayBuffer]] to an IDL value of type ArrayBuffer.
         // Step 5: Write bytes into arrayBuffer with startingOffset set to jsView.[[ByteOffset]] + startingOffset.
+        // Note: A Uint8Array backed by a SharedArrayBuffer has no IDL ArrayBuffer
+        // for Step 4; the fallback below writes each byte through the view.
         if let Ok(array_buffer) = ec.typed_array_buffer(&self.0) {
             if ec.array_buffer_data(&array_buffer).is_none() {
                 return Ok(());

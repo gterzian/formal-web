@@ -54,7 +54,7 @@ pub(crate) use strategy::{
 };
 pub(crate) use transformstream::{
     FlushAlgorithm, TransformAlgorithm, TransformCancelAlgorithm, construct_transform_stream,
-    create_transform_stream_with_algorithms, with_transform_stream_default_controller_ref,
+    create_a_transform_stream, with_transform_stream_default_controller_ref,
     with_transform_stream_ref,
 };
 pub use transformstream::{TransformStream, TransformStreamDefaultController};

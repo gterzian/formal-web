@@ -1,4 +1,4 @@
-//! <https://encoding.spec.whatwg.org/#interface-textencoder>
+//! <https://encoding.spec.whatwg.org/>
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -8,12 +8,17 @@ use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
+use crate::encoding::encoders_and_decoders::{
+    ErrorMode, Handler, HandlerOutcome, HandlerResult, ProcessResult, process_an_item,
+};
 use crate::js::Types;
 use crate::streams::{
     FlushAlgorithm, TransformAlgorithm, TransformCancelAlgorithm, TransformStream,
-    create_transform_stream_with_algorithms,
+    create_a_transform_stream,
 };
-use crate::webidl::{USVString, convert_js_to_dom_string, create_uint8_array_from_bytes};
+use crate::webidl::{
+    USVString, Uint8Array, convert_js_to_dom_string, create_uint8_array_from_bytes,
+};
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -29,17 +34,14 @@ pub(crate) struct TextEncoderEncodeIntoResult {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Utf8Encoder;
 
-enum Utf8EncoderResult {
-    Finished,
-    Bytes(Vec<u8>),
-}
-
 /// <https://encoding.spec.whatwg.org/#create-a-uint8array-object>
 fn create_a_uint8_array_object(
     output: Vec<u8>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
     // Step 1: Let bytes be the result of converting ioQueue into a byte sequence.
+    // Note: The output queue is a Vec whose end is the end-of-queue position;
+    // no separate end-of-queue item is stored.
     let bytes = output;
     // Step 2: Return the result of creating a Uint8Array object from bytes in realm.
     create_uint8_array_from_bytes(&bytes, ec)
@@ -52,21 +54,19 @@ fn scalar_value_from_surrogates(leading: u16, trailing: u16) -> u32 {
 }
 
 /// <https://encoding.spec.whatwg.org/#utf-8-encoder>
-fn utf_8_encoder_handler(
-    _encoder: &Utf8Encoder,
-    _io_queue: &mut VecDeque<Option<u32>>,
-    code_point: Option<u32>,
-) -> Utf8EncoderResult {
+fn utf_8_encoder_handler(code_point: Option<u32>) -> HandlerResult<u8> {
+    // Note: The handler takes an input I/O queue that the UTF-8 encoder does
+    // not use, so the queue parameter is omitted.
     // Step 1: If codePoint is end-of-queue, then return finished.
     let Some(code_point) = code_point else {
-        return Utf8EncoderResult::Finished;
+        return HandlerResult::Finished;
     };
     // Step 2: If codePoint is an ASCII code point, then return a byte whose value is codePoint.
     if code_point <= 0x7F {
-        return Utf8EncoderResult::Bytes(vec![code_point as u8]);
+        return HandlerResult::Items(vec![code_point as u8]);
     }
     // Step 3: Let count and offset be based on the range codePoint is in:
-    let (count, offset) = if (0x80..=0x7FF).contains(&code_point) {
+    let (mut count, offset) = if (0x80..=0x7FF).contains(&code_point) {
         (1, 0xC0)
     } else if (0x800..=0xFFFF).contains(&code_point) {
         (2, 0xE0)
@@ -76,17 +76,33 @@ fn utf_8_encoder_handler(
     // Step 4: Let bytes be a byte sequence whose first byte is (codePoint >> (6 × count)) + offset.
     let mut bytes = vec![((code_point >> (6 * count)) + offset) as u8];
     // Step 5: While count is greater than 0:
-    let mut remaining = count;
-    while remaining > 0 {
+    while count > 0 {
         // Step 5.1: Let temp be codePoint >> (6 × (count − 1)).
-        let temp = code_point >> (6 * (remaining - 1));
+        let temp = code_point >> (6 * (count - 1));
         // Step 5.2: Append to bytes 0x80 | (temp & 0x3F).
         bytes.push((0x80 | (temp & 0x3F)) as u8);
         // Step 5.3: Decrease count by one.
-        remaining -= 1;
+        count -= 1;
     }
     // Step 6: Return bytes bytes, in order.
-    Utf8EncoderResult::Bytes(bytes)
+    HandlerResult::Items(bytes)
+}
+
+impl Handler for Utf8Encoder {
+    type Output = u8;
+
+    const IS_ENCODER: bool = true;
+
+    fn handle(&mut self, item: Option<u32>) -> HandlerOutcome<u8> {
+        HandlerOutcome {
+            result: utf_8_encoder_handler(item),
+            restore_item: false,
+        }
+    }
+
+    fn replacement_item() -> u8 {
+        unreachable!("the UTF-8 encoder cannot return error")
+    }
 }
 
 /// <https://encoding.spec.whatwg.org/#textencoder>
@@ -112,7 +128,7 @@ impl TextEncoder {
         input: USVString,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
-        let encoder = Utf8Encoder;
+        let mut encoder = Utf8Encoder;
         // Step 1: Convert input to an I/O queue of scalar values.
         let mut input_queue: VecDeque<Option<u32>> = input
             .scalar_values()
@@ -129,16 +145,21 @@ impl TextEncoder {
                 .pop_front()
                 .expect("input queue has end-of-queue");
             // Step 3.2: Let result be the result of processing an item with item, an instance of the UTF-8 encoder, input, output, and "fatal".
-            let result = utf_8_encoder_handler(&encoder, &mut input_queue, item);
+            let result = process_an_item(
+                item,
+                &mut encoder,
+                &mut input_queue,
+                &mut output,
+                ErrorMode::Fatal,
+            );
             // Step 3.3: Assert: result is not an error.
-            // Note: Utf8EncoderResult has no error variant; the UTF-8 encoder
-            // cannot return error.
-            match result {
-                Utf8EncoderResult::Finished => {
-                    // Step 3.4: If result is finished, then return the result of creating a Uint8Array object given output and this’s relevant realm.
-                    return create_a_uint8_array_object(output, ec);
-                }
-                Utf8EncoderResult::Bytes(bytes) => output.extend(bytes),
+            assert!(
+                result != ProcessResult::Error,
+                "the UTF-8 encoder cannot return error"
+            );
+            // Step 3.4: If result is finished, then return the result of creating a Uint8Array object given output and this’s relevant realm.
+            if result == ProcessResult::Finished {
+                return create_a_uint8_array_object(output, ec);
             }
         }
     }
@@ -147,7 +168,7 @@ impl TextEncoder {
     pub(crate) fn encode_into(
         &self,
         source: USVString,
-        destination: crate::webidl::Uint8Array,
+        destination: Uint8Array,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<TextEncoderEncodeIntoResult, Types> {
         // Step 1: Let read be 0.
@@ -155,9 +176,10 @@ impl TextEncoder {
         // Step 2: Let written be 0.
         let mut written: u64 = 0;
         // Step 3: Let encoder be an instance of the UTF-8 encoder.
-        let encoder = Utf8Encoder;
+        let mut encoder = Utf8Encoder;
         // Step 4: Let unused be the I/O queue of scalar values « end-of-queue ».
-        let mut unused: VecDeque<Option<u32>> = VecDeque::from([None]);
+        // Note: The UTF-8 encoder's handler does not read its unused input
+        // queue, so no queue value is constructed.
         // Step 5: Convert source to an I/O queue of scalar values.
         let mut source_queue: VecDeque<Option<u32>> = source
             .scalar_values()
@@ -172,12 +194,21 @@ impl TextEncoder {
                 .pop_front()
                 .expect("source queue has end-of-queue");
             // Step 6.2: Let result be the result of running encoder’s handler on unused and item.
-            let result = utf_8_encoder_handler(&encoder, &mut unused, item);
+            // Note: The handler ignores the unused queue; item is passed directly.
+            let result = encoder.handle(item).result;
             // Step 6.3: If result is finished, then break.
-            let Utf8EncoderResult::Bytes(bytes) = result else {
+            if matches!(result, HandlerResult::Finished) {
                 break;
-            };
+            }
             // Step 6.4: Otherwise:
+            let bytes = match result {
+                HandlerResult::Items(bytes) => bytes,
+                HandlerResult::Continue => continue,
+                HandlerResult::Finished => unreachable!("finished is handled above"),
+                HandlerResult::Error => {
+                    unreachable!("the UTF-8 encoder cannot return error")
+                }
+            };
             // Step 6.4.1: If destination’s byte length − written is greater than or equal to the number of bytes in result:
             let destination_length = destination.byte_length(ec)? as u64;
             if destination_length.saturating_sub(written) < bytes.len() as u64 {
@@ -234,7 +265,7 @@ impl TextEncoderStream {
         // Step 3: Let flushAlgorithm be an algorithm which runs the encode and flush algorithm with this.
         // Step 4: Let transformStream be a new TransformStream.
         // Step 5: Set up transformStream with transformAlgorithm set to transformAlgorithm and flushAlgorithm set to flushAlgorithm.
-        let transform_stream = create_transform_stream_with_algorithms(
+        let transform_stream = create_a_transform_stream(
             TransformAlgorithm::TextEncoderStream(stream.clone()),
             FlushAlgorithm::TextEncoderStream(stream.clone()),
             TransformCancelAlgorithm::ReturnUndefined,
@@ -296,11 +327,15 @@ pub(crate) fn encode_and_enqueue_a_chunk(
     // Step 1: Let input be the result of converting chunk to a DOMString.
     let input = convert_js_to_dom_string(chunk, ec)?;
     // Step 2: Convert input to an I/O queue of code units.
-    let mut input_queue: VecDeque<Option<u16>> =
-        input.code_units().iter().map(|unit| Some(*unit)).collect();
+    let mut input_queue: VecDeque<Option<u32>> = input
+        .code_units()
+        .iter()
+        .map(|unit| Some(u32::from(*unit)))
+        .collect();
     input_queue.push_back(None);
     // Step 3: Let output be the I/O queue of bytes « end-of-queue ».
     let mut output: Vec<u8> = Vec::new();
+    let mut utf8_encoder = encoder.encoder;
     // Step 4: While true:
     loop {
         // Step 4.1: Let item be the result of reading from input.
@@ -323,15 +358,23 @@ pub(crate) fn encode_and_enqueue_a_chunk(
             // Step 4.2.3: Return.
             return Ok(());
         };
+        assert!(code_unit <= u32::from(u16::MAX), "item is a code unit");
         // Step 4.3: Let result be the result of executing the convert code unit to scalar value algorithm with encoder, item and input.
-        let result = convert_code_unit_to_scalar_value(encoder, code_unit, &mut input_queue);
+        let result = convert_code_unit_to_scalar_value(encoder, code_unit as u16, &mut input_queue);
         // Step 4.4: If result is not continue, then process an item with result, encoder’s encoder, input, output, and "fatal".
+        // Note: The UTF-8 encoder cannot return error.
         if let ConvertCodeUnitResult::Scalar(code_point) = result {
-            let mut unused: VecDeque<Option<u32>> = VecDeque::new();
-            match utf_8_encoder_handler(&encoder.encoder, &mut unused, Some(code_point)) {
-                Utf8EncoderResult::Bytes(bytes) => output.extend(bytes),
-                Utf8EncoderResult::Finished => {}
-            }
+            let processed = process_an_item(
+                Some(code_point),
+                &mut utf8_encoder,
+                &mut input_queue,
+                &mut output,
+                ErrorMode::Fatal,
+            );
+            assert!(
+                processed != ProcessResult::Error,
+                "the UTF-8 encoder cannot return error"
+            );
         }
     }
 }
@@ -340,7 +383,7 @@ pub(crate) fn encode_and_enqueue_a_chunk(
 fn convert_code_unit_to_scalar_value(
     encoder: &TextEncoderStream,
     item: u16,
-    input: &mut VecDeque<Option<u16>>,
+    input: &mut VecDeque<Option<u32>>,
 ) -> ConvertCodeUnitResult {
     // Step 1: If encoder’s leading surrogate is non-null:
     if let Some(leading_surrogate) = encoder.leading_surrogate.get() {
@@ -355,7 +398,7 @@ fn convert_code_unit_to_scalar_value(
             ));
         }
         // Step 1.4: Restore item to input.
-        input.push_front(Some(item));
+        input.push_front(Some(u32::from(item)));
         // Step 1.5: Return U+FFFD (�).
         return ConvertCodeUnitResult::Scalar(0xFFFD);
     }
