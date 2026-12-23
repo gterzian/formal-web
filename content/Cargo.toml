@@ -33,8 +33,10 @@ blitz-dom = { workspace = true, features = ["svg", "system-fonts"] }
 blitz-paint = { workspace = true, features = ["svg"] }
 blitz-traits = { workspace = true }
 cssparser = "0.38"
+brotli = "9.1.1"
 data-url = "0.3"
 encoding_rs = "0.8.44"
+flate2 = "1.1.9"
 html5ever = "0.40.1"
 ipc = { path = "../ipc" }
 ipc_messages = { path = "../ipc_messages" }

@@ -6,6 +6,7 @@ mod callback;
 pub(crate) mod dictionary;
 pub(crate) mod dom_exception;
 mod dom_string;
+mod enumeration;
 mod integer;
 pub(crate) mod promise;
 mod realm;
@@ -14,7 +15,7 @@ pub(crate) use array_index::is_array_index_key;
 pub(crate) use async_iterable::{AsyncValueIterable, create_value_async_iterator};
 pub(crate) use buffer_source::{
     AllowSharedBufferSource, Uint8Array, convert_js_to_allow_shared_buffer_source,
-    convert_js_to_uint8_array, create_uint8_array_from_bytes,
+    convert_js_to_buffer_source, convert_js_to_uint8_array, create_uint8_array_from_bytes,
 };
 #[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) use buffer_source::{get_a_copy_of_the_buffer_source, is_buffer_source};
@@ -23,6 +24,7 @@ pub(crate) use dom_string::{
     DOMString, USVString, convert_dom_string_to_js, convert_js_to_dom_string,
     convert_js_to_usv_string,
 };
+pub(crate) use enumeration::convert_js_to_enumeration;
 
 pub(crate) use callback::{
     Callback, ExceptionBehavior, call_user_objects_operation, callback_function_value,

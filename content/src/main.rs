@@ -8,6 +8,7 @@ pub mod infra;
 pub mod js;
 pub mod testutils;
 
+pub mod compression;
 pub mod dom;
 pub mod encoding;
 #[cfg(test)]
