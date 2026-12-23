@@ -3,6 +3,12 @@ use std::{cell::Cell, rc::Rc};
 
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers};
 
+use crate::encoding::text_decoder::{
+    TextDecoderStream, decode_and_enqueue_a_chunk, flush_and_enqueue,
+};
+use crate::encoding::text_encoder::{
+    TextEncoderStream, encode_and_enqueue_a_chunk, encode_and_flush,
+};
 use crate::js::{Types, create_builtin_fn_with_traced_captures};
 
 use crate::streams::{SizeAlgorithm, extract_high_water_mark, extract_size_algorithm};
@@ -167,6 +173,8 @@ pub struct TransformStreamDefaultController {
 pub(crate) enum TransformAlgorithm {
     Identity,
     JavaScript(SourceMethod),
+    TextDecoderStream(TextDecoderStream),
+    TextEncoderStream(TextEncoderStream),
 }
 
 /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm>
@@ -174,6 +182,8 @@ pub(crate) enum TransformAlgorithm {
 pub(crate) enum FlushAlgorithm {
     ReturnUndefined,
     JavaScript(SourceMethod),
+    TextDecoderStream(TextDecoderStream),
+    TextEncoderStream(TextEncoderStream),
 }
 
 /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-cancelalgorithm>
@@ -924,6 +934,18 @@ fn transform_stream_default_controller_perform_transform(
                 Err(error) => rejected_promise(error, ec)?,
             }
         }
+        Some(TransformAlgorithm::TextDecoderStream(ref decoder)) => {
+            match decode_and_enqueue_a_chunk(decoder, chunk, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
+        Some(TransformAlgorithm::TextEncoderStream(ref encoder)) => {
+            match encode_and_enqueue_a_chunk(encoder, chunk, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
         None => {
             return Err(ec.new_type_error(
                 "TransformStreamDefaultController is missing its transform algorithm",
@@ -1157,6 +1179,18 @@ fn transform_stream_default_sink_close_algorithm(
                 Err(error) => rejected_promise(error, ec)?,
             }
         }
+        Some(FlushAlgorithm::TextDecoderStream(ref decoder)) => {
+            match flush_and_enqueue(decoder, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
+        Some(FlushAlgorithm::TextEncoderStream(ref encoder)) => {
+            match encode_and_flush(encoder, ec) {
+                Ok(()) => resolved_promise(ec.value_undefined(), ec)?,
+                Err(error) => rejected_promise(error, ec)?,
+            }
+        }
         None => {
             // Immediately resolved promise
             let (promise_value, resolvers) = ec.new_promise_pending()?;
@@ -1317,6 +1351,55 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
 
     // Step 8: "Return controller.[[finishPromise]]."
     Ok(finish_promise_obj)
+}
+
+/// <https://streams.spec.whatwg.org/#transformstream-set-up>
+pub(crate) fn create_a_transform_stream(
+    transform_algorithm: TransformAlgorithm,
+    flush_algorithm: FlushAlgorithm,
+    cancel_algorithm: TransformCancelAlgorithm,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<TransformStream, Types> {
+    let stream = TransformStream::new(ec);
+    // Step 1: Let writableHighWaterMark be 1.
+    let writable_high_water_mark = 1.0;
+    // Step 2: Let writableSizeAlgorithm be an algorithm that returns 1.
+    let writable_size_algorithm = SizeAlgorithm::ReturnOne;
+    // Step 3: Let readableHighWaterMark be 0.
+    let readable_high_water_mark = 0.0;
+    // Step 4: Let readableSizeAlgorithm be an algorithm that returns 1.
+    let readable_size_algorithm = SizeAlgorithm::ReturnOne;
+    // Step 5: Let transformAlgorithmWrapper be an algorithm that runs these steps given chunk (a JavaScript value):
+    // Step 6: Let flushAlgorithmWrapper be an algorithm that runs these steps:
+    // Step 7: Let cancelAlgorithmWrapper be an algorithm that runs these steps given reason (a JavaScript value):
+    // Note: The wrapper steps for the transform, flush and cancel algorithms
+    // run where the controller invokes each algorithm, and native variants
+    // use the same resolved/rejected promise handling as the JavaScript wrappers.
+    // Step 8: Let startPromise be a promise resolved with undefined.
+    let start_promise = resolved_promise(ec.value_undefined(), ec)?;
+    // Step 9: Perform ! InitializeTransformStream(stream, startPromise, writableHighWaterMark, writableSizeAlgorithm, readableHighWaterMark, readableSizeAlgorithm).
+    initialize_transform_stream(
+        &stream,
+        start_promise,
+        writable_high_water_mark,
+        writable_size_algorithm,
+        readable_high_water_mark,
+        readable_size_algorithm,
+        ec,
+    )?;
+    // Step 10: Let controller be a new TransformStreamDefaultController.
+    let (controller, controller_object) = create_transform_stream_default_controller(ec)?;
+    // Step 11: Perform ! SetUpTransformStreamDefaultController(stream, controller, transformAlgorithmWrapper, flushAlgorithmWrapper, cancelAlgorithmWrapper).
+    set_up_transform_stream_default_controller(
+        &stream,
+        controller,
+        &controller_object,
+        transform_algorithm,
+        flush_algorithm,
+        ec,
+        cancel_algorithm,
+    );
+    Ok(stream)
 }
 
 // ---- Constructor helpers ----

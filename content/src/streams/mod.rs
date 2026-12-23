@@ -52,11 +52,12 @@ pub use strategy::{ByteLengthQueuingStrategy, CountQueuingStrategy};
 pub(crate) use strategy::{
     byte_length_size, count_size, extract_high_water_mark, extract_size_algorithm,
 };
-pub use transformstream::{TransformStream, TransformStreamDefaultController};
 pub(crate) use transformstream::{
-    construct_transform_stream, with_transform_stream_default_controller_ref,
+    FlushAlgorithm, TransformAlgorithm, TransformCancelAlgorithm, construct_transform_stream,
+    create_a_transform_stream, with_transform_stream_default_controller_ref,
     with_transform_stream_ref,
 };
+pub use transformstream::{TransformStream, TransformStreamDefaultController};
 pub use writablestream::WritableStream;
 pub(crate) use writablestream::{construct_writable_stream, with_writable_stream_ref};
 pub use writablestreamdefaultcontroller::WritableStreamDefaultController;

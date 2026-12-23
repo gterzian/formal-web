@@ -4253,6 +4253,24 @@ impl ExecutionContext<V8Types> for V8Engine {
         Ok(())
     }
 
+    fn typed_array_copy_bytes(
+        &mut self,
+        typed_array: &V8TypedArray,
+    ) -> Completion<Vec<u8>, V8Types> {
+        let isolate_id = self.isolate_id;
+        v8_engine_scope_with_context!(scope, self, &self.realm_state.realm.context, {
+            let view = local_array_buffer_view(scope, isolate_id, &typed_array.0)?;
+            let byte_length = view.byte_length();
+            let mut bytes = vec![0u8; byte_length];
+            if byte_length == 0 {
+                return Ok(bytes);
+            }
+            let copied = view.copy_contents(&mut bytes);
+            bytes.truncate(copied);
+            Ok(bytes)
+        })
+    }
+
     fn typed_array_buffer(
         &mut self,
         typed_array: &V8TypedArray,
@@ -4361,6 +4379,21 @@ impl ExecutionContext<V8Types> for V8Engine {
             let object = object_from_wrapped_value(wrap_local_value(scope, isolate_id, view));
             V8Types::object_as_typed_array(&object)
                 .ok_or_else(|| self.new_type_error("typed array construction failed"))
+        })
+    }
+
+    fn data_view_copy_bytes(&mut self, data_view: &V8DataView) -> Completion<Vec<u8>, V8Types> {
+        let isolate_id = self.isolate_id;
+        v8_engine_scope_with_context!(scope, self, &self.realm_state.realm.context, {
+            let view = local_array_buffer_view(scope, isolate_id, &data_view.0)?;
+            let byte_length = view.byte_length();
+            let mut bytes = vec![0u8; byte_length];
+            if byte_length == 0 {
+                return Ok(bytes);
+            }
+            let copied = view.copy_contents(&mut bytes);
+            bytes.truncate(copied);
+            Ok(bytes)
         })
     }
 

@@ -98,3 +98,35 @@ pub(crate) fn convert_boolean_or_add_event_listener_options<T: JsTypes + JsTypes
 
     Ok(crate::dom::BooleanOrAddEventListenerOptions::Dict(dict))
 }
+
+/// <https://webidl.spec.whatwg.org/#dictionary-to-es>
+pub(crate) fn convert_dictionary_to_js<T: JsTypes + JsTypesWithRealm>(
+    members: &[(&str, T::JsValue)],
+    ec: &mut dyn ExecutionContext<T>,
+) -> Completion<T::JsObject, T> {
+    // Step 1: Let O be OrdinaryObjectCreate(%Object.prototype%).
+    let realm = ec.current_realm();
+    let intrinsics = ec.realm_intrinsics(&realm);
+    let object = ec.create_plain_object(Some(&intrinsics.object_prototype));
+    // Step 2: Let dictionaries be a list consisting of D and all of D’s inherited dictionaries, in order from least to most derived.
+    // Note: Callers pass only the members of this dictionary; it has no inherited dictionaries.
+    // Step 3: For each dictionary dictionary in dictionaries, in order:
+    // Step 3.1: For each dictionary member member declared on dictionary, in lexicographical order:
+    let mut sorted_members: Vec<(&str, T::JsValue)> = members
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .collect();
+    sorted_members.sort_by_key(|(key, _)| *key);
+    for (key, value) in sorted_members {
+        // Step 3.1.1: Let key be the identifier of member.
+        let property_key = ec.property_key_from_str(key);
+        // Step 3.1.2: If V[key] exists, then:
+        // Note: Callers pass only members that exist in V.
+        // Step 3.1.2.1: Let idlValue be V[key].
+        // Step 3.1.2.2: Let value be the result of converting idlValue to a JavaScript value.
+        // Step 3.1.2.3: Perform ! CreateDataPropertyOrThrow(O, key, value).
+        ec.create_data_property(object.clone(), property_key, value)?;
+    }
+    // Step 4: Return O.
+    Ok(object)
+}

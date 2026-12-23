@@ -46,3 +46,39 @@ pub(crate) fn convert_dom_string_to_js(
     // The result of converting an IDL DOMString value to a JavaScript value is the String value that represents the same sequence of code units that the IDL DOMString represents.
     ec.value_from_string(ec.js_string_from_utf16(value.code_units()))
 }
+
+/// <https://webidl.spec.whatwg.org/#idl-USVString>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct USVString {
+    scalar_values: Vec<char>,
+}
+
+impl USVString {
+    pub(crate) fn empty() -> Self {
+        Self {
+            scalar_values: Vec::new(),
+        }
+    }
+
+    pub(crate) fn scalar_values(&self) -> &[char] {
+        &self.scalar_values
+    }
+
+    fn from_dom_string(value: &DOMString) -> Self {
+        let scalar_values = char::decode_utf16(value.code_units().iter().copied())
+            .map(|scalar| scalar.unwrap_or('\u{FFFD}'))
+            .collect();
+        Self { scalar_values }
+    }
+}
+
+/// <https://webidl.spec.whatwg.org/#js-USVString>
+pub(crate) fn convert_js_to_usv_string(
+    value: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<USVString, Types> {
+    // Step 1: Let string be the result of converting V to a DOMString.
+    let string = convert_js_to_dom_string(value, ec)?;
+    // Step 2: Return an IDL USVString value that is the result of converting string to a sequence of scalar values.
+    Ok(USVString::from_dom_string(&string))
+}

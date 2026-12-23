@@ -534,6 +534,11 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
         typed_array: &T::TypedArray,
     ) -> Option<TypedArrayElementType>;
 
+    /// Copy the bytes of a TypedArray view into a new byte sequence.
+    ///
+    /// Returns the empty sequence when the viewed ArrayBuffer is detached.
+    fn typed_array_copy_bytes(&mut self, typed_array: &T::TypedArray) -> Completion<Vec<u8>, T>;
+
     /// <https://tc39.es/ecma262/#sec-typedarraycreate>
     /// Create a new TypedArray view backed by the given ArrayBuffer.
     fn construct_typed_array_view(
@@ -559,6 +564,11 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
     /// <https://tc39.es/ecma262/#sec-getdataviewbytelength>
     /// Get the byte length of a DataView.
     fn data_view_byte_length(&mut self, data_view: &T::DataView) -> Completion<u64, T>;
+
+    /// Copy the bytes of a DataView into a new byte sequence.
+    ///
+    /// Returns the empty sequence when the viewed ArrayBuffer is detached.
+    fn data_view_copy_bytes(&mut self, data_view: &T::DataView) -> Completion<Vec<u8>, T>;
 
     /// <https://tc39.es/ecma262/#sec-construct>
     /// Construct a DataView backed by the given ArrayBuffer.

@@ -121,6 +121,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     use crate::dom::{
         AbortController, AbortSignal, DOMException, Document, Element, Event, EventTarget, Node,
     };
+    use crate::encoding::{TextDecoder, TextDecoderStream, TextEncoder, TextEncoderStream};
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
@@ -242,6 +243,10 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(WritableStreamDefaultWriter);
     reg!(TransformStream);
     reg!(TransformStreamDefaultController);
+    reg!(TextDecoder);
+    reg!(TextEncoder);
+    reg!(TextDecoderStream);
+    reg!(TextEncoderStream);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
@@ -490,6 +495,7 @@ fn setup_worker_realm(
     use crate::dom::{
         AbortController, AbortSignal, DOMException, Document, Element, Event, EventTarget, Node,
     };
+    use crate::encoding::{TextDecoder, TextDecoderStream, TextEncoder, TextEncoderStream};
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
@@ -617,6 +623,10 @@ fn setup_worker_realm(
     reg!(WritableStreamDefaultWriter);
     reg!(TransformStream);
     reg!(TransformStreamDefaultController);
+    reg!(TextDecoder);
+    reg!(TextEncoder);
+    reg!(TextDecoderStream);
+    reg!(TextEncoderStream);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
