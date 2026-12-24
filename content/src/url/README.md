@@ -3,7 +3,9 @@
 Implements the URL Standard: URL records, the basic URL parser state machine,
 host parsing (IPv4, IPv6, IDNA through `idna`), percent-encoding, the
 `application/x-www-form-urlencoded` parser and serializer, and the `URL` and
-`URLSearchParams` platform objects with their Web IDL bindings.
+`URLSearchParams` platform objects with their Web IDL bindings.  It also
+implements the URL Pattern Standard: `URLPattern`, its constructor-string and
+pattern-string parsers, `URLPatternInit` processing, and canonicalization.
 
 ## Guidance
 
@@ -21,6 +23,11 @@ host parsing (IPv4, IPv6, IDNA through `idna`), percent-encoding, the
 - IDNA goes through `host::domain_parser`: ASCII domains are lowercased
   directly as the spec requires; non-ASCII domains go through ToASCII. Keep
   the forbidden-domain-code-point check after ToASCII.
+- `URLPattern` components keep their compiled regular expression as source and
+  flags and construct the `RegExp` through the execution context when matching,
+  so the domain struct holds no JS object besides its reflector. Compilation
+  still constructs the `RegExp` once to reject invalid patterns with a
+  `TypeError`.
 
 ## Known gaps
 

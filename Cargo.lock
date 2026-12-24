@@ -1100,6 +1100,7 @@ dependencies = [
  "stylo",
  "stylo_dom",
  "stylo_traits",
+ "unicode-ident",
  "url",
  "uuid",
  "verification",

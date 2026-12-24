@@ -2,6 +2,8 @@
 //!
 //! <https://url.spec.whatwg.org/>
 
+mod url_pattern;
+
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::js::Types;
