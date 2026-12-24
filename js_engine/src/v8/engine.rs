@@ -237,6 +237,7 @@ struct CapturedIntrinsics {
     regexp_unicode: V8Function,
     regexp_unicode_sets: V8Function,
     regexp_sticky: V8Function,
+    regexp_exec: V8Function,
     species_symbol: V8Symbol,
 }
 
@@ -1431,6 +1432,7 @@ impl V8Engine {
             regexp_unicode: self.intrinsic_getter("RegExp.prototype", "unicode"),
             regexp_unicode_sets: self.intrinsic_getter("RegExp.prototype", "unicodeSets"),
             regexp_sticky: self.intrinsic_getter("RegExp.prototype", "sticky"),
+            regexp_exec: self.intrinsic_function("RegExp.prototype.exec"),
             species_symbol,
         };
         realm_state.captured.replace(Some(captured));
@@ -4549,6 +4551,40 @@ impl ExecutionContext<V8Types> for V8Engine {
             }
         }
         Ok(flags)
+    }
+
+    fn regexp_create(&mut self, pattern: V8Value, flags: V8Value) -> Completion<V8Object, V8Types> {
+        let realm = self.current_realm();
+        let intrinsics = self.realm_intrinsics(&realm);
+        self.construct(intrinsics.regexp, &[pattern, flags], None)
+    }
+
+    fn regexp_builtin_exec(
+        &mut self,
+        regexp: &V8Object,
+        input: V8String,
+    ) -> Completion<Option<Vec<Option<String>>>, V8Types> {
+        let exec = self.captured_intrinsic(|captured| captured.regexp_exec.clone());
+        let this_value = V8Types::value_from_object(regexp.clone());
+        let input_value = self.value_from_string(input);
+        let result = EcmascriptHost::call(self, &exec.0, &this_value, &[input_value])?;
+        if V8Types::value_is_null(&result) {
+            return Ok(None);
+        }
+        let result_object = V8Types::value_as_object(&result)
+            .ok_or_else(|| self.new_type_error("RegExpBuiltinExec result is not an object"))?;
+        let length_value = EcmascriptHost::get(self, &result_object, "length")?;
+        let length = self.to_uint32(length_value)?;
+        let mut captures = Vec::with_capacity(length as usize);
+        for index in 0..length {
+            let value = EcmascriptHost::get(self, &result_object, &index.to_string())?;
+            if V8Types::value_is_undefined(&value) {
+                captures.push(None);
+            } else {
+                captures.push(Some(self.to_rust_string(value)?));
+            }
+        }
+        Ok(Some(captures))
     }
 
     fn map_get_entries(&mut self, map: &V8Map) -> Completion<Vec<(V8Value, V8Value)>, V8Types> {

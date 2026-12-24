@@ -3,6 +3,7 @@ use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesWithRealm};
 use crate::dom::AbortSignal;
 use crate::js::Types;
 use crate::url::UrlSearchParamsInit;
+use crate::url_pattern::{UrlPatternInit, UrlPatternInput, UrlPatternOptions};
 use crate::webidl::{
     convert_js_to_record, convert_js_to_sequence, convert_js_to_usv_string,
     create_sequence_from_iterable,
@@ -222,6 +223,121 @@ pub(crate) fn convert_js_to_url_search_params_init(
         value.clone(),
         ec,
     )?))
+    // Step 16: If types includes a numeric type and bigint, then return the result of converting V to either that numeric type or bigint.
+    // Step 17: If types includes a numeric type, then return the result of converting V to that numeric type.
+    // Step 18: If types includes boolean, then return the result of converting V to boolean.
+    // Step 19: If types includes bigint, then return the result of converting V to bigint.
+    // Step 20: Throw a TypeError.
+    // Note: Step 15 always returns for this union type, so Steps 16–20 are unreachable.
+}
+
+fn url_pattern_init_string_member(
+    name: &str,
+    access: &DictionaryAccess<Types>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Option<String>, Types> {
+    let Some(value) = access.get_member(name, ec)? else {
+        return Ok(None);
+    };
+    let string = convert_js_to_usv_string(value, ec)?;
+    Ok(Some(string.to_rust_string()))
+}
+
+/// <https://webidl.spec.whatwg.org/#js-dictionary>
+pub(crate) fn convert_js_to_url_pattern_init(
+    value: &<Types as JsTypes>::JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<UrlPatternInit, Types> {
+    let access = convert_js_to_dictionary::<Types>(value, ec)?;
+    Ok(UrlPatternInit {
+        base_url: url_pattern_init_string_member("baseURL", &access, ec)?,
+        hash: url_pattern_init_string_member("hash", &access, ec)?,
+        hostname: url_pattern_init_string_member("hostname", &access, ec)?,
+        password: url_pattern_init_string_member("password", &access, ec)?,
+        pathname: url_pattern_init_string_member("pathname", &access, ec)?,
+        port: url_pattern_init_string_member("port", &access, ec)?,
+        protocol: url_pattern_init_string_member("protocol", &access, ec)?,
+        search: url_pattern_init_string_member("search", &access, ec)?,
+        username: url_pattern_init_string_member("username", &access, ec)?,
+    })
+}
+
+/// <https://webidl.spec.whatwg.org/#js-dictionary>
+pub(crate) fn convert_js_to_url_pattern_options(
+    value: &<Types as JsTypes>::JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<UrlPatternOptions, Types> {
+    let access = convert_js_to_dictionary::<Types>(value, ec)?;
+    let mut options = UrlPatternOptions::default();
+    if let Some(ignore_case) = access.get_member("ignoreCase", ec)? {
+        options.ignore_case = ec.to_boolean(&ignore_case);
+    }
+    Ok(options)
+}
+
+/// <https://webidl.spec.whatwg.org/#js-union>
+pub(crate) fn convert_js_to_url_pattern_input(
+    value: <Types as JsTypes>::JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<UrlPatternInput, Types> {
+    // Step 1: If the union type includes undefined and V is undefined, then return the unique undefined value.
+    // Step 2: If the union type includes a nullable type and V is null or undefined, then return the IDL value null.
+    // Step 3: Let types be the flattened member types of the union type.
+    // Step 4: If V is null or undefined, then:
+    // Step 4.1: If types includes a dictionary type, then return the result of converting V to that dictionary type.
+    if Types::value_is_undefined(&value) || Types::value_is_null(&value) {
+        return Ok(UrlPatternInput::Init(convert_js_to_url_pattern_init(
+            &value, ec,
+        )?));
+    }
+    // Step 5: If V is a platform object, then:
+    // Step 5.1: If types includes an interface type that V implements, then return the IDL value that is a reference to the object V.
+    // Step 5.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no interface or object type, so Steps 5.1–5.2 do not return.
+    // Step 6: If V is an Object, V has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is false, then:
+    // Step 6.1: If types includes ArrayBuffer, then return the result of converting V to ArrayBuffer.
+    // Step 6.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no ArrayBuffer or object type.
+    // Step 7: If V is an Object, V, has an [[ArrayBufferData]] internal slot, and IsSharedArrayBuffer(V) is true, then:
+    // Step 7.1: If types includes SharedArrayBuffer, then return the result of converting V to SharedArrayBuffer.
+    // Step 7.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no SharedArrayBuffer or object type.
+    // Step 8: If V is an Object and V has a [[DataView]] internal slot, then:
+    // Step 8.1: If types includes DataView, then return the result of converting V to DataView.
+    // Step 8.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no DataView or object type.
+    // Step 9: If V is an Object and V has a [[TypedArrayName]] internal slot, then:
+    // Step 9.1: If types includes a typed array type whose name is the value of V’s [[TypedArrayName]] internal slot, then return the result of converting V to that type.
+    // Step 9.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no typed array or object type.
+    // Step 10: If IsCallable(V) is true, then:
+    // Step 10.1: If types includes a callback function type, then return the result of converting V to that callback function type.
+    // Step 10.2: If types includes object, then return the IDL value that is a reference to the object V.
+    // Note: This union has no callback function or object type.
+    // Step 11: If V is an Object, then:
+    if Types::value_as_object(&value).is_some() {
+        // Step 11.1: If types includes an async sequence type, then:
+        // Note: This union has no async sequence type.
+        // Step 11.2: If types includes a sequence type, then:
+        // Note: This union has no sequence type.
+        // Step 11.3: If types includes a frozen array type, then:
+        // Note: This union has no frozen array type.
+        // Step 11.4: If types includes a dictionary type, then return the result of converting V to that dictionary type.
+        return Ok(UrlPatternInput::Init(convert_js_to_url_pattern_init(
+            &value, ec,
+        )?));
+    }
+    // Step 12: If V is a Boolean, then:
+    // Step 12.1: If types includes boolean, then return the result of converting V to boolean.
+    // Step 13: If V is a Number, then:
+    // Step 13.1: If types includes a numeric type, then return the result of converting V to that numeric type.
+    // Step 14: If V is a BigInt, then:
+    // Step 14.1: If types includes bigint, then return the result of converting V to a bigint.
+    // Note: This union includes no boolean, numeric, or bigint type.
+    // Step 15: If types includes a string type, then return the result of converting V to that type.
+    Ok(UrlPatternInput::String(
+        convert_js_to_usv_string(value, ec)?.to_rust_string(),
+    ))
     // Step 16: If types includes a numeric type and bigint, then return the result of converting V to either that numeric type or bigint.
     // Step 17: If types includes a numeric type, then return the result of converting V to that numeric type.
     // Step 18: If types includes boolean, then return the result of converting V to boolean.

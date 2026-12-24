@@ -8,6 +8,7 @@ pub mod infra;
 pub mod js;
 pub mod testutils;
 pub(crate) mod url;
+pub(crate) mod url_pattern;
 
 pub mod compression;
 pub mod dom;

@@ -2067,6 +2067,50 @@ impl ExecutionContext<BoaTypes> for BoaContext {
         Ok(flags)
     }
 
+    fn regexp_create(
+        &mut self,
+        pattern: JsValue,
+        flags: JsValue,
+    ) -> Completion<JsObject, BoaTypes> {
+        let regexp = into_completion(
+            JsRegExp::new(pattern, flags, &mut self.context),
+            &mut self.context,
+        )?;
+        Ok(regexp.into())
+    }
+
+    fn regexp_builtin_exec(
+        &mut self,
+        regexp: &JsObject,
+        input: boa_engine::JsString,
+    ) -> Completion<Option<Vec<Option<String>>>, BoaTypes> {
+        let js_regexp = into_completion(JsRegExp::from_object(regexp.clone()), &mut self.context)?;
+        let Some(array) =
+            into_completion(js_regexp.exec(input, &mut self.context), &mut self.context)?
+        else {
+            return Ok(None);
+        };
+        let length = into_completion(array.length(&mut self.context), &mut self.context)?;
+        let mut captures = Vec::with_capacity(length as usize);
+        for index in 0..length {
+            let value =
+                into_completion(array.at(index as i64, &mut self.context), &mut self.context)?;
+            if value.is_undefined() {
+                captures.push(None);
+            } else {
+                let string = value.as_string().ok_or_else(|| {
+                    JsValue::from(
+                        JsNativeError::typ()
+                            .with_message("RegExp exec result capture is not a string")
+                            .into_opaque(&mut self.context),
+                    )
+                })?;
+                captures.push(Some(string.to_std_string_escaped()));
+            }
+        }
+        Ok(Some(captures))
+    }
+
     // ── §24.1 Map ────────────────────────────────────────────────────────
 
     fn map_get_entries(&mut self, map: &JsMap) -> Completion<Vec<(JsValue, JsValue)>, BoaTypes> {
