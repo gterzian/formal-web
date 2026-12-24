@@ -47,8 +47,11 @@ after warm-up and after every 60-frame batch. p50, p95, p99 and max frame
 latency, peak process-tree RSS, and RSS growth are published as separate
 CodSpeed benchmarks because the walltime instrument only uploads timings. The
 run fails when process-tree RSS grows by more than 64 MiB over the measured
-run, exceeds its warm-up baseline by more than 128 MiB, or when helper
-processes remain alive after the provider shuts down.
+run, exceeds its warm-up baseline by more than 128 MiB, when the process-tree
+snapshot cannot be taken, or when helper processes remain alive after the
+provider shuts down. A local `cargo bench` run prints Criterion's change
+against the previous local run together with the per-frame distribution and
+process-tree memory summary.
 
 Build the helper executables in release mode first, then run the benchmark;
 `cargo bench` does not rebuild them. On macOS the default build uses V8,
@@ -86,16 +89,17 @@ surfaces the user-agent and helper-process logs of a run.
 The CodSpeed walltime path compiles the benchmark with its patched Criterion
 (`cargo codspeed build -m walltime -p webview --bench frame_latency`), then
 runs it (`cargo codspeed run -m walltime -p webview --bench frame_latency`).
-Only the `run` command starts the engine and its helper processes. The memory
-path builds and runs the same benchmark with `-m memory`: the benchmark takes
-the Criterion `.iter` path instead of `.iter_custom`, and CodSpeed's eBPF
-memory instrument tracks the whole process tree's allocations and peak RSS.
+Only the `run` command starts the engine and its helper processes. Set
+`CODSPEED_ENV=1` on a local run so the synthetic latency/memory metrics are
+written to the CodSpeed results directory, matching what the CI action does.
+The memory path builds and runs the same benchmark with `-m memory`: the
+benchmark takes the Criterion `.iter` path instead of `.iter_custom`, and
+CodSpeed's eBPF memory instrument tracks the whole process tree's allocations
+and peak RSS.
 
-The `frame-latency` job in `.github/workflows/codspeed.yml` runs the walltime
-path on the CodSpeed macro runner
-`codspeed-macro-x64-ryzen-9950x-ubuntu-24-04`; keep that label fixed so
-CodSpeed compares against the same machine over time. The
-`frame-latency-memory` job runs the memory path on `ubuntu-24.04` (the eBPF
-memory instrument is deterministic on standard runners). Both jobs fail when
-the benchmark or its memory/teardown assertions fail, and CodSpeed reports the
-performance comparison check against the branch baseline.
+The `Benchmarks` job in `.github/workflows/codspeed.yml` runs both modes on
+the CodSpeed macro runner `codspeed-macro-x64-ryzen-9950x-ubuntu-24-04`
+through one action invocation with `mode: walltime,memory`; keep that label
+fixed so CodSpeed compares against the same machine over time. The job fails
+when the benchmark or its memory/teardown assertions fail, and CodSpeed
+reports the performance comparison check against the branch baseline.

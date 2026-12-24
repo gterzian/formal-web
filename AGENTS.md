@@ -878,9 +878,15 @@ At the end of each task, run the following steps **in order**:
    Two engines run WPT: V8 (default) and Boa (opt-in).  Local end-of-task runs
    use macOS with the default fast-path features (V8, IOSurface/AVFoundation,
    CoreVideo display link, CPU readback only where the platform requires it);
-   `.github/workflows/codspeed.yml` runs the same benchmarks on Ubuntu with
-   Boa, GStreamer, CPU readback and software Vulkan.  Run Boa locally with
+   `.github/workflows/codspeed.yml` runs both benchmarks in one `Benchmarks`
+   job on Ubuntu through a single CodSpeed action invocation with
+   `mode: walltime,memory`, using Boa, GStreamer, CPU readback and software
+   Vulkan; walltime runs the frame and WPT benchmarks and memory runs the
+   frame benchmark.  Run Boa locally with
    `--no-default-features --features boa,media` when checking that backend.
+   `CODSPEED_ENV=1` makes local `cargo codspeed run` write the raw walltime
+   results and synthetic metrics to the CodSpeed results directory instead of
+   reporting that no benchmarks were found.
 
    - **Frame latency benchmark (macOS)** — Builds the helper processes with
      the default macOS features and runs the benchmark through CodSpeed's
@@ -889,15 +895,16 @@ At the end of each task, run the following steps **in order**:
      ```bash
      rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net
      rustup run 1.95.0 cargo codspeed build --locked -m walltime -p webview --bench frame_latency
-     rustup run 1.95.0 cargo codspeed run -m walltime -p webview --bench frame_latency
+     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p webview --bench frame_latency
      ```
 
-     Review the printed p50/p95/p99/max frame latencies and process-tree RSS
-     summary.  The run fails on static or unrendered frames, RSS growth beyond
-     its leak threshold, or helper processes left behind; treat a leak
-     assertion as a bug to fix before finishing.  The CodSpeed memory
-     instrument (`-m memory`) is Linux-only and runs in CI's
-     `frame-latency-memory` job.
+     Review Criterion's change against the previous local run, the printed
+     p50/p95/p99/max frame latencies, and the process-tree RSS summary.  The
+     run fails on static or unrendered frames, an unreadable process-tree
+     snapshot, RSS growth beyond its leak threshold, or helper processes left
+     behind; treat a leak assertion as a bug to fix before finishing.  The
+     CodSpeed memory instrument (`-m memory`) is Linux-only and runs in the
+     same CI job.
 
    - **WPT run through CodSpeed (macOS)** — Builds the runner and default
      macOS binaries, then runs the default WPT selection through the CodSpeed
@@ -906,15 +913,18 @@ At the end of each task, run the following steps **in order**:
      ```bash
      rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
      rustup run 1.95.0 cargo codspeed build --locked -m walltime -p wpt_runner --bench wpt_run
-     rustup run 1.95.0 cargo codspeed run -m walltime -p wpt_runner --bench wpt_run
+     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p wpt_runner --bench wpt_run
      ```
 
-     The run fails on unexpected WPT results and on surviving browser helper
-     processes; review the printed elapsed time and peak process-tree RSS and
-     fix leaks before finishing.  The WPT runner requires a working Python 3
-     with a functioning `ssl` module and `venv` support. If the run fails with
-     a Python-related error, check `tests/wpt_runner/README.md` for debugging
-     guidance.
+     The benchmark reports time per executed test, so adding tests to the
+     default selection does not inflate the comparison; review the printed
+     per-test time and its change against the previous local run, peak RSS,
+     and settled RSS growth.  The run fails on unexpected WPT results, RSS
+     growth beyond its leak threshold, and surviving browser helper processes;
+     fix any leak assertion before finishing.  The WPT runner requires a
+     working Python 3 with a functioning `ssl` module and `venv` support. If
+     the run fails with a Python-related error, check
+     `tests/wpt_runner/README.md` for debugging guidance.
 
    - **Spec verification** — Validates all TLA+ spec traces (Navigation, RenderingOpportunity, etc.) via the headless verification script (no GUI needed, fully automated):
 
