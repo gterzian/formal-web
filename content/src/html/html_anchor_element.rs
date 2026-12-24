@@ -6,7 +6,7 @@ use ipc::IpcSender;
 
 use ipc_messages::content::{Event as ContentEvent, NavigableId, UserNavigationInvolvement};
 use js_engine::{ExecutionContext, gc_struct};
-use url::Url;
+use url_crate::Url;
 
 use crate::html::{
     ActivationBehavior, GlobalScope, HTMLElement, HyperlinkElementUtils, navigate,

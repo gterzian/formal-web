@@ -18,7 +18,7 @@ use ipc_messages::content::{
 use ipc_messages::network::Request as NetworkRequest;
 use log::error;
 use style::stylesheets::Origin;
-use url::Url;
+use url_crate::Url;
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
 use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};

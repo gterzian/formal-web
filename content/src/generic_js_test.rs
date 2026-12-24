@@ -710,7 +710,7 @@ mod tests {
     use js_engine::gc::gc_cell_new;
     use js_engine::records::RealmIntrinsics;
     use js_engine::{EcmascriptHost, ExecutionContext, JsEngine, Numeric};
-    use url::Url;
+    use url_crate::Url;
 
     use crate::dom::{DOMException, EventTarget};
     use crate::html::structured_data::safe_passing_of_structured_data::{

@@ -9,7 +9,7 @@ use ipc_messages::content::{
     DocumentFetchId, DocumentId, ImageElementId, ImageEvent, ImageIdentifier, ResourcePartitionKey,
 };
 use log::error;
-use url::Url;
+use url_crate::Url;
 
 use crate::html::document_load::LoadEventDelayHolder;
 use crate::html::document_providers::DocumentProviders;

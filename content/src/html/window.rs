@@ -9,7 +9,7 @@ use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use ipc_messages::sandboxing::SandboxingFlagSet;
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
-use url::Url;
+use url_crate::Url;
 
 use crate::js::{Engine, Types};
 
@@ -439,7 +439,8 @@ pub(crate) fn window_post_message_steps(
         //           targetOrigin.
         // Step 5.2: If parsedURL is failure, then throw a "SyntaxError"
         //           DOMException.
-        let parsed_url = url::Url::parse(&target_origin).map_err(|_| syntax_error_value(ec))?;
+        let parsed_url =
+            url_crate::Url::parse(&target_origin).map_err(|_| syntax_error_value(ec))?;
 
         // Step 5.3: Set targetOrigin to parsedURL's origin.
         target_origin = parsed_url.origin().unicode_serialization();
@@ -497,7 +498,7 @@ pub(crate) fn window_open_steps(
         // Step 4.1: "Set urlRecord to the result of encoding-parsing a URL
         //            given url, relative to sourceDocument."
         // <https://html.spec.whatwg.org/#encoding-parsing-a-url>
-        let resolved = match url::Url::parse(url) {
+        let resolved = match url_crate::Url::parse(url) {
             Ok(absolute) => Some(absolute),
             Err(_) => global_scope
                 .creation_url()

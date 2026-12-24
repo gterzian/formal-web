@@ -43,7 +43,7 @@ impl CSS {
         let declaration_text = format!("{property}: {value}");
         let declaration = Declaration(declaration_text);
         let url_data = UrlExtraData(ServoArc::new(
-            url::Url::parse("about:blank").expect("about:blank is a valid URL"),
+            url_crate::Url::parse("about:blank").expect("about:blank is a valid URL"),
         ));
         let mut context = parser_context_for_supports(&url_data);
         declaration.eval(&mut context)
@@ -52,7 +52,7 @@ impl CSS {
     /// <https://drafts.csswg.org/css-conditional-3/#dom-css-supports-conditiontext-conditiontext>
     pub(crate) fn supports_condition(condition_text: &str) -> bool {
         let url_data = UrlExtraData(ServoArc::new(
-            url::Url::parse("about:blank").expect("about:blank is a valid URL"),
+            url_crate::Url::parse("about:blank").expect("about:blank is a valid URL"),
         ));
         let mut context = parser_context_for_supports(&url_data);
 

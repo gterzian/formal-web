@@ -1864,6 +1864,9 @@ impl V8Engine {
             async_iterator_prototype: self.intrinsic_object(
                 "Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype)",
             ),
+            iterator_prototype: self.intrinsic_object(
+                "Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))",
+            ),
         }
     }
 

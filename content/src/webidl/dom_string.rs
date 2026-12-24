@@ -82,3 +82,15 @@ pub(crate) fn convert_js_to_usv_string(
     // Step 2: Return an IDL USVString value that is the result of converting string to a sequence of scalar values.
     Ok(USVString::from_dom_string(&string))
 }
+
+impl USVString {
+    pub(crate) fn from_str(value: &str) -> Self {
+        Self {
+            scalar_values: value.chars().collect(),
+        }
+    }
+
+    pub(crate) fn to_rust_string(&self) -> String {
+        self.scalar_values.iter().collect()
+    }
+}

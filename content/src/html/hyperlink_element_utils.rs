@@ -1,4 +1,4 @@
-use url::{Url, quirks};
+use url_crate::{Url, quirks};
 
 /// <https://html.spec.whatwg.org/#hyperlinkelementutils>
 pub(crate) trait HyperlinkElementUtils {

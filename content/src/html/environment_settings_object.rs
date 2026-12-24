@@ -7,7 +7,7 @@ use ipc_messages::content::{
     DocumentId, Event as ContentEvent, NavigableId, WindowTimerKey, WorkerId,
 };
 pub use ipc_messages::origin::Origin;
-use url::Url;
+use url_crate::Url;
 
 use crate::html::event_loop::EventLoopTaskSources;
 use crate::html::{SandboxingFlagSet, TimerHandler, Window};

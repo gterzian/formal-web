@@ -5,7 +5,7 @@ use data_url::DataUrl;
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
-use url::Url;
+use url_crate::Url;
 
 use crate::dom::event::{EventTarget, EventTargetAccess};
 use crate::html::GlobalScope;

@@ -13,7 +13,7 @@ use blitz_traits::NodeId;
 use html5ever::{local_name, ns};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{ExecutionContext, gc_struct};
-use url::Url;
+use url_crate::Url;
 
 use crate::{
     ContentDocument, ContentProcess, NavigableContainerState,

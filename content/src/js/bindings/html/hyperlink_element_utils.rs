@@ -1,4 +1,4 @@
-use url::Url;
+use url_crate::Url;
 
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 type JsObject = <crate::js::Types as JsTypes>::JsObject;

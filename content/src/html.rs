@@ -1,6 +1,6 @@
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use std::{cell::RefCell, rc::Rc};
-use url::Url;
+use url_crate::Url;
 
 use crate::js::platform_objects::with_global_scope;
 use crate::js::{Engine, Types};

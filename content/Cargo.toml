@@ -52,7 +52,7 @@ style = { version = "0.24.0", package = "stylo" }
 style_dom = { version = "0.24.0", package = "stylo_dom" }
 style_traits = { version = "0.24.0", package = "stylo_traits" }
 crossbeam-channel = "0.5"
-url = "2"
+url_crate = { package = "url", version = "2" }
 uuid = { version = "1", features = ["serde", "v4"] }
 xml5ever = "0.40.0"
 verification = { path = "../verification" }
@@ -64,3 +64,4 @@ js_engine = { path = "../js_engine", default-features = false }
 boa_engine = { git = "https://github.com/boa-dev/boa", rev = "bea404d173bf74a64b7c7ae39b1bc2da639abeee", default-features = false, features = ["experimental"], optional = true }
 boa_gc = { git = "https://github.com/boa-dev/boa", rev = "bea404d173bf74a64b7c7ae39b1bc2da639abeee", features = ["thin-vec", "boa_string"], optional = true }
 wasmtime = { version = "45.0.2", optional = true }
+idna = "1.1.0"

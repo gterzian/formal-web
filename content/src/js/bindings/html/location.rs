@@ -13,7 +13,7 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 /// <https://html.spec.whatwg.org/#entry-settings-object>
 struct EntrySettingsObject {
     /// <https://html.spec.whatwg.org/#api-base-url>
-    api_base_url: url::Url,
+    api_base_url: url_crate::Url,
     /// <https://html.spec.whatwg.org/#concept-settings-object-origin>
     origin: Origin,
 }

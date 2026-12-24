@@ -29,6 +29,19 @@ pub(crate) fn get_an_encoding(label: &DOMString) -> Option<Encoding> {
     encoding_rs::Encoding::for_label(&bytes)
 }
 
+/// <https://encoding.spec.whatwg.org/#get-an-output-encoding>
+pub(crate) fn get_an_output_encoding(encoding: Encoding) -> Encoding {
+    // If encoding is replacement or UTF-16BE/LE, then return UTF-8.
+    if encoding == encoding_rs::REPLACEMENT
+        || encoding == encoding_rs::UTF_16BE
+        || encoding == encoding_rs::UTF_16LE
+    {
+        return encoding_rs::UTF_8;
+    }
+    // Return encoding.
+    encoding
+}
+
 pub(crate) fn encoding_name_lowercased(encoding: Encoding) -> String {
     encoding.name().to_ascii_lowercase()
 }

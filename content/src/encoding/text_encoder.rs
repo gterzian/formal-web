@@ -9,7 +9,7 @@ use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::encoding::encoders_and_decoders::{
-    ErrorMode, Handler, HandlerOutcome, HandlerResult, ProcessResult, process_an_item,
+    ErrorMode, Handler, HandlerResult, ProcessResult, Utf8Encoder, process_an_item,
 };
 use crate::js::Types;
 use crate::streams::{
@@ -30,10 +30,6 @@ pub(crate) struct TextEncoderEncodeIntoResult {
     pub(crate) written: u64,
 }
 
-/// <https://encoding.spec.whatwg.org/#utf-8-encoder>
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Utf8Encoder;
-
 /// <https://encoding.spec.whatwg.org/#create-a-uint8array-object>
 fn create_a_uint8_array_object(
     output: Vec<u8>,
@@ -51,58 +47,6 @@ fn create_a_uint8_array_object(
 fn scalar_value_from_surrogates(leading: u16, trailing: u16) -> u32 {
     // To obtain a scalar value from surrogates, given leading (a leading surrogate) and trailing (a trailing surrogate), return 0x10000 + ((leading − 0xD800) << 10) + (trailing − 0xDC00).
     0x10000 + ((u32::from(leading) - 0xD800) << 10) + (u32::from(trailing) - 0xDC00)
-}
-
-/// <https://encoding.spec.whatwg.org/#utf-8-encoder>
-fn utf_8_encoder_handler(code_point: Option<u32>) -> HandlerResult<u8> {
-    // Note: The handler takes an input I/O queue that the UTF-8 encoder does
-    // not use, so the queue parameter is omitted.
-    // Step 1: If codePoint is end-of-queue, then return finished.
-    let Some(code_point) = code_point else {
-        return HandlerResult::Finished;
-    };
-    // Step 2: If codePoint is an ASCII code point, then return a byte whose value is codePoint.
-    if code_point <= 0x7F {
-        return HandlerResult::Items(vec![code_point as u8]);
-    }
-    // Step 3: Let count and offset be based on the range codePoint is in:
-    let (mut count, offset) = if (0x80..=0x7FF).contains(&code_point) {
-        (1, 0xC0)
-    } else if (0x800..=0xFFFF).contains(&code_point) {
-        (2, 0xE0)
-    } else {
-        (3, 0xF0)
-    };
-    // Step 4: Let bytes be a byte sequence whose first byte is (codePoint >> (6 × count)) + offset.
-    let mut bytes = vec![((code_point >> (6 * count)) + offset) as u8];
-    // Step 5: While count is greater than 0:
-    while count > 0 {
-        // Step 5.1: Let temp be codePoint >> (6 × (count − 1)).
-        let temp = code_point >> (6 * (count - 1));
-        // Step 5.2: Append to bytes 0x80 | (temp & 0x3F).
-        bytes.push((0x80 | (temp & 0x3F)) as u8);
-        // Step 5.3: Decrease count by one.
-        count -= 1;
-    }
-    // Step 6: Return bytes bytes, in order.
-    HandlerResult::Items(bytes)
-}
-
-impl Handler for Utf8Encoder {
-    type Output = u8;
-
-    const IS_ENCODER: bool = true;
-
-    fn handle(&mut self, item: Option<u32>) -> HandlerOutcome<u8> {
-        HandlerOutcome {
-            result: utf_8_encoder_handler(item),
-            restore_item: false,
-        }
-    }
-
-    fn replacement_item() -> u8 {
-        unreachable!("the UTF-8 encoder cannot return error")
-    }
 }
 
 /// <https://encoding.spec.whatwg.org/#textencoder>
@@ -154,11 +98,11 @@ impl TextEncoder {
             );
             // Step 3.3: Assert: result is not an error.
             assert!(
-                result != ProcessResult::Error,
+                !matches!(result, ProcessResult::Error(_)),
                 "the UTF-8 encoder cannot return error"
             );
             // Step 3.4: If result is finished, then return the result of creating a Uint8Array object given output and this’s relevant realm.
-            if result == ProcessResult::Finished {
+            if matches!(result, ProcessResult::Finished) {
                 return create_a_uint8_array_object(output, ec);
             }
         }
@@ -205,7 +149,7 @@ impl TextEncoder {
                 HandlerResult::Items(bytes) => bytes,
                 HandlerResult::Continue => continue,
                 HandlerResult::Finished => unreachable!("finished is handled above"),
-                HandlerResult::Error => {
+                HandlerResult::Error(_) => {
                     unreachable!("the UTF-8 encoder cannot return error")
                 }
             };
@@ -372,7 +316,7 @@ pub(crate) fn encode_and_enqueue_a_chunk(
                 ErrorMode::Fatal,
             );
             assert!(
-                processed != ProcessResult::Error,
+                !matches!(processed, ProcessResult::Error(_)),
                 "the UTF-8 encoder cannot return error"
             );
         }

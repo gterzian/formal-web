@@ -7,6 +7,7 @@ pub(crate) mod fetch;
 pub mod infra;
 pub mod js;
 pub mod testutils;
+pub(crate) mod url;
 
 pub mod compression;
 pub mod dom;
@@ -111,7 +112,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use style::values::computed::{LengthPercentage, ObjectFit, Position, Size as ComputedSize};
-use url::Url;
+use url_crate::Url;
 use uuid::Uuid;
 use verification::{TLATracer, TraceSender};
 

@@ -16,7 +16,8 @@ pub(crate) use interface::{
 };
 pub(crate) use operation::OperationDef;
 pub(crate) use registry::{
-    get_registry_prototype, initialize as initialize_registry,
+    get_iterator_prototype, get_registry_constructor, get_registry_prototype,
+    initialize as initialize_registry, set_iterator_prototype,
     wire_constructor_prototype as wire_registry_constructor_prototype,
     wire_prototype as wire_registry_prototype,
 };

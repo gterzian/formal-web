@@ -370,4 +370,5 @@ demo page's "Animate sources".
 - `content/src/webidl` holds shared Web IDL callback and promise algorithms (implements Web IDL §3 JavaScript binding).
 - `content/src/streams` holds native Streams [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object) and Streams Standard algorithms.
 - `content/src/compression` holds the Compression Standard codecs and `CompressionStream`/`DecompressionStream` algorithms.
+- `content/src/url` holds the URL Standard parser, host parsing, form-urlencoded codec, and the `URL` and `URLSearchParams` interfaces.
 - `content/src/infra` holds shared Infra Standard helpers.

@@ -13,7 +13,7 @@ use ipc_messages::content::{
 use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
 use log::error;
-use url::Url;
+use url_crate::Url;
 use uuid::Uuid;
 
 use super::worker::WorkerType;
