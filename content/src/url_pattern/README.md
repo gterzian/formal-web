@@ -29,5 +29,7 @@ types.
 
 - `urlpattern.any.js` and `urlpattern.https.any.js` are disabled in
   `tests/wpt/meta/urlpattern/`: the tests load `urlpatterntestdata.json` with
-  `fetch()`, which is not exposed on the window global. The constructor and
-  `hasRegExpGroups` tests run in the default WPT selection.
+  `fetch()`, which is not exposed on the window global. The fixture data is
+  covered by `tests/formal/tests/urlpattern-fixture.html`, which embeds the
+  fixture and harness; the constructor and `hasRegExpGroups` tests run in the
+  default WPT selection.
