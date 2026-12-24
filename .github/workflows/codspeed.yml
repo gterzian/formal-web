@@ -10,87 +10,21 @@ permissions:
   contents: read
   id-token: write
 
+# One job runs every benchmark on the CodSpeed macro runner so walltime
+# comparisons use the same machine over time and the shared helper processes
+# are built once. The action runs the run command once per listed mode with
+# CODSPEED_RUNNER_MODE set: walltime runs the frame and WPT benchmarks, memory
+# runs the frame benchmark under the eBPF memory instrument.
+#
 # CI runs the cross-platform path on Linux: Boa (the V8 backend build is
 # limited to aarch64-apple-darwin), CPU readback, GStreamer, software Vulkan
 # (lavapipe), the timer frame pacer, and Xvfb for the winit event loop.
 # Local end-of-task runs use the macOS fast path (V8, IOSurface, AVFoundation,
-# CoreVideo display link). Keep both walltime jobs on the same macro runner
-# label so CodSpeed compares each benchmark against the same machine over time.
+# CoreVideo display link). Keep the job on the same macro runner label so
+# CodSpeed compares each benchmark against the same machine over time.
 jobs:
-  frame-latency:
-    name: Frame latency benchmark
-    runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install pinned toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libfontconfig1-dev \
-            libsqlite3-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fontconfig
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-codspeed
-        run: cargo install cargo-codspeed --version 6.1.0 --locked
-      - name: Build helper processes
-        # The benchmark launches these from target/release.
-        run: |
-          cargo build --release --locked --no-default-features --features boa,media -p content
-          cargo build --release --locked -p graphics -p net
-      - name: Build benchmark
-        # cargo codspeed build only compiles and stages the walltime binary;
-        # the action below runs it.
-        run: cargo codspeed build --locked -m walltime -p webview --bench frame_latency
-      - name: Run benchmark
-        uses: CodSpeedHQ/action@v5
-        with:
-          mode: walltime
-          run: cargo codspeed run -m walltime -p webview --bench frame_latency
-
-  frame-latency-memory:
-    name: Frame latency memory benchmark
-    # The memory instrument uses eBPF on Linux and is deterministic on
-    # standard runners (no macro runner needed); the bench itself also asserts
-    # steady-state process-tree RSS does not grow.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install pinned toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libfontconfig1-dev \
-            libsqlite3-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fontconfig
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-codspeed
-        run: cargo install cargo-codspeed --version 6.1.0 --locked
-      - name: Build helper processes
-        run: |
-          cargo build --release --locked --no-default-features --features boa,media -p content
-          cargo build --release --locked -p graphics -p net
-      - name: Build benchmark
-        run: cargo codspeed build --locked -m memory -p webview --bench frame_latency
-      - name: Run benchmark
-        uses: CodSpeedHQ/action@v5
-        with:
-          mode: memory
-          run: cargo codspeed run -m memory -p webview --bench frame_latency
-
-  wpt:
-    name: WPT benchmark
+  benchmarks:
+    name: Benchmarks
     runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
     timeout-minutes: 90
     steps:
@@ -116,24 +50,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-codspeed
         run: cargo install cargo-codspeed --version 6.1.0 --locked
-      - name: Build runner and helper processes
-        # The benchmark launches these from target/release.
+      - name: Build helper processes
+        # The benchmarks launch these from target/release.
         run: |
           cargo build --release --locked --no-default-features --features boa,media -p content
           cargo build --release --locked -p graphics -p net -p embedder -p wpt_runner
       - name: Start virtual display
         # The embedder's winit event loop needs an X display on Linux; the
-        # headless WebDriver app creates no window but still builds it.
+        # WPT run's headless WebDriver app creates no window but still builds
+        # it.
         run: |
           Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
           sleep 1
-      - name: Build benchmark
-        # cargo codspeed build only compiles and stages the walltime binary;
-        # the action below runs it.
-        run: cargo codspeed build --locked -m walltime -p wpt_runner --bench wpt_run
-      - name: Run benchmark
+      - name: Build walltime benchmarks
+        # cargo codspeed build only compiles and stages the benchmark binaries;
+        # the action below runs them.
+        run: cargo codspeed build --locked -m walltime -p webview --bench frame_latency -p wpt_runner --bench wpt_run
+      - name: Build memory benchmark
+        run: cargo codspeed build --locked -m memory -p webview --bench frame_latency
+      - name: Run benchmarks
         uses: CodSpeedHQ/action@v5
         with:
-          mode: walltime
-          run: cargo codspeed run -m walltime -p wpt_runner --bench wpt_run
+          mode: walltime,memory
+          run: |
+            if [ "$CODSPEED_RUNNER_MODE" = "memory" ]; then
+              cargo codspeed run -m "$CODSPEED_RUNNER_MODE" -p webview --bench frame_latency
+            else
+              cargo codspeed run -m "$CODSPEED_RUNNER_MODE" -p webview --bench frame_latency -p wpt_runner --bench wpt_run
+            fi

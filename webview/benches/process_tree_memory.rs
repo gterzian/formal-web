@@ -33,8 +33,14 @@ impl ProcessTreeMemory {
         }
     }
 
-    pub fn snapshot(&mut self) -> ProcessTreeSnapshot {
-        let processes = snapshot_processes();
+    pub fn snapshot(&mut self) -> Result<ProcessTreeSnapshot, String> {
+        let processes = snapshot_processes()?;
+        if !processes.contains_key(&self.root_pid) {
+            return Err(format!(
+                "root process {} missing from the process snapshot",
+                self.root_pid
+            ));
+        }
         let tree = descendants_of(self.root_pid, &processes);
         for pid in &tree {
             if *pid == self.root_pid {
@@ -50,23 +56,27 @@ impl ProcessTreeMemory {
             .iter()
             .filter_map(|pid| processes.get(pid).map(|entry| entry.rss_bytes))
             .sum();
-        ProcessTreeSnapshot {
+        Ok(ProcessTreeSnapshot {
             total_rss_bytes,
             process_count: tree.len(),
-        }
+        })
     }
 
-    pub fn wait_for_descendants_to_exit(&self, timeout: Duration) -> Vec<(u32, String)> {
+    pub fn wait_for_descendants_to_exit(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<(u32, String)>, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let remaining: Vec<(u32, String)> = self
-                .seen_descendants
-                .iter()
-                .filter(|(pid, _)| process_is_alive(**pid))
-                .map(|(pid, name)| (*pid, name.clone()))
-                .collect();
+            let mut remaining = Vec::new();
+            for (pid, name) in &self.seen_descendants {
+                if process_is_alive(*pid)? {
+                    remaining.push((*pid, name.clone()));
+                }
+            }
+            remaining.sort_by_key(|(pid, _)| *pid);
             if remaining.is_empty() || Instant::now() >= deadline {
-                return remaining;
+                return Ok(remaining);
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -93,11 +103,10 @@ fn descendants_of(root_pid: u32, processes: &HashMap<u32, ProcessEntry>) -> Vec<
 }
 
 #[cfg(target_os = "linux")]
-fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
+fn snapshot_processes() -> Result<HashMap<u32, ProcessEntry>, String> {
+    let entries =
+        fs::read_dir("/proc").map_err(|error| format!("failed to read /proc: {error}"))?;
     let mut processes = HashMap::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return processes;
-    };
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
@@ -129,7 +138,10 @@ fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
             },
         );
     }
-    processes
+    if processes.is_empty() {
+        return Err(String::from("process snapshot from /proc is empty"));
+    }
+    Ok(processes)
 }
 
 #[cfg(target_os = "linux")]
@@ -149,15 +161,21 @@ fn read_vm_rss_bytes(pid: u32) -> u64 {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
-    let mut processes = HashMap::new();
-    let Ok(output) = Command::new("ps")
+fn snapshot_processes() -> Result<HashMap<u32, ProcessEntry>, String> {
+    let output = Command::new("ps")
         .args(["-axo", "pid=,ppid=,rss=,comm="])
         .output()
-    else {
-        return processes;
-    };
+        .map_err(|error| format!("failed to run ps: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "ps exited with status {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut processes = HashMap::new();
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
@@ -179,19 +197,30 @@ fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
             },
         );
     }
-    processes
+    if processes.is_empty() {
+        return Err(String::from("ps reported no processes"));
+    }
+    Ok(processes)
 }
 
 #[cfg(target_os = "linux")]
-fn process_is_alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+fn process_is_alive(pid: u32) -> Result<bool, String> {
+    Ok(Path::new("/proc").join(pid.to_string()).exists())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_is_alive(pid: u32) -> bool {
-    Command::new("ps")
+fn process_is_alive(pid: u32) -> Result<bool, String> {
+    let output = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "pid="])
         .output()
-        .map(|output| !String::from_utf8_lossy(&output.stdout).trim().is_empty())
-        .unwrap_or(false)
+        .map_err(|error| format!("failed to run ps for pid {pid}: {error}"))?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "ps exited with status {} checking pid {pid}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }

@@ -587,7 +587,7 @@ impl FrameRun {
         let (id, pacer) = warm_up(&provider, &events);
         let budget = pacer.interval;
         let mut memory = ProcessTreeMemory::new(std::process::id());
-        let baseline = memory.snapshot();
+        let baseline = must(memory.snapshot(), "memory snapshot");
         let memory_samples = vec![baseline.total_rss_bytes];
         let peak_process_count = baseline.process_count;
         Self {
@@ -611,7 +611,7 @@ impl FrameRun {
     }
 
     fn sample_memory(&mut self) {
-        let snapshot = self.memory.snapshot();
+        let snapshot = must(self.memory.snapshot(), "memory snapshot");
         self.memory_samples.push(snapshot.total_rss_bytes);
         self.peak_process_count = self.peak_process_count.max(snapshot.process_count);
     }
@@ -783,7 +783,10 @@ fn frame_latency(criterion: &mut Criterion) {
         return;
     };
     let memory = run.finish();
-    let remaining = memory.wait_for_descendants_to_exit(DESCENDANT_EXIT_TIMEOUT);
+    let remaining = must(
+        memory.wait_for_descendants_to_exit(DESCENDANT_EXIT_TIMEOUT),
+        "wait for helper processes",
+    );
     assert!(
         remaining.is_empty(),
         "helper processes still running after provider shutdown: {remaining:?}"

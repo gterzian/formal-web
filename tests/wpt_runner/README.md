@@ -34,18 +34,26 @@ target/release/formal-web-wpt dom/nodes/Element-hasAttribute.html
 ## CodSpeed benchmark
 
 `benches/wpt_run.rs` runs the default WPT selection through
-`target/release/formal-web-wpt` once and reports the elapsed time to CodSpeed.
-Build the runner, embedder, and helper processes first; the benchmark launches
-them from `target/release`. On Linux use the Boa backend for content and build
-the embedder, because the V8 backend build is limited to aarch64-apple-darwin.
-It fails when the runner exits non-zero, so unexpected WPT results fail the
-job.
+`target/release/formal-web-wpt` once and reports the elapsed time per executed
+test to CodSpeed. Dividing by the executed test count keeps the benchmark's
+baseline comparable when tests are added to the default selection. Build the
+runner, embedder, and helper processes first; the benchmark launches them from
+`target/release`. On Linux use the Boa backend for content and build the
+embedder, because the V8 backend build is limited to aarch64-apple-darwin. It
+fails when the runner exits non-zero, so unexpected WPT results fail the job.
+Passing tests are not printed; a failing run prints the failure lines and
+messages only.
 
 A monitor thread samples the resident set of the benchmark's whole process
-tree every 500 ms and publishes the peak RSS as a separate CodSpeed benchmark
-next to the elapsed time. After the runner exits, the benchmark fails if any
-process it saw is still alive; the WPT runner also kills the browser's process
-group on teardown so helper processes exit with it.
+tree every 500 ms, uses the first sample at least 5 seconds in as the settled
+baseline, and publishes the peak RSS and post-settle growth as separate
+CodSpeed benchmarks next to the per-test time. The run fails when post-settle
+RSS growth exceeds 128 MiB or when any process it saw is still alive after the
+runner exits; the WPT runner also kills the browser's process group on
+teardown so helper processes exit with it. The benchmark prints the per-test
+time, its change against the previous local run, and the process-tree memory
+summary. Set `CODSPEED_ENV=1` on a local run so the metrics are written to the
+CodSpeed results directory, matching what the CI action does.
 
 ```bash
 # macOS default fast path (V8, IOSurface, AVFoundation)
@@ -59,9 +67,9 @@ cargo bench -p wpt_runner --bench wpt_run
 ```
 
 On Linux the embedder's winit event loop requires an X display, so the CI job
-starts `Xvfb` and sets `DISPLAY` before running the benchmark. The `wpt` job
-in `.github/workflows/codspeed.yml` builds and runs the benchmark with
-`cargo codspeed build/run -m walltime -p wpt_runner --bench wpt_run` on the
+starts `Xvfb` and sets `DISPLAY` before running the benchmark. The `Benchmarks`
+job in `.github/workflows/codspeed.yml` builds both the frame and WPT walltime
+benchmarks and runs them in the walltime pass of one action invocation on the
 CodSpeed macro runner `codspeed-macro-x64-ryzen-9950x-ubuntu-24-04` on push to
 `main`, on pull requests, and on manual `workflow_dispatch`. Keep that runner
 label fixed so CodSpeed compares against the same machine over time.
