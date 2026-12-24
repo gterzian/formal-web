@@ -150,6 +150,9 @@ implements the spec steps, and webidl owns the call into the engine.
 
 ### Where code lives is dictated by which spec it implements
 
+Top-level content modules and their internal file split follow the one-module-
+per-spec rule in `content/README.md` ("Layout").
+
 - **Web IDL conversion algorithms** (union conversion, dictionary conversion,
   type mapping) live in `content/src/webidl/`. They follow the Web IDL spec
   (`#js-union`, `#js-dictionary`, etc.).

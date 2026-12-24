@@ -362,6 +362,13 @@ demo page's "Animate sources".
 
 ## Layout
 
+Top-level modules in `content/src/` follow the specification they implement:
+one module per web standard (URL, URL Pattern, DOM, Encoding, and so on), even
+when another standard's algorithms use its concepts. Inside a module, split
+files by the structure of that specification — by section, algorithm group, or
+interface — and name each file after the spec section or concept it owns, not
+after generic utility buckets.
+
 - `content/src/main.rs` and the root modules resume embedder-driven HTML algorithms and content IPC entry points.
 - `content/src/dom` holds native DOM [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object) and DOM Standard algorithm implementations.
 - `content/src/ui_events` holds the UI Events Standard types (UIEvent, MouseEvent) and their constructors.  Note: `MouseEvent` and `MouseEventInit` are defined by the Pointer Events spec (`https://w3c.github.io/pointerevents/`), not UI Events; only `UIEvent` and its members live in `https://w3c.github.io/uievents/`.
@@ -371,4 +378,5 @@ demo page's "Animate sources".
 - `content/src/streams` holds native Streams [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object) and Streams Standard algorithms.
 - `content/src/compression` holds the Compression Standard codecs and `CompressionStream`/`DecompressionStream` algorithms.
 - `content/src/url` holds the URL Standard parser, host parsing, form-urlencoded codec, and the `URL` and `URLSearchParams` interfaces.
+- `content/src/url_pattern` holds the URL Pattern Standard `URLPattern` interface, constructor-string and pattern-string parsers, canonicalization, and `URLPatternInit` processing.
 - `content/src/infra` holds shared Infra Standard helpers.

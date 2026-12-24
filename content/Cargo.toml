@@ -65,3 +65,4 @@ boa_engine = { git = "https://github.com/boa-dev/boa", rev = "bea404d173bf74a64b
 boa_gc = { git = "https://github.com/boa-dev/boa", rev = "bea404d173bf74a64b7c7ae39b1bc2da639abeee", features = ["thin-vec", "boa_string"], optional = true }
 wasmtime = { version = "45.0.2", optional = true }
 idna = "1.1.0"
+unicode-ident = "1"

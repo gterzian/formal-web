@@ -104,3 +104,25 @@ where
     // Step 5: Return result.
     Ok(result)
 }
+
+/// <https://webidl.spec.whatwg.org/#record-to-es>
+pub(crate) fn convert_record_to_js<T: JsTypes + JsTypesWithRealm>(
+    members: &[(String, T::JsValue)],
+    ec: &mut dyn ExecutionContext<T>,
+) -> Completion<T::JsObject, T> {
+    // Step 1: Let result be OrdinaryObjectCreate(%Object.prototype%).
+    let realm = ec.current_realm();
+    let intrinsics = ec.realm_intrinsics(&realm);
+    let result = ec.create_plain_object(Some(&intrinsics.object_prototype));
+    // Step 2: For each key → value of D:
+    for (key, value) in members {
+        // Step 2.1: Let jsKey be key converted to a JavaScript value.
+        let property_key = ec.property_key_from_str(key);
+        // Step 2.2: Let jsValue be value converted to a JavaScript value.
+        // Step 2.3: Let created be ! CreateDataProperty(result, jsKey, jsValue).
+        ec.create_data_property(result.clone(), property_key, value.clone())?;
+        // Step 2.4: Assert: created is true.
+    }
+    // Step 3: Return result.
+    Ok(result)
+}

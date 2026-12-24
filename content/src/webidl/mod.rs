@@ -22,7 +22,8 @@ pub(crate) use buffer_source::{
 #[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) use buffer_source::{get_a_copy_of_the_buffer_source, is_buffer_source};
 pub(crate) use dictionary::{
-    convert_boolean_or_add_event_listener_options, convert_js_to_url_search_params_init,
+    convert_boolean_or_add_event_listener_options, convert_js_to_url_pattern_input,
+    convert_js_to_url_pattern_options, convert_js_to_url_search_params_init,
 };
 pub(crate) use dom_string::{
     DOMString, USVString, convert_dom_string_to_js, convert_js_to_dom_string,
@@ -46,5 +47,6 @@ pub(crate) use promise::{
 };
 pub(crate) use realm::relevant_realm_global_this_value;
 pub(crate) use sequence::{
-    convert_js_to_record, convert_js_to_sequence, create_sequence_from_iterable,
+    convert_js_to_record, convert_js_to_sequence, convert_record_to_js,
+    create_sequence_from_iterable,
 };

@@ -145,6 +145,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     };
     use crate::ui_events::{MouseEvent, UIEvent};
     use crate::url::{Url, UrlSearchParams};
+    use crate::url_pattern::UrlPattern;
     use crate::webidl::bindings::{
         get_registry_constructor, get_registry_prototype, initialize_registry,
         register_interface_spec, wire_registry_constructor_prototype, wire_registry_prototype,
@@ -253,6 +254,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(DecompressionStream);
     reg!(UrlSearchParams);
     reg!(Url);
+    reg!(UrlPattern);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);
@@ -559,6 +561,7 @@ fn setup_worker_realm(
         WritableStreamDefaultWriter,
     };
     use crate::url::{Url, UrlSearchParams};
+    use crate::url_pattern::UrlPattern;
     use crate::webidl::bindings::{
         get_registry_prototype, initialize_registry, register_interface_spec,
         wire_registry_constructor_prototype, wire_registry_prototype,
@@ -675,6 +678,7 @@ fn setup_worker_realm(
     reg!(DecompressionStream);
     reg!(UrlSearchParams);
     reg!(Url);
+    reg!(UrlPattern);
     reg!(IdbFactory);
     reg!(IdbRequest);
     reg!(IdbOpenDBRequest);

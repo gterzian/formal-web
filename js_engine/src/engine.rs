@@ -607,6 +607,22 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
     /// Get the [[OriginalFlags]] from a RegExp object.
     fn get_regexp_flags(&mut self, regexp: &T::JsObject) -> Completion<String, T>;
 
+    /// <https://tc39.es/ecma262/#sec-regexpcreate>
+    /// Create a RegExp object from pattern and flags.
+    fn regexp_create(
+        &mut self,
+        pattern: T::JsValue,
+        flags: T::JsValue,
+    ) -> Completion<T::JsObject, T>;
+
+    /// <https://tc39.es/ecma262/#sec-regexpbuiltinexec>
+    /// Execute a RegExp on input, returning the capture list or None on no match.
+    fn regexp_builtin_exec(
+        &mut self,
+        regexp: &T::JsObject,
+        input: T::JsString,
+    ) -> Completion<Option<Vec<Option<String>>>, T>;
+
     // ────────────────────────────────────────────────────────────────────────
     // §24.1 Map Operations
     // ────────────────────────────────────────────────────────────────────────
