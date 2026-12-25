@@ -367,6 +367,10 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         dedicated_scope
             .worker_global_scope
             .global_scope
+            .set_file_system_environment_id(EventLoopId::new());
+        dedicated_scope
+            .worker_global_scope
+            .global_scope
             .set_worker_owner_inbox(inbox_sender);
         dedicated_scope
             .worker_global_scope
@@ -442,14 +446,22 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
                 let global_scope = &worker_global_scope.global_scope;
                 if let (Some(content_process), Some(env)) = (
                     global_scope.network_process_token(),
-                    global_scope.event_loop_id(),
-                ) && let Err(send_error) = sender.send(NetworkRequest::FileSystem(
-                    ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
-                        content_process,
-                        env,
-                    },
-                )) {
-                    error!("failed to release file system locks for exiting worker: {send_error}");
+                    global_scope.file_system_environment_id(),
+                ) {
+                    crate::filesystem::realm::trace_file_system_environment_event(
+                        global_scope,
+                        "Unload",
+                    );
+                    if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
+                        ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
+                            content_process,
+                            env,
+                        },
+                    )) {
+                        error!(
+                            "failed to release file system locks for exiting worker: {send_error}"
+                        );
+                    }
                 }
                 Ok(())
             })
@@ -879,6 +891,7 @@ impl DedicatedWorkerAgentState {
                     return Ok(());
                 }
                 let ec = self.settings.ec();
+                crate::filesystem::realm::trace_file_system_event(ec, "RunTask", Vec::new());
                 handle_file_system_task(task, ec).map_err(|error| {
                     format!(
                         "file system task failed: {}",

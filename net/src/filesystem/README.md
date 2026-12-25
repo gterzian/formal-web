@@ -12,10 +12,11 @@ net.
 Each storage key gets a directory under `<storage-root>/filesystem/<hash>`,
 with a lazily scanned in-memory entry table (ids never reused) and lock state:
 open, taken-shared with a count, or taken-exclusive.  Writable streams keep
-their buffer in a swap file under `<storage-root>/filesystem/swap`; closing
-copies the swap file over the entry and increments its version.  Sync access
-handles use the same entry bytes through the entry's exclusive lock and reply
-over the per-request synchronous IPC channel.
+their buffer in a swap file under `<storage-root>/filesystem/swap`; writes and
+truncates update the swap file in place, and closing renames the swap file over
+the entry atomically and increments its version.  Sync access handles use the
+same entry bytes through the entry's exclusive lock and reply over the
+per-request synchronous IPC channel.
 
 Every state change ends with `assert_invariants`, which enforces the
 `FileSystem.tla` invariants `LocksMatchHolders`, `LockedEntriesArePresent`,
@@ -32,8 +33,11 @@ changed reference turns the put into an `IdbOperation::Fail` with that error.
   version, so file references stored outside the process lifetime see a
   changed version after a restart.
 - Copying a large referenced blob holds the manager thread for the whole
-  copy; the design document's open question about chunked copies is not
-  resolved.
-- `ReleaseEnvironment` releases every lock of an event loop when a document is
-  destroyed; a content process crash is not observed by net, so its locks
-  remain until the net process exits.
+  copy, and `GetStream` reads the whole blob into memory before chunking it;
+  the design document's open question about chunked copies is not resolved.
+- A content process crash is not observed by net, so its locks remain until
+  the net process exits; net releases an environment's locks only when
+  content sends `ReleaseEnvironment`.
+- Entry name lookup and child enumeration scan the whole entry table
+  (`child_named`, `children_of`), so those operations are O(number of entries).
+- Each `GetStream` request spawns a detached reader thread with no bound.

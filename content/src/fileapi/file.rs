@@ -11,7 +11,7 @@ use crate::js::Types;
 
 type JsValue = <Types as JsTypes>::JsValue;
 
-/// <https://w3c.github.io/FileAPI/#dfn-File>
+/// <https://w3c.github.io/FileAPI/#dfn-file>
 #[gc_struct]
 pub(crate) struct File {
     /// The underlying Blob.
@@ -33,9 +33,8 @@ impl File {
         media_type: String,
         endings: &str,
         last_modified: Option<i64>,
-        ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
-        let blob = Blob::from_parts(parts, media_type, endings, ec);
+        let blob = Blob::from_parts(parts, media_type, endings);
         let last_modified = last_modified.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -49,12 +48,7 @@ impl File {
         }
     }
 
-    pub(crate) fn from_serialized(
-        blob: SerializedBlob,
-        name: String,
-        last_modified: i64,
-        _ec: &mut dyn ExecutionContext<Types>,
-    ) -> Self {
+    pub(crate) fn from_serialized(blob: SerializedBlob, name: String, last_modified: i64) -> Self {
         Self {
             blob: Blob::from_serialized(blob),
             name,

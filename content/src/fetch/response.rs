@@ -48,10 +48,6 @@ impl Response {
     }
 }
 
-pub(crate) fn blob_from_response_body(
-    parts: Vec<BlobInputPart>,
-    media_type: String,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Blob {
-    Blob::from_parts(parts, media_type, "transparent", ec)
+pub(crate) fn blob_from_response_body(parts: Vec<BlobInputPart>, media_type: String) -> Blob {
+    Blob::from_parts(parts, media_type, "transparent")
 }

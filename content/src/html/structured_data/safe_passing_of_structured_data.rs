@@ -1384,7 +1384,6 @@ fn structured_deserialize_walk(
                 blob.clone(),
                 name.clone(),
                 *last_modified,
-                ec,
             );
             let object = crate::webidl::bindings::create_interface_instance::<
                 Types,

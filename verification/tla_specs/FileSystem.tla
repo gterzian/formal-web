@@ -857,26 +857,28 @@ ReadChunk(s) ==
 -----------------------------------------------------------------------\* The user agent's one file system queue. Steps from an environment that the
 \* net has released are discarded: running them could take a lock that
 \* nothing would release.
+ProcessFileSystemQueueBody(fails) ==
+    CASE Head_.type = "get_directory" -> GetDirectorySteps
+      [] Head_.type = "get_file_handle" -> GetFileHandleSteps
+      [] Head_.type = "remove_entry" -> RemoveEntrySteps
+      [] Head_.type = "create_writable" -> CreateWritableSteps
+      [] Head_.type = "write" -> WriteAChunkSteps
+      [] Head_.type = "close_writable" -> CloseAlgorithmSteps(fails)
+      [] Head_.type = "abort_writable" -> AbortAlgorithmSteps
+      [] Head_.type = "create_access" -> CreateSyncAccessHandleSteps
+      [] Head_.type = "access_read" -> ReadSteps
+      [] Head_.type = "access_write" -> WriteSteps
+      [] Head_.type = "access_close" -> CloseSteps
+      [] Head_.type = "get_file" -> GetFileSteps
+      [] Head_.type = "get_stream" -> GetStreamSteps
+
 ProcessFileSystemQueue ==
     /\ fileSystemQueue # <<>>
     /\ fileSystemQueue' = Tail(fileSystemQueue)
     /\ IF Head_.env \in releasedEnvironments
        THEN UNCHANGED << parallelState, scriptObjects, syncReply, taskQueues, syncCount,
                         history, copies >>
-       ELSE CASE Head_.type = "get_directory" -> GetDirectorySteps
-              [] Head_.type = "get_file_handle" -> GetFileHandleSteps
-              [] Head_.type = "remove_entry" -> RemoveEntrySteps
-              [] Head_.type = "create_writable" -> CreateWritableSteps
-              [] Head_.type = "write" -> WriteAChunkSteps
-              [] Head_.type = "close_writable" ->
-                    \E fails \in BOOLEAN : CloseAlgorithmSteps(fails)
-              [] Head_.type = "abort_writable" -> AbortAlgorithmSteps
-              [] Head_.type = "create_access" -> CreateSyncAccessHandleSteps
-              [] Head_.type = "access_read" -> ReadSteps
-              [] Head_.type = "access_write" -> WriteSteps
-              [] Head_.type = "access_close" -> CloseSteps
-              [] Head_.type = "get_file" -> GetFileSteps
-              [] Head_.type = "get_stream" -> GetStreamSteps
+       ELSE \E fails \in BOOLEAN : ProcessFileSystemQueueBody(fails)
 
 ------
 (* Tasks and replies on the event loop.                                    *)

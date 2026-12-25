@@ -7,7 +7,10 @@ use ipc_messages::filesystem::{FileSystemRequest, FileSystemSyncReply};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 
-use crate::filesystem::realm::{error_value, file_system_realm_info, send_file_system_request};
+use crate::filesystem::realm::{
+    error_value, file_system_realm_info, file_system_value_token, send_file_system_request,
+    trace_file_system_event,
+};
 use crate::js::Types;
 use crate::webidl::buffer_source::AllowSharedBufferSource;
 use crate::webidl::dom_exception::invalid_state_error_value;
@@ -66,6 +69,11 @@ impl FileSystemSyncAccessHandle {
         // Step 15: Set this’s file position cursor to readStart + result.
         // Step 16: Return result.
         // Note: The bytes live in the network process; we enqueue and pause, as close() does.
+        trace_file_system_event(
+            ec,
+            "FileSystemSyncAccessHandleRead",
+            vec![self.access_id.to_string()],
+        );
         let reply = self.send_sync(ec, |reply, content_process, env| {
             FileSystemRequest::SyncAccessRead {
                 reply,
@@ -76,6 +84,7 @@ impl FileSystemSyncAccessHandle {
                 at,
             }
         })?;
+        trace_file_system_event(ec, "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Read(Ok(bytes)) => {
                 buffer.write_bytes(0, &bytes, ec)?;
@@ -111,6 +120,11 @@ impl FileSystemSyncAccessHandle {
         // Step 15: Set this’s file position cursor to writePosition + bufferSize.
         // Step 16: Return bufferSize.
         let bytes = buffer.get_a_copy_of_the_buffer_source(ec)?;
+        trace_file_system_event(
+            ec,
+            "FileSystemSyncAccessHandleWrite",
+            vec![self.access_id.to_string(), file_system_value_token(&bytes)],
+        );
         let reply = self.send_sync(ec, |reply, content_process, env| {
             FileSystemRequest::SyncAccessWrite {
                 reply,
@@ -121,6 +135,7 @@ impl FileSystemSyncAccessHandle {
                 at,
             }
         })?;
+        trace_file_system_event(ec, "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Written(Ok(bytes)) => Ok(bytes),
             FileSystemSyncReply::Written(Err(error)) => Err(error_value(&error, ec)),
@@ -207,6 +222,11 @@ impl FileSystemSyncAccessHandle {
         // Step 5.1: Release the lock on file.
         // Step 5.2: Set lockReleased to true.
         // Step 6: Pause until lockReleased is true.
+        trace_file_system_event(
+            ec,
+            "FileSystemSyncAccessHandleClose",
+            vec![self.access_id.to_string()],
+        );
         let reply = self.send_sync(ec, |reply, content_process, env| {
             FileSystemRequest::SyncAccessClose {
                 reply,
@@ -215,6 +235,7 @@ impl FileSystemSyncAccessHandle {
                 access_id: self.access_id,
             }
         })?;
+        trace_file_system_event(ec, "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Closed(Ok(())) => Ok(()),
             FileSystemSyncReply::Closed(Err(error)) => Err(error_value(&error, ec)),

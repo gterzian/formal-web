@@ -34,13 +34,13 @@ impl FileSystemHandleKind {
 /// <https://fs.spec.whatwg.org/#file-system-locator>
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Locator {
-    /// <https://fs.spec.whatwg.org/#file-system-locator-kind>
+    /// <https://fs.spec.whatwg.org/#locator-kind>
     pub kind: FileSystemHandleKind,
 
-    /// <https://fs.spec.whatwg.org/#file-system-locator-root>
+    /// <https://fs.spec.whatwg.org/#locator-root>
     pub root: String,
 
-    /// <https://fs.spec.whatwg.org/#file-system-locator-path>
+    /// <https://fs.spec.whatwg.org/#locator-path>
     pub path: Vec<String>,
 }
 
@@ -57,11 +57,14 @@ pub struct SignedLocator {
 impl SignedLocator {
     /// <https://fs.spec.whatwg.org/#dom-filesystemhandle-kind>
     pub fn kind(&self) -> FileSystemHandleKind {
+        // The kind getter steps are to return this’s locator’s kind.
         self.locator.kind
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemhandle-name>
     pub fn name(&self) -> String {
+        // The name getter steps are to return the last item (a string) of
+        // this’s locator’s path.
         self.locator.path.last().cloned().unwrap_or_default()
     }
 }

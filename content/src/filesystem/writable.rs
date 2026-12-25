@@ -7,7 +7,8 @@ use js_engine::gc_struct;
 use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::filesystem::realm::{
-    PromiseKind, file_system_realm_info, send_file_system_request, start_file_system_call,
+    PromiseKind, file_system_realm_info, file_system_value_token, send_file_system_request,
+    start_file_system_call, trace_file_system_event,
 };
 use crate::js::Types;
 use crate::streams::{
@@ -18,7 +19,9 @@ use crate::streams::{
 use crate::webidl::bindings::get_registry_prototype;
 use crate::webidl::buffer_source::convert_js_to_buffer_source;
 use crate::webidl::dom_exception::syntax_error_value;
-use crate::webidl::{convert_js_to_usv_string, rejected_promise, resolved_promise};
+use crate::webidl::{
+    convert_js_to_unsigned_long_long, convert_js_to_usv_string, rejected_promise, resolved_promise,
+};
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -46,24 +49,6 @@ pub(crate) fn create_from_stream_id(
         ec,
     )?;
     Ok(Types::value_from_object(stream_object))
-}
-
-fn to_unsigned_long_long(
-    value: JsValue,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<u64, Types> {
-    let number = ec.to_number(value)?;
-    if !number.is_finite() || number <= 0.0 {
-        return Ok(0);
-    }
-    let truncated = number.trunc();
-    let modulo = 18_446_744_073_709_551_616.0_f64;
-    let wrapped = truncated % modulo;
-    Ok(if wrapped < 0.0 {
-        (wrapped + modulo) as u64
-    } else {
-        wrapped as u64
-    })
 }
 
 fn is_buffer_source_object(object: &JsObject) -> bool {
@@ -169,11 +154,15 @@ pub(crate) fn convert_write_chunk(
             _ => None,
         };
         let position = match optional_member(&object, "position", ec)? {
-            Some(value) if !Types::value_is_null(&value) => Some(to_unsigned_long_long(value, ec)?),
+            Some(value) if !Types::value_is_null(&value) => {
+                Some(convert_js_to_unsigned_long_long(&value, ec)?)
+            }
             _ => None,
         };
         let size = match optional_member(&object, "size", ec)? {
-            Some(value) if !Types::value_is_null(&value) => Some(to_unsigned_long_long(value, ec)?),
+            Some(value) if !Types::value_is_null(&value) => {
+                Some(convert_js_to_unsigned_long_long(&value, ec)?)
+            }
             _ => None,
         };
         let type_value = required_member(&object, "type", ec)?;
@@ -213,8 +202,22 @@ pub(crate) fn convert_write_chunk(
 }
 
 fn send_abort_writable(stream_id: u64, ec: &mut dyn ExecutionContext<Types>) {
-    let Ok(Ok(info)) = file_system_realm_info(ec) else {
-        return;
+    let info = match file_system_realm_info(ec) {
+        Ok(Ok(info)) => info,
+        Ok(Err(error)) => {
+            log::error!(
+                "failed to resolve the file system environment for aborting stream {stream_id}: {}",
+                error.message
+            );
+            return;
+        }
+        Err(error) => {
+            log::error!(
+                "failed to resolve the file system environment for aborting stream {stream_id}: {}",
+                error.display()
+            );
+            return;
+        }
     };
     if let Err(error) = send_file_system_request(
         ec,
@@ -224,7 +227,7 @@ fn send_abort_writable(stream_id: u64, ec: &mut dyn ExecutionContext<Types>) {
             stream_id,
         },
     ) {
-        let _ = error;
+        log::error!("failed to send abort for file system stream {stream_id}: {error:?}");
     }
 }
 
@@ -240,10 +243,78 @@ pub(crate) fn write_a_chunk(
         Err(error) => {
             // Note: The standard releases no lock when content rejects a chunk;
             // we enqueue the release here (the discrepancy in the design).
+            trace_file_system_event(
+                ec,
+                "WriteAChunkRejectedInScript",
+                vec![stream_id.to_string()],
+            );
             send_abort_writable(stream_id, ec);
             return rejected_promise(error, ec);
         }
     };
+    match &converted {
+        FileSystemWriteChunk::Write {
+            data: FileSystemWriteData::Blob(blob),
+            ..
+        } if blob.parts.len() == 1
+            && matches!(
+                blob.parts[0],
+                ipc_messages::filesystem::SerializedBlobPart::File { .. }
+            ) =>
+        {
+            if let ipc_messages::filesystem::SerializedBlobPart::File { reference, .. } =
+                &blob.parts[0]
+            {
+                trace_file_system_event(
+                    ec,
+                    "WriteAChunkWithFile",
+                    vec![
+                        stream_id.to_string(),
+                        reference.entry.to_string(),
+                        reference.version.to_string(),
+                    ],
+                );
+            }
+        }
+        FileSystemWriteChunk::Write { data, .. } => {
+            let token = match data {
+                FileSystemWriteData::Bytes(bytes) => file_system_value_token(bytes),
+                FileSystemWriteData::Text(text) => file_system_value_token(text.as_bytes()),
+                FileSystemWriteData::Blob(blob) => {
+                    let mut bytes = Vec::new();
+                    for part in &blob.parts {
+                        match part {
+                            ipc_messages::filesystem::SerializedBlobPart::Bytes(data) => {
+                                bytes.extend_from_slice(data);
+                            }
+                            ipc_messages::filesystem::SerializedBlobPart::File {
+                                reference,
+                                offset,
+                                length,
+                            } => {
+                                bytes.extend_from_slice(
+                                    format!(
+                                        "{}:{}:{}:{}",
+                                        reference.entry, reference.version, offset, length
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    file_system_value_token(&bytes)
+                }
+            };
+            trace_file_system_event(
+                ec,
+                "WriteAChunkWithBufferSource",
+                vec![stream_id.to_string(), token],
+            );
+        }
+        FileSystemWriteChunk::Seek { .. } | FileSystemWriteChunk::Truncate { .. } => {
+            // Note: The model leaves out seek and truncate.
+        }
+    }
     // Step 2: Let p be a new promise.
     // Step 3: Enqueue the following steps to the file system queue:
     // Step 4: Return p.
@@ -268,6 +339,7 @@ pub(crate) fn close_algorithm(
     // Step 4.1: Let closeResult be a new promise.
     // Step 4.2: Enqueue the following steps to the file system queue:
     // Step 4.3: Return closeResult.
+    trace_file_system_event(ec, "CloseAlgorithm", vec![stream_id.to_string()]);
     start_file_system_call(ec, PromiseKind::Value, |info, call| {
         FileSystemRequest::CloseWritable {
             reply: info.reply.clone(),

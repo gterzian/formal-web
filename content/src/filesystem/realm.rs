@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::filesystem::handle::{
     FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
 };
+use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::storage::obtain_a_storage_key;
@@ -244,6 +245,71 @@ impl FileSystemRealm {
     }
 }
 
+/// Emit a File System trace event for the environment of `global_scope`.
+#[track_caller]
+pub(crate) fn trace_file_system_environment_event(global_scope: &GlobalScope, event: &str) {
+    if let (Some(sender), Some(environment)) = (
+        global_scope.trace_sender(),
+        global_scope.file_system_environment_id(),
+    ) {
+        verification::log_event(
+            &sender,
+            "FileSystem",
+            "formal-web:content",
+            event,
+            vec![environment.to_string()],
+        );
+    }
+}
+
+/// Emit a File System trace event for `ec`'s realm, with the environment id
+/// as the first event argument.
+#[track_caller]
+pub(crate) fn trace_file_system_event(
+    ec: &mut dyn ExecutionContext<Types>,
+    event: &str,
+    args: Vec<String>,
+) {
+    let context = with_global_scope(ec, |global_scope, _ec| {
+        Ok((
+            global_scope.trace_sender(),
+            global_scope.file_system_environment_id(),
+        ))
+    });
+    let (sender, environment) = match context {
+        Ok((Some(sender), Some(environment))) => (sender, environment),
+        Ok(_) => return,
+        Err(error) => {
+            log::error!(
+                "failed to read the realm for the file system trace event {event}: {}",
+                error.display()
+            );
+            return;
+        }
+    };
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push(environment.to_string());
+    full_args.extend(args);
+    verification::log_event(
+        &sender,
+        "FileSystem",
+        "formal-web:content",
+        event,
+        full_args,
+    );
+}
+
+/// A trace token for a chunk's bytes; the model only compares chunk values and
+/// tracks their count, so a stable hash stands for the bytes.
+pub(crate) fn file_system_value_token(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("v{hash:016x}")
+}
+
 pub(crate) struct FileSystemRealmInfo {
     pub(crate) reply: FileSystemReplyTarget,
     pub(crate) env: EventLoopId,
@@ -275,7 +341,7 @@ pub(crate) fn file_system_realm_info(
         let Some(document_id) = global_scope.document_id() else {
             return Ok(None);
         };
-        let Some(env) = global_scope.event_loop_id() else {
+        let Some(env) = global_scope.file_system_environment_id() else {
             return Ok(None);
         };
         let Some(content_process) = global_scope.network_process_token() else {
@@ -372,7 +438,7 @@ pub(crate) fn start_file_system_call(
     realm.register_promise(call, kind, resolvers.clone(), ec);
     match file_system_realm_info(ec)? {
         Err(error) => {
-            let _ = realm.take_promise(call, ec);
+            drop(realm.take_promise(call, ec));
             let reason = error_value(&error, ec);
             let undefined = ec.value_undefined();
             ec.call(&resolvers.reject, &undefined, &[reason])?;
@@ -380,7 +446,7 @@ pub(crate) fn start_file_system_call(
         Ok(info) => {
             let request = build_request(&info, call);
             if let Err(error) = send_file_system_request(ec, request) {
-                let _ = realm.take_promise(call, ec);
+                drop(realm.take_promise(call, ec));
                 let undefined = ec.value_undefined();
                 ec.call(&resolvers.reject, &undefined, &[error])?;
             }
@@ -403,7 +469,7 @@ pub(crate) fn start_iteration_call(
     realm.register_iteration_promise(call, kind, resolvers.clone(), past_results.clone(), ec);
     match file_system_realm_info(ec)? {
         Err(error) => {
-            let _ = realm.take_promise(call, ec);
+            drop(realm.take_promise(call, ec));
             let reason = error_value(&error, ec);
             let undefined = ec.value_undefined();
             ec.call(&resolvers.reject, &undefined, &[reason])?;
@@ -419,7 +485,7 @@ pub(crate) fn start_iteration_call(
                 past_results: past_results.borrow().clone(),
             };
             if let Err(error) = send_file_system_request(ec, request) {
-                let _ = realm.take_promise(call, ec);
+                drop(realm.take_promise(call, ec));
                 let undefined = ec.value_undefined();
                 ec.call(&resolvers.reject, &undefined, &[error])?;
             }

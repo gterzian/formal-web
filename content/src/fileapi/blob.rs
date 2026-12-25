@@ -8,7 +8,7 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::filesystem::realm::{
     PromiseKind, file_system_realm_info, send_file_system_request, start_file_system_call,
-    with_file_system_realm,
+    trace_file_system_event, with_file_system_realm,
 };
 use crate::js::Types;
 use crate::streams::{
@@ -53,12 +53,7 @@ impl Blob {
         }
     }
 
-    pub(crate) fn from_parts(
-        parts: Vec<BlobInputPart>,
-        media_type: String,
-        endings: &str,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Self {
+    pub(crate) fn from_parts(parts: Vec<BlobInputPart>, media_type: String, endings: &str) -> Self {
         let media_type = normalize_media_type(media_type);
         let mut collected = Vec::new();
         for part in parts {
@@ -79,7 +74,6 @@ impl Blob {
                 }
             }
         }
-        let _ = ec;
         Self {
             data: Rc::new(BlobData {
                 media_type,
@@ -95,8 +89,12 @@ impl Blob {
         }
     }
 
-    /// <https://w3c.github.io/FileAPI/#dom-blob-size>
+    /// <https://w3c.github.io/FileAPI/#dfn-size>
     pub(crate) fn size(&self) -> u64 {
+        // Returns the size of the byte sequence in number of bytes. On getting,
+        // conforming user agents must return the total number of bytes that can
+        // be read by a FileReader or FileReaderSync object, or 0 if the Blob
+        // has no bytes to be read.
         self.data
             .parts
             .iter()
@@ -107,8 +105,13 @@ impl Blob {
             .sum()
     }
 
-    /// <https://w3c.github.io/FileAPI/#dom-blob-type>
+    /// <https://w3c.github.io/FileAPI/#dfn-type>
     pub(crate) fn media_type(&self) -> String {
+        // The ASCII-encoded string in lower case representing the media type
+        // of the Blob. On getting, user agents must return the type of a Blob
+        // as an ASCII-encoded string in lower case, such that when it is
+        // converted to a byte sequence, it is a parsable MIME type, or the
+        // empty string – 0 bytes – if the type cannot be determined.
         self.data.media_type.clone()
     }
 
@@ -224,6 +227,20 @@ impl Blob {
                 return Ok(stream_object);
             }
         };
+        if let Some(reference) = self.data.parts.iter().find_map(|part| match part {
+            SerializedBlobPart::File { reference, .. } => Some(reference),
+            SerializedBlobPart::Bytes(_) => None,
+        }) {
+            trace_file_system_event(
+                ec,
+                "BlobGetStream",
+                vec![
+                    reference.entry.to_string(),
+                    reference.version.to_string(),
+                    stream_id.to_string(),
+                ],
+            );
+        }
         if let Err(error) = send_file_system_request(
             ec,
             FileSystemRequest::GetStream {

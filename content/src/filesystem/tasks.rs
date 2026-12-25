@@ -18,7 +18,7 @@ use crate::webidl::create_uint8_array_from_bytes;
 
 type JsValue = <Types as JsTypes>::JsValue;
 
-/// <https://storage.spec.whatwg.org/#queue-a-storage-task>
+/// Runs one queued storage task's steps.
 pub(crate) fn handle_file_system_task(
     task: FileSystemTask,
     ec: &mut dyn ExecutionContext<Types>,

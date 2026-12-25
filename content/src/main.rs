@@ -784,6 +784,7 @@ impl ContentProcess {
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender.clone());
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
                 global_scope.set_trace_sender(trace_sender.clone());
@@ -2056,6 +2057,7 @@ impl ContentProcess {
             let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
             with_global_scope(settings.ec(), |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender);
                 global_scope.set_trace_sender(trace_sender);
                 global_scope.set_worker_owner_inbox(worker_event_sender);
@@ -2542,9 +2544,13 @@ impl ContentProcess {
                     let Some(content_process) = global_scope.network_process_token() else {
                         return Ok(());
                     };
-                    let Some(env) = global_scope.event_loop_id() else {
+                    let Some(env) = global_scope.file_system_environment_id() else {
                         return Ok(());
                     };
+                    crate::filesystem::realm::trace_file_system_environment_event(
+                        global_scope,
+                        "Unload",
+                    );
                     if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
                         ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
                             content_process,
@@ -5431,6 +5437,7 @@ impl ContentProcess {
             return Ok(());
         };
         let ec = content_document.settings.ec();
+        crate::filesystem::realm::trace_file_system_event(ec, "RunTask", Vec::new());
         handle_file_system_task(task, ec).map_err(|error| {
             format!(
                 "file system task failed: {}",

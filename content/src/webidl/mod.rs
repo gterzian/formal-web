@@ -40,7 +40,9 @@ pub(crate) use dom_exception::{
     data_clone_error_value, invalid_state_error_value, not_supported_error_value,
     security_error_value, syntax_error_value,
 };
-pub(crate) use integer::{enforce_range_unsigned_long, enforce_range_unsigned_long_long};
+pub(crate) use integer::{
+    convert_js_to_unsigned_long_long, enforce_range_unsigned_long, enforce_range_unsigned_long_long,
+};
 pub(crate) use iterable::{PairIterable, define_pair_iteration_methods};
 pub(crate) use promise::{
     mark_promise_as_handled, promise_from_value, rejected_promise, rejected_promise_from_error,

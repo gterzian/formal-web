@@ -140,7 +140,7 @@ impl WebIdlInterface<Types> for Blob {
         // Web IDL dictionary conversion reads members in lexicographical order.
         let endings = options_endings(&dictionary, ec)?;
         let media_type = media_type_from_options(&dictionary, ec)?;
-        Ok(Blob::from_parts(parts, media_type, &endings, ec))
+        Ok(Blob::from_parts(parts, media_type, &endings))
     }
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
@@ -194,7 +194,6 @@ impl WebIdlInterface<Types> for File {
             media_type,
             &endings,
             last_modified,
-            ec,
         ))
     }
 

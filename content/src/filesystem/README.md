@@ -16,9 +16,11 @@ streams sink algorithms (`WriteAlgorithm::FileSystemWritable` and friends);
 its `write`/`seek`/`truncate` methods go through a writer as the standard
 requires, and all stream state lives in the Streams implementation.
 
-Locks are released when the writable stream closes, aborts or fails, when an
-access handle closes, and on document destroy or worker exit: content sends
-`ReleaseEnvironment` with its event loop id.  Net's per-request assertions
+Each realm gets a file system environment id distinct from its event loop id,
+so destroying one document releases only that document's locks.  Locks are
+released when the writable stream closes, aborts or fails, when an access
+handle closes, and on document destroy or worker exit: content sends
+`ReleaseEnvironment` with that environment id.  Net's per-request assertions
 name the `FileSystem.tla` invariants (`LocksMatchHolders`,
 `LockedEntriesArePresent`, `ContentsChangeUnderALock`).
 

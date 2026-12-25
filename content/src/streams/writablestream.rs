@@ -328,6 +328,16 @@ impl WritableStream {
         let controller = self
             .controller_slot(ec)
             .ok_or_else(|| ec.new_type_error("WritableStream is missing its controller"))?;
+        if self.state() == WritableStreamState::Writable && !self.close_queued_or_in_flight(ec) {
+            let controller = controller.as_default_controller();
+            if let Some(stream_id) = controller.file_system_abort_stream_id(ec)? {
+                crate::filesystem::realm::trace_file_system_event(
+                    ec,
+                    "WritableStreamAbort",
+                    vec![stream_id.to_string()],
+                );
+            }
+        }
         controller.signal_abort(reason.clone(), ec)?;
 
         if matches!(

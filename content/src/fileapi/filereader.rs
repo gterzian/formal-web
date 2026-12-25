@@ -139,11 +139,10 @@ impl FileReader {
                 operation,
             },
         )?;
-        // Step 11: Return undefined.
         Ok(())
     }
 
-    /// <https://w3c.github.io/FileAPI/#dom-filereader-abort>
+    /// <https://w3c.github.io/FileAPI/#dfn-abort>
     pub(crate) fn abort(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1: If this’s state is "empty" or if this’s state is "done" set this’s result to null and terminate this algorithm.
         if self.state.get() == EMPTY || self.state.get() == DONE {
@@ -224,7 +223,7 @@ fn queue_file_reader_task(
     Ok(())
 }
 
-/// <https://w3c.github.io/FileAPI/#queue-a-task> on the file reading task source.
+/// Runs one file reading task on the file reading task source.
 pub(crate) fn handle_file_reader_task(
     task: FileReaderTask,
     ec: &mut dyn ExecutionContext<Types>,

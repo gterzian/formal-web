@@ -3,7 +3,7 @@
 use ipc_messages::filesystem::{FileSystemRequest, SignedLocator};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
-use crate::filesystem::realm::{PromiseKind, start_file_system_call};
+use crate::filesystem::realm::{PromiseKind, start_file_system_call, trace_file_system_event};
 use crate::js::Types;
 
 type JsObject = <Types as JsTypes>::JsObject;
@@ -81,6 +81,7 @@ impl FileSystemFileHandle {
         // Step 4: Enqueue the following steps to the file system queue.
         // Step 5: Return result.
         let locator = self.handle.locator.clone();
+        trace_file_system_event(ec, "FileSystemFileHandleGetFile", vec![locator.name()]);
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::GetFile {
                 reply: info.reply.clone(),
@@ -106,6 +107,11 @@ impl FileSystemFileHandle {
         // Step 5: Enqueue the following steps to the file system queue:
         // Step 6: Return result.
         let locator = self.handle.locator.clone();
+        trace_file_system_event(
+            ec,
+            "FileSystemFileHandleCreateWritable",
+            vec![locator.name(), keep_existing_data.to_string()],
+        );
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::CreateWritable {
                 reply: info.reply.clone(),
@@ -132,6 +138,11 @@ impl FileSystemFileHandle {
         // Step 6: Enqueue the following steps to the file system queue.
         // Step 7: Return result.
         let locator = self.handle.locator.clone();
+        trace_file_system_event(
+            ec,
+            "FileSystemFileHandleCreateSyncAccessHandle",
+            vec![locator.name()],
+        );
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::CreateSyncAccessHandle {
                 reply: info.reply.clone(),
@@ -160,6 +171,11 @@ impl FileSystemDirectoryHandle {
         // Step 5: Enqueue the following steps to the file system queue.
         // Step 6: Return result.
         let locator = self.handle.locator.clone();
+        trace_file_system_event(
+            ec,
+            "FileSystemDirectoryHandleGetFileHandle",
+            vec![name.clone(), create.to_string()],
+        );
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::GetFileHandle {
                 reply: info.reply.clone(),
@@ -215,6 +231,11 @@ impl FileSystemDirectoryHandle {
         // Step 4: Enqueue the following steps to the file system queue.
         // Step 5: Return result.
         let locator = self.handle.locator.clone();
+        trace_file_system_event(
+            ec,
+            "FileSystemDirectoryHandleRemoveEntry",
+            vec![name.clone()],
+        );
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::RemoveEntry {
                 reply: info.reply.clone(),

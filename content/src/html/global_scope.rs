@@ -296,6 +296,11 @@ pub struct GlobalScope {
     #[ignore_trace]
     event_loop_id: Rc<Cell<Option<ipc_messages::content::EventLoopId>>>,
 
+    /// The environment id net uses to own this realm's file system state and
+    /// the File System model's `Environments` element.
+    #[ignore_trace]
+    file_system_environment_id: Rc<Cell<Option<ipc_messages::content::EventLoopId>>>,
+
     /// The id of the worker this global scope belongs to, when the global
     /// object is a worker global scope.  The timer machinery uses it to
     /// schedule and route the realm's timers (a worker realm has no
@@ -520,6 +525,7 @@ impl GlobalScope {
             performing_microtask_checkpoint: Rc::new(Cell::new(false)),
             source_navigable_id: Rc::new(Cell::new(None)),
             event_loop_id: Rc::new(Cell::new(None)),
+            file_system_environment_id: Rc::new(Cell::new(None)),
             worker_id: Rc::new(Cell::new(None)),
             channel_messaging: gc_cell_new(None, ec),
             trace_sender: Rc::new(RefCell::new(None)),
@@ -658,6 +664,17 @@ impl GlobalScope {
 
     pub(crate) fn event_loop_id(&self) -> Option<ipc_messages::content::EventLoopId> {
         self.event_loop_id.get()
+    }
+
+    pub(crate) fn set_file_system_environment_id(
+        &self,
+        environment_id: ipc_messages::content::EventLoopId,
+    ) {
+        self.file_system_environment_id.set(Some(environment_id));
+    }
+
+    pub(crate) fn file_system_environment_id(&self) -> Option<ipc_messages::content::EventLoopId> {
+        self.file_system_environment_id.get()
     }
 
     pub(crate) fn worker_id(&self) -> Option<WorkerId> {

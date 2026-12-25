@@ -354,6 +354,16 @@ impl WritableStreamDefaultController {
         })
     }
 
+    pub(crate) fn file_system_abort_stream_id(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Option<u64>, Types> {
+        Ok(match self.abort_algorithm.get(ec) {
+            Some(AbortAlgorithm::FileSystemWritable { stream_id }) => Some(stream_id),
+            _ => None,
+        })
+    }
+
     fn get_desired_size(&self, _ec: &mut dyn ExecutionContext<Types>) -> Completion<f64, Types> {
         Ok(self.strategy_high_water_mark.get() - self.queue_total_size.get())
     }

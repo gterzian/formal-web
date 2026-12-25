@@ -108,6 +108,11 @@ pub fn run_net_process_with_server(
                                 indexed_db.set_tracer(TLATracer::new(
                                     "IndexedDB",
                                     "formal-web:net",
+                                    sender.clone(),
+                                ));
+                                file_system.set_tracer(TLATracer::new(
+                                    "FileSystem",
+                                    "formal-web:net",
                                     sender,
                                 ));
                             }

@@ -80,7 +80,7 @@ impl WebIdlInterface<Types> for Response {
                 convert_js_to_usv_string(body, ec)?.to_rust_string(),
             ))
         };
-        let blob = blob_from_response_body(part.into_iter().collect(), media_type, ec);
+        let blob = blob_from_response_body(part.into_iter().collect(), media_type);
         Ok(Response::from_blob(blob))
     }
 
