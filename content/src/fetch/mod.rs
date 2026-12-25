@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 use crate::{LocalContentStateRef, PendingNetworkHandler};
 
+pub(crate) mod response;
+
 /// The header list a fetch carries to the net process or to the embedder.
 /// <https://fetch.spec.whatwg.org/#concept-request-header-list>
 pub(crate) fn request_header_list(request: &Request) -> Vec<(String, String)> {

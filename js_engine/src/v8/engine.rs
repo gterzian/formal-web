@@ -96,6 +96,7 @@ enum WrapperKind {
 
 struct CallbackRecord {
     isolate_id: u64,
+    is_constructor: bool,
     creation_realm: RcWeak<V8RealmState>,
     // `None` after the record's creation realm has been dropped: the
     // behaviour closure may capture strong JS handles that would keep the
@@ -1143,6 +1144,9 @@ fn native_callback(
                         // pass `new_target` instead.
                         let this_value = if arguments.is_construct_call() {
                             wrap_local_value(scope, record.isolate_id, arguments.new_target())
+                        } else if record.is_constructor {
+                            // Web IDL constructors throw when NewTarget is undefined.
+                            wrap_local_value(scope, record.isolate_id, v8::undefined(scope).into())
                         } else {
                             wrap_local_value(scope, record.isolate_id, arguments.this().into())
                         };
@@ -1881,6 +1885,7 @@ impl V8Engine {
     ) -> V8Function {
         let record = Box::new(CallbackRecord {
             isolate_id: self.isolate_id,
+            is_constructor,
             creation_realm: Rc::downgrade(&self.realm_state),
             behaviour: RefCell::new(Some(behaviour)),
         });

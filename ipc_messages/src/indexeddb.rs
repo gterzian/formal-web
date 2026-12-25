@@ -395,6 +395,11 @@ pub enum IdbOperation {
         cursor_request: u64,
         value: SerializedRecord,
     },
+    /// A put whose referenced file bytes could not be copied on the file
+    /// system queue.
+    Fail {
+        error: IdbError,
+    },
 }
 
 /// Messages from the content process to the network process.

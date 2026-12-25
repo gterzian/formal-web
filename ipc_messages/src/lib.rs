@@ -1,4 +1,5 @@
 pub mod content;
+pub mod filesystem;
 pub mod graphics;
 pub mod indexeddb;
 pub mod network;

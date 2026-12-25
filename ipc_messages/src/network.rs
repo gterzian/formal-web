@@ -64,6 +64,9 @@ pub enum Request {
     /// An Indexed Database request: every database operation runs in the
     /// network process.
     IndexedDb(crate::indexeddb::IndexedDbRequest),
+    /// A File System or File API request: entries, locks and file bytes live in
+    /// the network process.
+    FileSystem(crate::filesystem::FileSystemRequest),
     /// A content process was spawned with a fresh token; net authorizes the
     /// storage keys the user agent registers for that token.
     RegisterContentProcess {

@@ -34,6 +34,19 @@ impl WebIdlInterface<crate::js::Types> for Window {
         define_window_event_handlers(def);
         define_indexed_db_attribute(def);
         def.add_attribute(AttributeDef {
+            id: "navigator",
+            getter: get_navigator,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
             id: "window",
             getter: get_window,
             setter: None,
@@ -684,6 +697,22 @@ fn get_location(
         .ok_or_else(|| ec.new_type_error("window has no Location object"))?;
     Ok(<crate::js::Types as JsTypes>::value_from_object(
         location_object,
+    ))
+}
+
+fn get_navigator(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let window = window_domain_from(this, ec)?;
+    window.navigator_value(ec)?;
+    let navigator_object = window
+        .navigator_object
+        .get(ec)
+        .ok_or_else(|| ec.new_type_error("window has no Navigator object"))?;
+    Ok(<crate::js::Types as JsTypes>::value_from_object(
+        navigator_object,
     ))
 }
 

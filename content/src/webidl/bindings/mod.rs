@@ -11,8 +11,9 @@ pub(crate) mod registry;
 pub(crate) use attribute::AttributeDef;
 pub(crate) use constant::ConstantDef;
 pub(crate) use interface::{
-    InterfaceDefinition, WebIdlInterface, WebIdlNamespace, create_interface_instance,
-    register_interface_spec, register_namespace_spec,
+    InterfaceDefinition, RealmExposure, WebIdlInterface, WebIdlNamespace,
+    create_interface_instance, create_interface_instance_with_prototype, register_interface_spec,
+    register_interface_spec_in_realm, register_namespace_spec,
 };
 pub(crate) use operation::OperationDef;
 pub(crate) use registry::{

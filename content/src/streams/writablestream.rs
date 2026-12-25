@@ -762,11 +762,34 @@ pub(crate) fn create_writable_stream(
     size_algorithm: Option<SizeAlgorithm>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(WritableStream, JsObject), Types> {
+    create_writable_stream_with_prototype(
+        start_algorithm,
+        write_algorithm,
+        close_algorithm,
+        abort_algorithm,
+        high_water_mark,
+        size_algorithm,
+        None,
+        ec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_writable_stream_with_prototype(
+    start_algorithm: WritableStartAlgorithm,
+    write_algorithm: WriteAlgorithm,
+    close_algorithm: CloseAlgorithm,
+    abort_algorithm: AbortAlgorithm,
+    high_water_mark: Option<f64>,
+    size_algorithm: Option<SizeAlgorithm>,
+    prototype: Option<JsObject>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(WritableStream, JsObject), Types> {
     let high_water_mark = high_water_mark.unwrap_or(1.0);
     let size_algorithm = size_algorithm.unwrap_or(SizeAlgorithm::ReturnOne);
     debug_assert!(high_water_mark >= 0.0 && !high_water_mark.is_nan());
 
-    let (mut stream, stream_object) = create_writable_stream_object(ec)?;
+    let (mut stream, stream_object) = create_writable_stream_object_with_prototype(prototype, ec)?;
     stream.initialize_writable_stream(ec);
     let (controller, controller_object) = create_writable_stream_default_controller(ec)?;
     set_up_writable_stream_default_controller(
@@ -783,13 +806,19 @@ pub(crate) fn create_writable_stream(
     )?;
     Ok((stream, stream_object))
 }
-fn create_writable_stream_object(
+fn create_writable_stream_object_with_prototype(
+    prototype: Option<JsObject>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(WritableStream, JsObject), Types> {
     let mut stream = WritableStream::new(ec);
     stream.initialize_writable_stream(ec);
-    let stream_object: JsObject =
-        create_interface_instance::<Types, WritableStream>(stream.clone(), ec)?;
+    let stream_object: JsObject = match prototype {
+        Some(prototype) => crate::webidl::bindings::create_interface_instance_with_prototype::<
+            Types,
+            WritableStream,
+        >(prototype, stream.clone(), ec)?,
+        None => create_interface_instance::<Types, WritableStream>(stream.clone(), ec)?,
+    };
     Ok((stream, stream_object))
 }
 

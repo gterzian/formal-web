@@ -1713,6 +1713,12 @@ pub enum Command {
         document_id: DocumentId,
         task: crate::indexeddb::IdbTask,
     },
+    /// A task queued by the File System or File API parallel steps in the
+    /// network process.
+    FileSystemTask {
+        document_id: DocumentId,
+        task: crate::filesystem::FileSystemTask,
+    },
     Shutdown,
 }
 

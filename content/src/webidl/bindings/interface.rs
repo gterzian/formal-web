@@ -145,6 +145,21 @@ where
     Ok(instance)
 }
 
+/// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
+pub(crate) fn create_interface_instance_with_prototype<Ty, T>(
+    prototype: Ty::JsObject,
+    data: T,
+    ec: &mut dyn ExecutionContext<Ty>,
+) -> Completion<Ty::JsObject, Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    T: js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+{
+    let instance = js_engine::create_platform_object(ec, &prototype, data);
+    <Ty as PostCreateReflector<Ty>>::set_reflector(&instance, ec);
+    Ok(instance)
+}
+
 /// <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>
 fn run_legacy_factory_function_steps<Ty, I>(
     args: &[Ty::JsValue],
@@ -170,8 +185,38 @@ where
     I::run_legacy_factory_function(args, ec).map(Ty::value_from_object)
 }
 
+/// The global interface a realm exposes for `[Exposed]` member filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RealmExposure {
+    Window,
+    DedicatedWorker,
+}
+
+fn member_exposed(exposed: Option<&str>, realm: RealmExposure) -> bool {
+    let Some(exposed) = exposed else {
+        return true;
+    };
+    exposed.split(',').map(str::trim).any(|name| match realm {
+        RealmExposure::Window => name == "Window",
+        RealmExposure::DedicatedWorker => name == "DedicatedWorker" || name == "Worker",
+    })
+}
+
 /// <https://webidl.spec.whatwg.org/#create-an-interface-object>
 pub(crate) fn register_interface_spec<Ty, I, E>(engine: &mut E) -> Completion<(), Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+    E: JsEngine<Ty> + ExecutionContext<Ty>,
+{
+    register_interface_spec_in_realm::<Ty, I, E>(engine, RealmExposure::Window)
+}
+
+/// <https://webidl.spec.whatwg.org/#create-an-interface-object>
+pub(crate) fn register_interface_spec_in_realm<Ty, I, E>(
+    engine: &mut E,
+    exposure: RealmExposure,
+) -> Completion<(), Ty>
 where
     Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
     I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
@@ -195,6 +240,12 @@ where
 
     let mut def = InterfaceDefinition::<Ty>::new();
     I::define_members(&mut def);
+    def.attributes
+        .retain(|attribute| member_exposed(attribute.exposed, exposure));
+    def.operations
+        .retain(|operation| member_exposed(operation.exposed, exposure));
+    def.constants
+        .retain(|constant| member_exposed(constant.exposed, exposure));
     let proto_val = Ty::value_from_object(proto.clone());
 
     // <https://webidl.spec.whatwg.org/#dfn-class-string>

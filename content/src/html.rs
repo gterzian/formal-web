@@ -39,6 +39,7 @@ mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
 mod navigator;
+pub(crate) use navigator::Navigator;
 pub(crate) mod page_transition_event;
 pub(crate) mod sandboxing;
 pub(crate) mod spin_the_event_loop;

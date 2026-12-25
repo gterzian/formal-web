@@ -1,5 +1,6 @@
 use crate::html::WorkerNavigator;
 use crate::js::Types;
+use crate::js::bindings::html::navigator::{define_getter, get_storage};
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, WebIdlInterface};
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
@@ -80,6 +81,7 @@ impl WebIdlInterface<Types> for WorkerNavigator {
             legacy_lenient_setter: false,
             exposed: None,
         });
+        define_getter(def, "storage", get_storage);
         def.add_attribute(AttributeDef {
             id: "hardwareConcurrency",
             getter: get_hardware_concurrency,

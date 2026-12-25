@@ -1,9 +1,13 @@
+#![recursion_limit = "512"]
+
 #[path = "../../webview/src/ui_event.rs"]
 #[allow(dead_code)]
 pub(crate) mod ui_event;
 
 pub mod css;
 pub(crate) mod fetch;
+pub(crate) mod fileapi;
+pub(crate) mod filesystem;
 pub mod infra;
 pub mod js;
 pub mod testutils;
@@ -26,6 +30,8 @@ pub mod webidl;
 
 use crate::dom::document::DocumentReadiness;
 use crate::dom::{EventTargetAccess, dispatch_with_path, fire_event, simple_path};
+use crate::fileapi::filereader::handle_file_reader_task;
+use crate::filesystem::handle_file_system_task;
 use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};
 use crate::html::document_providers::{
     AssetRequest, DocumentProviders, IframeMutationSteps, PaintDirty,
@@ -96,6 +102,7 @@ use ipc_messages::content::{
     ResourcePartitionKey, ScriptEvaluationResult, TitleChanged, TraversableViewport, UserScript,
     ViewportSnapshot, WebviewId, WindowTimerKey, WorkerId, WorkerOwner,
 };
+use ipc_messages::filesystem::FileSystemTask;
 use ipc_messages::graphics::{DecodedImage, GraphicsCommand, ImageFormat};
 use ipc_messages::indexeddb::{IdbTask, IndexedDbRequest};
 use ipc_messages::media::{
@@ -2526,6 +2533,30 @@ impl ContentProcess {
                 error!(
                     "failed to force-close IndexedDB connections for destroyed document: {error:?}"
                 );
+            }
+            if let Err(error) =
+                with_global_scope(content_document.settings.ec(), |global_scope, _ec| {
+                    let Some(sender) = global_scope.network_extension_sender() else {
+                        return Ok(());
+                    };
+                    let Some(content_process) = global_scope.network_process_token() else {
+                        return Ok(());
+                    };
+                    let Some(env) = global_scope.event_loop_id() else {
+                        return Ok(());
+                    };
+                    if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
+                        ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
+                            content_process,
+                            env,
+                        },
+                    )) {
+                        error!("failed to send file system environment release: {send_error}");
+                    }
+                    Ok(())
+                })
+            {
+                error!("failed to release file system locks for destroyed document: {error:?}");
             }
             if self
                 .active_documents_by_traversable
@@ -5342,6 +5373,12 @@ impl ContentProcess {
             Task::FireDomContentLoaded { document_id } => self.fire_dom_content_loaded(document_id),
             Task::CompleteLoad { document_id } => self.complete_load(document_id),
             Task::RunIndexedDb { document_id, task } => self.run_indexed_db_task(document_id, task),
+            Task::RunFileSystem { document_id, task } => {
+                self.run_file_system_task(document_id, task)
+            }
+            Task::RunFileReader { document_id, task } => {
+                self.run_file_reader_task(document_id, task)
+            }
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -5380,6 +5417,40 @@ impl ContentProcess {
         handle_indexed_db_task(task, ec).map_err(|error| {
             format!(
                 "IndexedDB task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
+    fn run_file_system_task(
+        &mut self,
+        document_id: DocumentId,
+        task: FileSystemTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        handle_file_system_task(task, ec).map_err(|error| {
+            format!(
+                "file system task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
+    fn run_file_reader_task(
+        &mut self,
+        document_id: DocumentId,
+        task: crate::fileapi::filereader::FileReaderTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        handle_file_reader_task(task, ec).map_err(|error| {
+            format!(
+                "FileReader task failed: {}",
                 ec.to_rust_string(error).unwrap_or_default()
             )
         })
@@ -6051,6 +6122,10 @@ impl ContentProcess {
                 queue_a_database_task(&self.task_queue, document_id, task);
                 Ok(true)
             }
+            Command::FileSystemTask { document_id, task } => {
+                queue_a_file_system_task(&self.task_queue, document_id, task);
+                Ok(true)
+            }
             ContentBootstrap { .. } => {
                 // Handled before the event loop in run_content_process.
                 debug_assert!(false, "ContentBootstrap should not reach handle_command");
@@ -6380,4 +6455,12 @@ fn fire_event_at_window(
     dispatch_with_path(ec, &path, event)
         .map(|_| ())
         .map_err(|error| format!("failed to dispatch event: {error:?}"))
+}
+
+pub(crate) fn queue_a_file_system_task(
+    task_queue: &crate::html::event_loop::TaskQueue,
+    document_id: DocumentId,
+    task: FileSystemTask,
+) {
+    task_queue.queue_a_task(crate::html::event_loop::Task::RunFileSystem { document_id, task });
 }

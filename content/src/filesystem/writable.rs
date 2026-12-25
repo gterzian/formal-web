@@ -1,0 +1,375 @@
+//! <https://fs.spec.whatwg.org/#api-filesystemwritablefilestream>
+
+use ipc_messages::filesystem::{
+    FileSystemRequest, FileSystemWriteChunk, FileSystemWriteData, SerializedBlob,
+};
+use js_engine::gc_struct;
+use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
+
+use crate::filesystem::realm::{
+    PromiseKind, file_system_realm_info, send_file_system_request, start_file_system_call,
+};
+use crate::js::Types;
+use crate::streams::{
+    AbortAlgorithm, CloseAlgorithm, WritableStartAlgorithm, WriteAlgorithm,
+    create_writable_stream_with_prototype, with_writable_stream_default_writer_ref,
+    writable_stream_default_writer_release,
+};
+use crate::webidl::bindings::get_registry_prototype;
+use crate::webidl::buffer_source::convert_js_to_buffer_source;
+use crate::webidl::dom_exception::syntax_error_value;
+use crate::webidl::{convert_js_to_usv_string, rejected_promise, resolved_promise};
+
+type JsValue = <Types as JsTypes>::JsValue;
+type JsObject = <Types as JsTypes>::JsObject;
+
+/// Marker type for the `FileSystemWritableFileStream` interface; instances are
+/// `WritableStream` platform objects with this interface's prototype.
+#[gc_struct]
+pub(crate) struct FileSystemWritableFileStream {}
+
+/// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
+pub(crate) fn create_from_stream_id(
+    stream_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let prototype = get_registry_prototype::<Types, FileSystemWritableFileStream>(ec)
+        .ok_or_else(|| ec.new_type_error("FileSystemWritableFileStream is not registered"))?;
+    let (_, stream_object) = create_writable_stream_with_prototype(
+        WritableStartAlgorithm::ReturnUndefined,
+        WriteAlgorithm::FileSystemWritable { stream_id },
+        CloseAlgorithm::FileSystemWritable { stream_id },
+        AbortAlgorithm::FileSystemWritable { stream_id },
+        Some(1.0),
+        None,
+        Some(prototype),
+        ec,
+    )?;
+    Ok(Types::value_from_object(stream_object))
+}
+
+fn to_unsigned_long_long(
+    value: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<u64, Types> {
+    let number = ec.to_number(value)?;
+    if !number.is_finite() || number <= 0.0 {
+        return Ok(0);
+    }
+    let truncated = number.trunc();
+    let modulo = 18_446_744_073_709_551_616.0_f64;
+    let wrapped = truncated % modulo;
+    Ok(if wrapped < 0.0 {
+        (wrapped + modulo) as u64
+    } else {
+        wrapped as u64
+    })
+}
+
+fn is_buffer_source_object(object: &JsObject) -> bool {
+    Types::object_as_array_buffer(object).is_some()
+        || Types::object_as_shared_array_buffer(object).is_some()
+        || Types::object_as_typed_array(object).is_some()
+        || Types::object_as_data_view(object).is_some()
+}
+
+pub(crate) fn serialized_blob_from_value(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Option<SerializedBlob> {
+    let object = Types::value_as_object(value)?;
+    let blob = ec
+        .with_object_any(&object)
+        .and_then(|data| data.downcast_ref::<crate::fileapi::Blob>().cloned())
+        .or_else(|| {
+            ec.with_object_any(&object)
+                .and_then(|data| data.downcast_ref::<crate::fileapi::File>().cloned())
+                .map(|file| file.blob.clone())
+        })?;
+    Some(blob.serialized())
+}
+
+fn convert_data(
+    value: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<FileSystemWriteData, Types> {
+    if let Some(blob) = serialized_blob_from_value(&value, ec) {
+        return Ok(FileSystemWriteData::Blob(blob));
+    }
+    if let Some(object) = Types::value_as_object(&value)
+        && is_buffer_source_object(&object)
+    {
+        let source = convert_js_to_buffer_source(&value, ec)?;
+        let bytes = source.get_a_copy_of_the_buffer_source(ec)?;
+        return Ok(FileSystemWriteData::Bytes(bytes));
+    }
+    let string = convert_js_to_usv_string(value, ec)?;
+    Ok(FileSystemWriteData::Text(string.to_rust_string()))
+}
+
+fn required_member(
+    object: &JsObject,
+    name: &str,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let key = ec.property_key_from_str(name);
+    if !ec.has_property(object.clone(), key.clone())? {
+        return Err(ec.new_type_error(&format!("missing required member `{name}`")));
+    }
+    EcmascriptHost::get(ec, object, name)
+}
+
+fn optional_member(
+    object: &JsObject,
+    name: &str,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Option<JsValue>, Types> {
+    let key = ec.property_key_from_str(name);
+    if !ec.has_property(object.clone(), key)? {
+        return Ok(None);
+    }
+    let value = EcmascriptHost::get(ec, object, name)?;
+    if value.is_undefined() {
+        Ok(None)
+    } else {
+        Ok(Some(value))
+    }
+}
+
+/// <https://fs.spec.whatwg.org/#write-a-chunk> step 1.
+pub(crate) fn convert_write_chunk(
+    chunk: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<FileSystemWriteChunk, Types> {
+    if let Some(blob) = serialized_blob_from_value(&chunk, ec) {
+        return Ok(FileSystemWriteChunk::Write {
+            data: FileSystemWriteData::Blob(blob),
+            position: None,
+        });
+    }
+    if let Some(object) = Types::value_as_object(&chunk)
+        && is_buffer_source_object(&object)
+    {
+        let source = convert_js_to_buffer_source(&chunk, ec)?;
+        let bytes = source.get_a_copy_of_the_buffer_source(ec)?;
+        return Ok(FileSystemWriteChunk::Write {
+            data: FileSystemWriteData::Bytes(bytes),
+            position: None,
+        });
+    }
+    if let Some(object) = Types::value_as_object(&chunk) {
+        // Web IDL dictionary conversion reads and converts WriteParams members
+        // in lexicographical order: data, position, size, type.
+        let data_member = optional_member(&object, "data", ec)?;
+        let data = match data_member.as_ref() {
+            Some(value) if !Types::value_is_null(value) => Some(convert_data(value.clone(), ec)?),
+            Some(value) if Types::value_is_null(value) => {
+                return Err(ec.new_type_error("WriteParams.data is not null"));
+            }
+            _ => None,
+        };
+        let position = match optional_member(&object, "position", ec)? {
+            Some(value) if !Types::value_is_null(&value) => Some(to_unsigned_long_long(value, ec)?),
+            _ => None,
+        };
+        let size = match optional_member(&object, "size", ec)? {
+            Some(value) if !Types::value_is_null(&value) => Some(to_unsigned_long_long(value, ec)?),
+            _ => None,
+        };
+        let type_value = required_member(&object, "type", ec)?;
+        let type_string = convert_js_to_usv_string(type_value, ec)?.to_rust_string();
+        match type_string.as_str() {
+            "write" => {
+                let Some(data) = data else {
+                    return Err(syntax_error_value(ec));
+                };
+                Ok(FileSystemWriteChunk::Write { data, position })
+            }
+            "seek" => {
+                let Some(position) = position else {
+                    return Err(syntax_error_value(ec));
+                };
+                Ok(FileSystemWriteChunk::Seek { position })
+            }
+            "truncate" => {
+                let Some(size) = size else {
+                    return Err(syntax_error_value(ec));
+                };
+                Ok(FileSystemWriteChunk::Truncate { size })
+            }
+            _ => Err(ec.new_type_error("unknown WriteCommandType")),
+        }
+    } else if Types::value_is_null(&chunk) || Types::value_is_undefined(&chunk) {
+        // Union conversion: null and undefined go to the dictionary member,
+        // whose required type member is missing.
+        Err(ec.new_type_error("WriteParams.type is required"))
+    } else {
+        let string = convert_js_to_usv_string(chunk, ec)?;
+        Ok(FileSystemWriteChunk::Write {
+            data: FileSystemWriteData::Text(string.to_rust_string()),
+            position: None,
+        })
+    }
+}
+
+fn send_abort_writable(stream_id: u64, ec: &mut dyn ExecutionContext<Types>) {
+    let Ok(Ok(info)) = file_system_realm_info(ec) else {
+        return;
+    };
+    if let Err(error) = send_file_system_request(
+        ec,
+        FileSystemRequest::AbortWritable {
+            content_process: info.content_process,
+            env: info.env,
+            stream_id,
+        },
+    ) {
+        let _ = error;
+    }
+}
+
+/// <https://fs.spec.whatwg.org/#write-a-chunk>
+pub(crate) fn write_a_chunk(
+    stream_id: u64,
+    chunk: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 1: Let input be the result of converting chunk to a FileSystemWriteChunkType.
+    let converted = match convert_write_chunk(chunk, ec) {
+        Ok(converted) => converted,
+        Err(error) => {
+            // Note: The standard releases no lock when content rejects a chunk;
+            // we enqueue the release here (the discrepancy in the design).
+            send_abort_writable(stream_id, ec);
+            return rejected_promise(error, ec);
+        }
+    };
+    // Step 2: Let p be a new promise.
+    // Step 3: Enqueue the following steps to the file system queue:
+    // Step 4: Return p.
+    start_file_system_call(ec, PromiseKind::Value, |info, call| {
+        FileSystemRequest::WriteChunk {
+            reply: info.reply.clone(),
+            call,
+            content_process: info.content_process,
+            env: info.env,
+            storage_key: info.storage_key.clone(),
+            stream_id,
+            chunk: converted,
+        }
+    })
+}
+
+/// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 4.
+pub(crate) fn close_algorithm(
+    stream_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 4.1: Let closeResult be a new promise.
+    // Step 4.2: Enqueue the following steps to the file system queue:
+    // Step 4.3: Return closeResult.
+    start_file_system_call(ec, PromiseKind::Value, |info, call| {
+        FileSystemRequest::CloseWritable {
+            reply: info.reply.clone(),
+            call,
+            content_process: info.content_process,
+            env: info.env,
+            storage_key: info.storage_key.clone(),
+            stream_id,
+        }
+    })
+}
+
+/// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 5.
+pub(crate) fn abort_algorithm(
+    stream_id: u64,
+    _reason: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 5.1: Enqueue this step to the file system queue:
+    // Step 5.1.1: Release the lock on stream’s [[file]].
+    send_abort_writable(stream_id, ec);
+    resolved_promise(ec.value_undefined(), ec)
+}
+
+fn write_through_writer(
+    stream: &crate::streams::WritableStream,
+    chunk: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 1: Let writer be the result of getting a writer for this.
+    let writer_object = stream.get_writer(ec)?;
+    let writer =
+        with_writable_stream_default_writer_ref(&writer_object, ec, |writer, _ec| writer.clone())?;
+    // Step 2: Let result be the result of writing a chunk to writer given data.
+    let result = writer.write(chunk, ec)?;
+    // Step 3: Release writer.
+    writable_stream_default_writer_release(writer, ec)?;
+    // Step 4: Return result.
+    Ok(result)
+}
+
+/// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-write>
+pub(crate) fn write_method(
+    stream: &crate::streams::WritableStream,
+    data: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    write_through_writer(stream, data, ec)
+}
+
+/// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-seek>
+pub(crate) fn seek_method(
+    stream: &crate::streams::WritableStream,
+    position: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 1: Let writer be the result of getting a writer for this.
+    // Step 2: Let result be the result of writing a chunk to writer given «[ "type" → "seek", "position" → position ]».
+    // Step 3: Release writer.
+    // Step 4: Return result.
+    let dictionary = ec.create_plain_object(None);
+    let type_key = ec.property_key_from_str("type");
+    let type_value = ec.value_from_string(ec.js_string_from_str("seek"));
+    ec.create_data_property(dictionary.clone(), type_key, type_value)?;
+    let position_key = ec.property_key_from_str("position");
+    ec.create_data_property(dictionary.clone(), position_key, position)?;
+    write_through_writer(stream, Types::value_from_object(dictionary), ec)
+}
+
+/// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-truncate>
+pub(crate) fn truncate_method(
+    stream: &crate::streams::WritableStream,
+    size: JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    // Step 1: Let writer be the result of getting a writer for this.
+    // Step 2: Let result be the result of writing a chunk to writer given «[ "type" → "truncate", "size" → size ]».
+    // Step 3: Release writer.
+    // Step 4: Return result.
+    let dictionary = ec.create_plain_object(None);
+    let type_key = ec.property_key_from_str("type");
+    let type_value = ec.value_from_string(ec.js_string_from_str("truncate"));
+    ec.create_data_property(dictionary.clone(), type_key, type_value)?;
+    let size_key = ec.property_key_from_str("size");
+    ec.create_data_property(dictionary.clone(), size_key, size)?;
+    write_through_writer(stream, Types::value_from_object(dictionary), ec)
+}
+
+pub(crate) fn with_stream_ref<T>(
+    object: &JsObject,
+    ec: &mut dyn ExecutionContext<Types>,
+    f: impl FnOnce(
+        &crate::streams::WritableStream,
+        &mut dyn ExecutionContext<Types>,
+    ) -> Completion<T, Types>,
+) -> Completion<T, Types> {
+    let stream = ec
+        .with_object_any(object)
+        .and_then(|data| {
+            data.downcast_ref::<crate::streams::WritableStream>()
+                .cloned()
+        })
+        .ok_or_else(|| ec.new_type_error("receiver is not a FileSystemWritableFileStream"))?;
+    f(&stream, ec)
+}

@@ -376,6 +376,8 @@ after generic utility buckets.
 - `content/src/js` holds the content crate's JS integration layer: type aliases pointing to the concrete `js_engine` backend, generic platform-object resolution and downcast helpers, and JavaScript dispatch glue. The `js_engine` trait itself lives in the top-level `js_engine/` crate (see its `README.md`).
 - `content/src/webidl` holds shared Web IDL callback and promise algorithms (implements Web IDL §3 JavaScript binding).
 - `content/src/streams` holds native Streams [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object) and Streams Standard algorithms.
+- `content/src/filesystem` holds the File System Standard's handle, writable stream, sync access handle and directory iteration script objects and their net IPC.
+- `content/src/fileapi` holds the File API's `Blob`, `File`, `FileList`, `FileReader`, `FileReaderSync` and blob URL store.
 - `content/src/compression` holds the Compression Standard codecs and `CompressionStream`/`DecompressionStream` algorithms.
 - `content/src/url` holds the URL Standard parser, host parsing, form-urlencoded codec, and the `URL` and `URLSearchParams` interfaces.
 - `content/src/url_pattern` holds the URL Pattern Standard `URLPattern` interface, constructor-string and pattern-string parsers, canonicalization, and `URLPatternInit` processing.

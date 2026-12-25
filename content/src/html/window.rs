@@ -14,6 +14,7 @@ use url_crate::Url;
 use crate::js::{Engine, Types};
 
 type JsValue = <Types as JsTypes>::JsValue;
+type JsObject = <Types as JsTypes>::JsObject;
 
 /// The state `postMessage` reads out of the incumbent realm's global scope.
 type IncumbentRealmState = (
@@ -44,6 +45,9 @@ pub struct Window {
 
     /// <https://html.spec.whatwg.org/#global-object>
     pub global_scope: GlobalScope,
+
+    /// <https://html.spec.whatwg.org/#the-navigator-object>
+    pub(crate) navigator_object: js_engine::gc::GcCell<Option<JsObject>>,
 }
 
 impl EventTargetAccess for Window {
@@ -57,7 +61,31 @@ impl Window {
         Self {
             event_target: EventTarget::new(ec),
             global_scope,
+            navigator_object: js_engine::gc::gc_cell_new(None, ec),
         }
+    }
+
+    /// <https://html.spec.whatwg.org/#the-navigator-object>
+    pub(crate) fn navigator_value(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<crate::html::Navigator, Types> {
+        // The navigator attribute must return the Navigator object, whose
+        // navigator object's associated Document is this's associated Document.
+        if let Some(navigator_object) = self.navigator_object.get(ec) {
+            let navigator = ec
+                .with_object_any(&navigator_object)
+                .and_then(|data| data.downcast_ref::<crate::html::Navigator>().cloned())
+                .ok_or_else(|| ec.new_type_error("navigator object is not a Navigator"))?;
+            return Ok(navigator);
+        }
+        let navigator = crate::html::Navigator::new();
+        let object = crate::webidl::bindings::create_interface_instance::<
+            Types,
+            crate::html::Navigator,
+        >(navigator.clone(), ec)?;
+        self.navigator_object.set(Some(object), ec);
+        Ok(navigator)
     }
 
     /// <https://html.spec.whatwg.org/#dom-open>

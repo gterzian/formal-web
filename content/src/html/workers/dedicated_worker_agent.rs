@@ -19,6 +19,8 @@ use uuid::Uuid;
 use super::worker::WorkerType;
 use crate::dom::event::EventTarget;
 use crate::dom::fire_event;
+use crate::fileapi::filereader::handle_file_reader_task;
+use crate::filesystem::handle_file_system_task;
 use crate::html::environment_settings_object::{EnvironmentSettingsObject, WorkerRealmWiring};
 use crate::html::event_loop::{EventLoopTaskSources, Task, TaskQueue};
 use crate::html::messageport::deliver_serialized_message;
@@ -432,6 +434,28 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         ))
     {
         error!("failed to force-close IndexedDB connections for exiting worker: {error}");
+    }
+    {
+        let sender = state.network_extension_sender.clone();
+        if let Err(error) =
+            with_worker_global_scope(state.settings.ec(), |worker_global_scope, _ec| {
+                let global_scope = &worker_global_scope.global_scope;
+                if let (Some(content_process), Some(env)) = (
+                    global_scope.network_process_token(),
+                    global_scope.event_loop_id(),
+                ) && let Err(send_error) = sender.send(NetworkRequest::FileSystem(
+                    ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
+                        content_process,
+                        env,
+                    },
+                )) {
+                    error!("failed to release file system locks for exiting worker: {send_error}");
+                }
+                Ok(())
+            })
+        {
+            error!("failed to read worker global scope for file system release: {error:?}");
+        }
     }
 
     // The owner-set cascade of this worker's teardown: the workers this
@@ -850,6 +874,30 @@ impl DedicatedWorkerAgentState {
                     )
                 })
             }
+            Task::RunFileSystem { task, .. } => {
+                if self.closing_flag() {
+                    return Ok(());
+                }
+                let ec = self.settings.ec();
+                handle_file_system_task(task, ec).map_err(|error| {
+                    format!(
+                        "file system task failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
+            Task::RunFileReader { task, .. } => {
+                if self.closing_flag() {
+                    return Ok(());
+                }
+                let ec = self.settings.ec();
+                handle_file_reader_task(task, ec).map_err(|error| {
+                    format!(
+                        "FileReader task failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
 
             _ => Err(format!(
                 "worker {} event loop received a document task",
@@ -1174,6 +1222,11 @@ impl DedicatedWorkerAgentState {
             Command::IndexedDbTask { document_id, task } => {
                 self.task_queue
                     .queue_a_task(Task::RunIndexedDb { document_id, task });
+                Ok(())
+            }
+            Command::FileSystemTask { document_id, task } => {
+                self.task_queue
+                    .queue_a_task(Task::RunFileSystem { document_id, task });
                 Ok(())
             }
             other => {

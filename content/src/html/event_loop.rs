@@ -159,6 +159,19 @@ pub(crate) enum Task {
         document_id: DocumentId,
         task: IdbTask,
     },
+
+    /// A task queued by the File System or File API parallel steps in the
+    /// network process (storage tasks and file reading tasks).
+    RunFileSystem {
+        document_id: DocumentId,
+        task: ipc_messages::filesystem::FileSystemTask,
+    },
+
+    /// A FileReader task on the file reading task source.
+    RunFileReader {
+        document_id: DocumentId,
+        task: crate::fileapi::filereader::FileReaderTask,
+    },
 }
 
 /// A task and the time it was queued, so the event loop can order a due timer

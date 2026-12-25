@@ -1,4 +1,5 @@
 pub mod backend;
+mod filesystem;
 mod indexeddb;
 
 use backend::{Backend, FetchReply, NetworkBackend, NetworkPartitionKey};
@@ -88,9 +89,12 @@ pub fn run_net_process_with_server(
     let mut pending: HashMap<Uuid, ResponseRecipient> = HashMap::new();
     let mut net_backend = Backend::new();
     let storage_root = storage_dir_from_args().unwrap_or_else(indexeddb::default_storage_root);
+    let mut file_system = filesystem::FileSystemHandle::spawn(storage_root.clone());
+    let file_system_copy = file_system.copy_handle();
     let mut indexed_db = indexeddb::IndexedDbHandle::spawn(
         storage_root,
         TLATracer::new("IndexedDB", "formal-web:net", None),
+        file_system_copy,
     );
 
     let loop_result: Result<(), String> = loop {
@@ -161,14 +165,19 @@ pub fn run_net_process_with_server(
                             Request::IndexedDb(indexeddb_request) => {
                                 indexed_db.handle_request(indexeddb_request);
                             }
+                            Request::FileSystem(request) => {
+                                file_system.handle_request(request);
+                            }
                             Request::RegisterContentProcess { content_process } => {
                                 indexed_db.register_content_process(content_process);
+                                file_system.register_content_process(content_process);
                             }
                             Request::AuthorizeStorageKey {
                                 content_process,
                                 storage_key,
                             } => {
-                                indexed_db.authorize_storage_key(content_process, storage_key);
+                                indexed_db.authorize_storage_key(content_process, storage_key.clone());
+                                file_system.authorize_storage_key(content_process, storage_key);
                             }
                             Request::Shutdown => break Ok(()),
                         }
@@ -192,6 +201,7 @@ pub fn run_net_process_with_server(
         }
     };
     indexed_db.shutdown();
+    file_system.shutdown();
     loop_result
 }
 

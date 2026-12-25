@@ -3675,6 +3675,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "url",
  "url_session_sys",
  "uuid",
