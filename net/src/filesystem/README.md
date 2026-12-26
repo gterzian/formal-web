@@ -32,7 +32,9 @@ through the entry's exclusive lock and reply over the per-request synchronous
 IPC channel; `flush()` calls `sync_all()`.
 
 `get stream` reads at most one bounded chunk per content pull request, giving
-content backpressure and allowing queued steps to run between chunks.  File
+content backpressure and allowing queued steps to run between chunks.  A stream
+reading a file entry takes a shared lock on that entry and holds it until the
+stream closes, errors, is cancelled, or its environment is released.  File
 copies — both writing a referenced `File` into a writable stream and copying a
 referenced blob for Indexed Database storage — run off the queue in bounded
 chunks while holding shared locks on the source entries.  Indexed Database

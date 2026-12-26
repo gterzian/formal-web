@@ -179,7 +179,7 @@ NoAccess == [open |-> FALSE, env |-> NoSwap.env, entry |-> 0]
 \* the number of chunks already read.
 \* https://w3c.github.io/FileAPI/#blob-get-stream
 NoReader == [active |-> FALSE, env |-> NoSwap.env, entry |-> 0,
-             version |-> 0, position |-> 0]
+             version |-> 0, position |-> 0, held |-> FALSE, failed |-> FALSE]
 
 \* Script side of a FileSystemWritableFileStream.
 \*   https://fs.spec.whatwg.org/#api-filesystemwritablefilestream
@@ -869,12 +869,19 @@ GetFileSteps ==
 
 \* https://w3c.github.io/FileAPI/#blob-get-stream, step 3: net starts the parallel reading steps. Spec "in
 \* parallel" work is separate from the file system queue. The message shares the
-\* channel so that it arrives after the sender's earlier requests.
+\* channel so that it arrives after the sender's earlier requests. The read
+\* takes a shared lock on the file entry and keeps it until the stream ends.
 GetStreamSteps ==
+    LET canLock == CanTake(Head_.entry, "shared")
+    IN
     /\ reads' = [reads EXCEPT ![Head_.id] =
           [active |-> TRUE, env |-> Head_.env, entry |-> Head_.entry,
-           version |-> Head_.version, position |-> 0]]
-    /\ UNCHANGED << QueueUnchanged, locators, entries, writables, accessHandles,
+           version |-> Head_.version, position |-> 0,
+           held |-> canLock, failed |-> ~canLock]]
+    /\ entries' = IF canLock
+                 THEN [entries EXCEPT ![Head_.entry] = Take(@, "shared")]
+                 ELSE entries
+    /\ UNCHANGED << QueueUnchanged, locators, writables, accessHandles,
                     syncReply, taskQueues, history, copies >>
 
 \* https://w3c.github.io/FileAPI/#blob-get-stream, step 3.1: "While not all bytes" have been read. One step
@@ -884,9 +891,10 @@ ReadChunk(s) ==
     LET r == reads[s]
         entry == entries[r.entry]
         \* Step 3.1.1: "Let bytes be" a chunk, or failure. Failure here means that the
-        \* snapshot state no longer matches.
-        matches == entry.present /\ entry.version = r.version
+        \* lock could not be taken or the snapshot state no longer matches.
+        matches == ~r.failed /\ entry.present /\ entry.version = r.version
         more == matches /\ r.position < Len(entry.data)
+        release == r.held /\ ~more
         \* Step 3.1.2.1 errors the stream on failure. Step 3.1.2.3 enqueues the chunk.
         \* Discrepancy: the steps never close the stream. We close it after the last chunk.
         task == [Msg(IF ~matches THEN "stream_error"
@@ -899,9 +907,26 @@ ReadChunk(s) ==
     \* Step 3.1.2: "Queue a global task on the file reading task source".
     /\ QueueAGlobalTask(r.env, task)
     /\ reads' = [reads EXCEPT ![s].active = more,
-                                  ![s].position = IF more THEN @ + 1 ELSE @]
-    /\ UNCHANGED << locators, entries, writables, accessHandles, releasedEnvironments, scriptObjects,
+                                  ![s].position = IF more THEN @ + 1 ELSE @,
+                                  ![s].held = IF more THEN @ ELSE FALSE]
+    /\ entries' = IF release
+                 THEN [entries EXCEPT ![r.entry] = Release(@)]
+                 ELSE entries
+    /\ UNCHANGED << locators, writables, accessHandles, releasedEnvironments, scriptObjects,
                     syncReply, fileSystemQueue, syncCount, history, copies >>
+
+\* The content process cancels a running stream: it drops the reader and
+\* releases the shared lock the reader held on its file entry.
+CancelStream(env, s) ==
+    LET r == reads[s]
+    IN
+    /\ r.active /\ r.env = env
+    /\ reads' = [reads EXCEPT ![s].active = FALSE, ![s].held = FALSE]
+    /\ entries' = IF r.held
+                 THEN [entries EXCEPT ![r.entry] = Release(@)]
+                 ELSE entries
+    /\ UNCHANGED << locators, writables, accessHandles, releasedEnvironments, scriptObjects,
+                    syncReply, fileSystemQueue, taskQueues, syncCount, history, copies >>
 
 -----------------------------------------------------------------------\* The user agent's one file system queue. Steps from an environment that the
 \* net has released are discarded: running them could take a lock that
@@ -1048,6 +1073,8 @@ ReleaseEnvironment(env) ==
           + Cardinality({w \in WritableIds : writables[w].open /\ writables[w].env = env
                                            /\ writables[w].copyActive
                                            /\ writables[w].copyEntry = e})
+          + Cardinality({s \in StreamIds : reads[s].active /\ reads[s].held
+                                           /\ reads[s].env = env /\ reads[s].entry = e})
         Exclusive(e) ==
           \E a \in AccessIds : accessHandles[a].open /\ accessHandles[a].env = env
                                /\ accessHandles[a].entry = e
@@ -1068,7 +1095,8 @@ ReleaseEnvironment(env) ==
           IF accessHandles[a].env = env THEN [accessHandles[a] EXCEPT !.open = FALSE]
           ELSE accessHandles[a]]
     /\ reads' = [s \in StreamIds |->
-          IF reads[s].env = env THEN [reads[s] EXCEPT !.active = FALSE]
+          IF reads[s].env = env
+          THEN [reads[s] EXCEPT !.active = FALSE, !.held = FALSE]
           ELSE reads[s]]
     /\ UNCHANGED << locators, scriptObjects, syncReply, fileSystemQueue, taskQueues,
                     syncCount, history, copies >>
@@ -1155,6 +1183,7 @@ Next ==
     \/ ScriptStep
     \/ ProcessFileSystemQueue
     \/ \E s \in StreamIds : ReadChunk(s)
+    \/ \E env \in Environments, s \in StreamIds : CancelStream(env, s)
     \/ \E w \in WritableIds : WriteCopyChunkFor(w)
     \/ \E env \in Environments :
           \/ RunTask(env) \/ ResumeWorker(env)
@@ -1183,7 +1212,7 @@ TypeOK ==
     /\ \A e \in EntryIds :
           /\ entries[e].data \in Data
           /\ entries[e].lock \in {"open", "taken-shared", "taken-exclusive"}
-          /\ entries[e].count \in 0..(2 * MaxWritables)
+          /\ entries[e].count \in 0..(2 * MaxWritables + MaxStreams)
     /\ \A w \in WritableIds :
           /\ writables[w].data \in Data
           /\ writables[w].copyActive \in BOOLEAN
@@ -1200,6 +1229,8 @@ CopyHoldersOn(e) ==
     {w \in WritableIds : writables[w].open /\ writables[w].copyActive
                          /\ writables[w].copyEntry = e}
 AccessesOn(e) == {a \in AccessIds : accessHandles[a].open /\ accessHandles[a].entry = e}
+ReadsOn(e) ==
+    {s \in StreamIds : reads[s].active /\ reads[s].held /\ reads[s].entry = e}
 
 \* A lock state describes exactly who holds the entry, so an exclusive lock
 \* excludes every other holder. https://fs.spec.whatwg.org/#file-entry-lock
@@ -1207,13 +1238,16 @@ LocksMatchHolders ==
     \A e \in EntryIds :
         CASE entries[e].lock = "open" ->
                 SwapsOn(e) = {} /\ CopyHoldersOn(e) = {} /\ AccessesOn(e) = {}
+                /\ ReadsOn(e) = {}
           [] entries[e].lock = "taken-shared" ->
                 /\ AccessesOn(e) = {}
-                /\ SwapsOn(e) \cup CopyHoldersOn(e) # {}
+                /\ SwapsOn(e) \cup CopyHoldersOn(e) \cup ReadsOn(e) # {}
                 /\ entries[e].count = Cardinality(SwapsOn(e))
                                          + Cardinality(CopyHoldersOn(e))
+                                         + Cardinality(ReadsOn(e))
           [] OTHER ->
                 /\ SwapsOn(e) = {} /\ CopyHoldersOn(e) = {}
+                /\ ReadsOn(e) = {}
                 /\ Cardinality(AccessesOn(e)) = 1
 
 \* A locked entry stays in its directory.
@@ -1246,6 +1280,8 @@ CopiesAreExact == \A c \in copies : c[3] = history[c[1]][c[2]]
 NoHolderForReleasedEnvironment ==
     /\ \A w \in WritableIds : writables[w].open => writables[w].env \notin releasedEnvironments
     /\ \A a \in AccessIds : accessHandles[a].open => accessHandles[a].env \notin releasedEnvironments
+    /\ \A s \in StreamIds :
+          reads[s].active /\ reads[s].held => reads[s].env \notin releasedEnvironments
 
 \* Script cannot close or abort an errored stream, so its lock is free or the
 \* message that frees it is queued.

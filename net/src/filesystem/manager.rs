@@ -106,6 +106,7 @@ struct ReadState {
     reply: FileSystemReplyTarget,
     segments: Vec<StreamSegment>,
     segment_index: usize,
+    locked_entries: Vec<u64>,
     fatal: Option<FileSystemError>,
 }
 
@@ -874,7 +875,7 @@ fn write_blob_parts_in_chunks(
                         && tracer.is_enabled()
                     {
                         tracer.log_with_location(
-                            Some("FileSystem"),
+                            None,
                             "WriteCopyChunk",
                             vec![
                                 environment.clone(),
@@ -1006,13 +1007,8 @@ impl FileSystemManager {
             return;
         }
         let location = Location::caller();
-        self.tracer.log_with_location(
-            Some("FileSystem"),
-            event,
-            args,
-            location.file(),
-            location.line(),
-        );
+        self.tracer
+            .log_with_location(None, event, args, location.file(), location.line());
     }
 
     fn register_content_process(&mut self, content_process: Uuid) {
@@ -1442,8 +1438,17 @@ impl FileSystemManager {
                 self.file_entry_lock_release(state.entry);
             }
         }
-        self.streams
-            .retain(|_, state| !(state.content_process == content_process && state.env == env));
+        let stream_keys: Vec<_> = self
+            .streams
+            .iter()
+            .filter(|(_, state)| state.content_process == content_process && state.env == env)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stream_keys {
+            if let Some(mut state) = self.streams.remove(&key) {
+                self.release_read_locks(&mut state);
+            }
+        }
         self.iterators
             .retain(|_, state| !(state.content_process == content_process && state.env == env));
     }
@@ -1536,6 +1541,12 @@ impl FileSystemManager {
             {
                 log::error!("failed to remove file system swap file: {error}");
             }
+            self.file_entry_lock_release(entry);
+        }
+    }
+
+    fn release_read_locks(&mut self, state: &mut ReadState) {
+        for entry in state.locked_entries.drain(..) {
             self.file_entry_lock_release(entry);
         }
     }
@@ -1869,6 +1880,10 @@ impl FileSystemManager {
         }
         let mut sorted_entries: Vec<u64> = entry_ids.into_iter().collect();
         sorted_entries.sort_unstable();
+        // Step 3.2.3.7.1: Let dataBytes be the result of performing the read operation on data. If this throws an exception, reject p with that exception and abort these steps.
+        // Note: The file reference bytes stay in net; the read runs in
+        // bounded chunks off the file system queue while this holds a shared
+        // lock on each source entry until the copy finishes.
         let mut locked = Vec::new();
         for entry_id in &sorted_entries {
             if !self.file_entry_lock_take(*entry_id, false) {
@@ -2024,8 +2039,13 @@ impl FileSystemManager {
                         .values()
                         .filter(|job| job.entries.contains(&entry_id))
                         .count();
+                let reads = self
+                    .streams
+                    .values()
+                    .filter(|state| state.locked_entries.contains(&entry_id))
+                    .count();
                 assert!(
-                    open_writables == 0 && open_accesses == 0 && copies == 0,
+                    open_writables == 0 && open_accesses == 0 && copies == 0 && reads == 0,
                     "LocksMatchHolders: absent entry {entry_id} has holders"
                 );
                 continue;
@@ -2050,19 +2070,24 @@ impl FileSystemManager {
                     .values()
                     .filter(|job| job.entries.contains(&entry_id))
                     .count()) as u32;
+            let reads = self
+                .streams
+                .values()
+                .filter(|state| state.locked_entries.contains(&entry_id))
+                .count() as u32;
             match entry.lock {
                 LOCK_OPEN => assert!(
-                    open_writables == 0 && open_accesses == 0 && copies == 0,
+                    open_writables == 0 && open_accesses == 0 && copies == 0 && reads == 0,
                     "LocksMatchHolders: open entry {entry_id} has holders"
                 ),
                 LOCK_SHARED => assert!(
                     open_accesses == 0
-                        && open_writables + copies == entry.shared_count
+                        && open_writables + copies + reads == entry.shared_count
                         && entry.shared_count > 0,
                     "LocksMatchHolders: shared lock count does not match holders on entry {entry_id}"
                 ),
                 LOCK_EXCLUSIVE => assert!(
-                    open_writables == 0 && copies == 0 && open_accesses == 1,
+                    open_writables == 0 && copies == 0 && reads == 0 && open_accesses == 1,
                     "LocksMatchHolders: exclusive lock does not match its holder on entry {entry_id}"
                 ),
                 other => panic!("TypeOK: invalid lock state {other} on entry {entry_id}"),
@@ -2450,10 +2475,10 @@ impl FileSystemManager {
     }
 
     /// <https://w3c.github.io/FileAPI/#blob-get-stream>
-    // Note: The content process creates the ReadableStream (steps 1, 2, 4) and
-    // delivers the file reading tasks by running them (step 3.1.2); this runs
-    // step 3's in-parallel reading from the blob on the file system queue, one
-    // bounded chunk per pull request.
+    // Note: Steps 1, 2 and 4, and the start of step 3, run in content
+    // (content/src/fileapi/blob.rs::get_stream and start_get_stream). This
+    // runs step 3.1's reading loop on the file system queue through
+    // pull_stream, one bounded chunk per pull request.
     fn get_stream(
         &mut self,
         reply: FileSystemReplyTarget,
@@ -2466,12 +2491,13 @@ impl FileSystemManager {
         self.trace_event("GetStreamSteps", vec![env.to_string()]);
         // Step 3: Run the following steps in parallel:
         // Step 3.1: While not all bytes of blob have been read:
-        // Step 3.1.1: Let bytes be the byte sequence that results from reading a chunk from blob, or
-        // failure if a chunk cannot be read.
-        // Step 3.1.2: Queue a global task on the file reading task source given blob’s
-        // relevant global object to perform the following steps:
+        // Note: The loop advances one chunk per pull request in pull_stream.
+        // Note: A file reference part takes and holds a shared lock on its
+        // file entry until the stream ends, errors, is cancelled, or its
+        // environment is released.
         let mut fatal = None;
         let mut segments = Vec::new();
+        let mut locked_entries = Vec::new();
         if !self.storage_key_is_authorized(content_process, storage_key) {
             fatal = Some(FileSystemError::new(
                 "SecurityError",
@@ -2493,6 +2519,7 @@ impl FileSystemManager {
                         offset,
                         length,
                     } => {
+                        let mut can_lock = false;
                         if let Some(entry) = self.entries.get(&reference.entry) {
                             if entry.storage_key != storage_key
                                 || !self
@@ -2511,6 +2538,18 @@ impl FileSystemManager {
                                 ));
                                 break;
                             }
+                            can_lock = entry.present && entry.kind == FileSystemHandleKind::File;
+                        }
+                        if can_lock && !locked_entries.contains(&reference.entry) {
+                            if self.file_entry_lock_take(reference.entry, false) {
+                                locked_entries.push(reference.entry);
+                            } else {
+                                fatal = Some(FileSystemError::new(
+                                    "NotReadableError",
+                                    "the file is locked",
+                                ));
+                                break;
+                            }
                         }
                         segments.push(StreamSegment::File {
                             entry: reference.entry,
@@ -2522,6 +2561,11 @@ impl FileSystemManager {
                 }
             }
         }
+        if fatal.is_some() {
+            for entry in locked_entries.drain(..) {
+                self.file_entry_lock_release(entry);
+            }
+        }
         self.streams.insert(
             (content_process, env, stream_id),
             ReadState {
@@ -2531,13 +2575,10 @@ impl FileSystemManager {
                 reply,
                 segments,
                 segment_index: 0,
+                locked_entries,
                 fatal,
             },
         );
-    }
-
-    fn trace_read_chunk(&mut self, env: EventLoopId, stream_id: u64) {
-        self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
     }
 
     fn pull_stream(
@@ -2555,8 +2596,24 @@ impl FileSystemManager {
             self.streams.insert(key, state);
             return;
         }
+        let retained = self.pull_stream_body(&key, &mut state, storage_key, env, stream_id);
+        if !retained {
+            self.release_read_locks(&mut state);
+        }
+    }
+
+    fn pull_stream_body(
+        &mut self,
+        key: &(Uuid, EventLoopId, u64),
+        state: &mut ReadState,
+        storage_key: &str,
+        env: EventLoopId,
+        stream_id: u64,
+    ) -> bool {
+        // Step 3.1.1: Let bytes be the byte sequence that results from reading a chunk from blob, or failure if a chunk cannot be read.
+        // Step 3.1.2: Queue a global task on the file reading task source given blob’s relevant global object to perform the following steps:
         if let Some(error) = state.fatal.take() {
-            self.trace_read_chunk(env, stream_id);
+            self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
             self.send_task(
                 &state.reply,
                 FileSystemTask::StreamChunk {
@@ -2565,11 +2622,11 @@ impl FileSystemManager {
                     done: true,
                 },
             );
-            return;
+            return false;
         }
         loop {
             if state.segment_index >= state.segments.len() {
-                self.trace_read_chunk(env, stream_id);
+                self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
                 self.send_task(
                     &state.reply,
                     FileSystemTask::StreamChunk {
@@ -2578,7 +2635,7 @@ impl FileSystemManager {
                         done: true,
                     },
                 );
-                return;
+                return false;
             }
             let segment_index = state.segment_index;
             match &mut state.segments[segment_index] {
@@ -2590,7 +2647,7 @@ impl FileSystemManager {
                     let end = (*position + STREAM_CHUNK_SIZE).min(data.len());
                     let chunk = data[*position..end].to_vec();
                     *position = end;
-                    self.trace_read_chunk(env, stream_id);
+                    self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
                     if send_stream_task(
                         &state.reply,
                         FileSystemTask::StreamChunk {
@@ -2599,9 +2656,10 @@ impl FileSystemManager {
                             done: false,
                         },
                     ) {
-                        self.streams.insert(key, state);
+                        self.streams.insert(*key, state.clone());
+                        return true;
                     }
-                    return;
+                    return false;
                 }
                 StreamSegment::File {
                     entry,
@@ -2627,7 +2685,7 @@ impl FileSystemManager {
                         None => true,
                     };
                     if invalid {
-                        self.trace_read_chunk(env, stream_id);
+                        self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
                         self.send_task(
                             &state.reply,
                             FileSystemTask::StreamChunk {
@@ -2639,14 +2697,17 @@ impl FileSystemManager {
                                 done: true,
                             },
                         );
-                        return;
+                        return false;
                     }
                     let entry = self.entries.get(&entry_id).cloned().expect("checked entry");
                     let path = self.entry_data_path(&entry);
                     let mut file = match fs::File::open(&path) {
                         Ok(file) => file,
                         Err(error) => {
-                            self.trace_read_chunk(env, stream_id);
+                            self.trace_event(
+                                "ReadChunk",
+                                vec![env.to_string(), stream_id.to_string()],
+                            );
                             self.send_task(
                                 &state.reply,
                                 FileSystemTask::StreamChunk {
@@ -2658,13 +2719,16 @@ impl FileSystemManager {
                                     done: true,
                                 },
                             );
-                            return;
+                            return false;
                         }
                     };
                     let file_length = match file.metadata() {
                         Ok(metadata) => metadata.len(),
                         Err(error) => {
-                            self.trace_read_chunk(env, stream_id);
+                            self.trace_event(
+                                "ReadChunk",
+                                vec![env.to_string(), stream_id.to_string()],
+                            );
                             self.send_task(
                                 &state.reply,
                                 FileSystemTask::StreamChunk {
@@ -2676,7 +2740,7 @@ impl FileSystemManager {
                                     done: true,
                                 },
                             );
-                            return;
+                            return false;
                         }
                     };
                     if read_start >= file_length {
@@ -2690,7 +2754,7 @@ impl FileSystemManager {
                     let available = file_length - read_start;
                     let take = remaining.min(available).min(STREAM_CHUNK_SIZE as u64) as usize;
                     if let Err(error) = file.seek(SeekFrom::Start(read_start)) {
-                        self.trace_read_chunk(env, stream_id);
+                        self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
                         self.send_task(
                             &state.reply,
                             FileSystemTask::StreamChunk {
@@ -2702,11 +2766,11 @@ impl FileSystemManager {
                                 done: true,
                             },
                         );
-                        return;
+                        return false;
                     }
                     let mut chunk = vec![0u8; take];
                     if let Err(error) = file.read_exact(&mut chunk) {
-                        self.trace_read_chunk(env, stream_id);
+                        self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
                         self.send_task(
                             &state.reply,
                             FileSystemTask::StreamChunk {
@@ -2718,7 +2782,7 @@ impl FileSystemManager {
                                 done: true,
                             },
                         );
-                        return;
+                        return false;
                     }
                     if let StreamSegment::File { offset, length, .. } =
                         &mut state.segments[segment_index]
@@ -2726,7 +2790,7 @@ impl FileSystemManager {
                         *offset = offset.saturating_add(take as u64);
                         *length = length.saturating_sub(take as u64);
                     }
-                    self.trace_read_chunk(env, stream_id);
+                    self.trace_event("ReadChunk", vec![env.to_string(), stream_id.to_string()]);
                     if send_stream_task(
                         &state.reply,
                         FileSystemTask::StreamChunk {
@@ -2735,9 +2799,10 @@ impl FileSystemManager {
                             done: false,
                         },
                     ) {
-                        self.streams.insert(key, state);
+                        self.streams.insert(*key, state.clone());
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             }
         }
@@ -2751,12 +2816,16 @@ impl FileSystemManager {
         stream_id: u64,
     ) {
         let key = (content_process, env, stream_id);
-        if self
+        let cancellable = self
             .streams
             .get(&key)
-            .is_some_and(|state| state.storage_key == storage_key)
-        {
-            self.streams.remove(&key);
+            .is_some_and(|state| state.storage_key == storage_key);
+        if !cancellable {
+            return;
+        }
+        if let Some(mut state) = self.streams.remove(&key) {
+            self.trace_event("CancelStream", vec![env.to_string(), stream_id.to_string()]);
+            self.release_read_locks(&mut state);
         }
     }
 
@@ -2934,7 +3003,17 @@ impl FileSystemManager {
             ));
         }
         // Step 5.2: Let entry be the result of locating an entry given locator.
+        // Step 5.3: If options["create"] is true:
+        // Step 5.3.1: Let accessResult be the result of running entry’s request access given "readwrite".
+        // Step 5.4: Otherwise:
+        // Step 5.4.1: Let accessResult be the result of running entry’s query access given "read".
+        // Note: A bucket file system grants query access and request access.
         let parent = self.read_locator_checked(content_process, storage_key, locator)?;
+        // Step 5.5: Queue a storage task with global to run these steps:
+        // Note: The storage task runs in content after net returns; these steps
+        // run on the file system queue here.
+        // Step 5.5.1: If accessResult’s permission state is not "granted", reject result with a DOMException of accessResult’s error name and abort these steps.
+        // Step 5.5.2: If entry is null, reject result with a "NotFoundError" DOMException and abort these steps.
         let parent_entry =
             self.entries.get(&parent).cloned().ok_or_else(|| {
                 FileSystemError::new("NotFoundError", "the directory does not exist")
@@ -2986,6 +3065,7 @@ impl FileSystemManager {
         // Step 5.5.8: Set child’s binary data to an empty byte sequence.
         // Step 5.5.9: Set child’s modification timestamp to the current time.
         // Step 5.5.10: Append child to entry’s children.
+        // Step 5.5.11: If creating child in the underlying file system throws an exception, reject result with that exception and abort these steps.
         let created_entry = self.create_entry(
             storage_key,
             parent,
@@ -3026,7 +3106,17 @@ impl FileSystemManager {
             ));
         }
         // Step 5.2: Let entry be the result of locating an entry given locator.
+        // Step 5.3: If options["create"] is true:
+        // Step 5.3.1: Let accessResult be the result of running entry’s request access given "readwrite".
+        // Step 5.4: Otherwise:
+        // Step 5.4.1: Let accessResult be the result of running entry’s query access given "read".
+        // Note: A bucket file system grants query access and request access.
         let parent = self.read_locator_checked(content_process, storage_key, locator)?;
+        // Step 5.5: Queue a storage task with global to run these steps:
+        // Note: The storage task runs in content after net returns; these steps
+        // run on the file system queue here.
+        // Step 5.5.1: If accessResult’s permission state is not "granted", reject result with a DOMException of accessResult’s error name and abort these steps.
+        // Step 5.5.2: If entry is null, reject result with a "NotFoundError" DOMException and abort these steps.
         let parent_entry =
             self.entries.get(&parent).cloned().ok_or_else(|| {
                 FileSystemError::new("NotFoundError", "the directory does not exist")
@@ -3076,6 +3166,7 @@ impl FileSystemManager {
         // Step 5.5.7: Set child’s name to name.
         // Step 5.5.8: Set child’s children to an empty set.
         // Step 5.5.9: Append child to entry’s children.
+        // Step 5.5.10: If creating child in the underlying file system throws an exception, reject result with that exception and abort these steps.
         let created_entry = self.create_entry(
             storage_key,
             parent,
@@ -3116,7 +3207,14 @@ impl FileSystemManager {
             ));
         }
         // Step 4.2: Let entry be the result of locating an entry given locator.
+        // Step 4.3: Let accessResult be the result of running entry’s request access given "readwrite".
+        // Note: A bucket file system grants request access.
         let parent = self.read_locator_checked(content_process, storage_key, locator)?;
+        // Step 4.4: Queue a storage task with global to run these steps:
+        // Note: The storage task runs in content after net returns; these steps
+        // run on the file system queue here.
+        // Step 4.4.1: If accessResult’s permission state is not "granted", reject result with a DOMException of accessResult’s error name and abort these steps.
+        // Step 4.4.2: If entry is null, reject result with a "NotFoundError" DOMException and abort these steps.
         let parent_entry =
             self.entries.get(&parent).cloned().ok_or_else(|| {
                 FileSystemError::new("NotFoundError", "the directory does not exist")
@@ -3166,10 +3264,12 @@ impl FileSystemManager {
         // Step 4.4.4.1.2: Remove child from entry’s children.
         // Step 4.4.4.1.3: If removing child in the underlying file system throws an
         // exception, reject result with that exception and abort these steps.
-        self.remove_entry_tree(child)
+        self.remove_entry_tree(child)?;
+        // Step 4.4.4.1.4: Resolve result with undefined.
+        Ok(())
     }
 
-    /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-resolve>
+    /// <https://fs.spec.whatwg.org/#locator-resolve>
     fn resolve_entry(
         &mut self,
         content_process: Uuid,
@@ -3177,6 +3277,11 @@ impl FileSystemManager {
         root: &SignedLocator,
         child: &SignedLocator,
     ) -> Result<Option<Vec<String>>, FileSystemError> {
+        // Step 2: Enqueue the following steps to the file system queue:
+        // Note: Step 1 creates the promise and step 3 returns it in content
+        // (content/src/filesystem/handle.rs::resolve); the queued steps run here.
+        // Note: Locator signature checks return SecurityError before step 2.1;
+        // the standard assumes handles carry valid locators.
         self.verify_locator_checked(content_process, storage_key, root)?;
         if !self.verify_locator(child) {
             return Err(FileSystemError::new(
@@ -3184,17 +3289,24 @@ impl FileSystemManager {
                 "the locator signature is not valid",
             ));
         }
+        // Step 2.1: If child’s locator’s root is not root’s locator’s root, resolve result with null, and abort these steps.
         if child.locator.root != root.locator.root {
             return Ok(None);
         }
+        // Step 2.2: Let childPath be child’s locator’s path.
         let child_path = &child.locator.path;
+        // Step 2.3: Let rootPath be root’s locator’s path.
         let root_path = &root.locator.path;
+        // Step 2.4: If childPath is the same path as rootPath, resolve result with « », and abort these steps.
         if child_path == root_path {
             return Ok(Some(Vec::new()));
         }
+        // Step 2.5: If rootPath’s size is greater than childPath’s size, resolve result with null, and abort these steps.
         if root_path.len() > child_path.len() {
             return Ok(None);
         }
+        // Step 2.6: For each index of rootPath’s indices:
+        // Step 2.6.1: If rootPath.[[index]] is not childPath.[[index]], then resolve result with null, and abort these steps.
         if root_path
             .iter()
             .zip(child_path.iter())
@@ -3202,7 +3314,13 @@ impl FileSystemManager {
         {
             return Ok(None);
         }
-        Ok(Some(child_path[root_path.len()..].to_vec()))
+        // Step 2.7: Let relativePath be « ».
+        // Step 2.8: For each index of the range from rootPath’s size to rootPath’s size, exclusive, append childPath.[[index]] to relativePath.
+        // Note: The upper bound of the spec's range is childPath's size, which
+        // the remaining child path segments are.
+        let relative_path = child_path[root_path.len()..].to_vec();
+        // Step 2.9: Resolve result with relativePath.
+        Ok(Some(relative_path))
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemhandle-issameentry>
@@ -3245,6 +3363,11 @@ impl FileSystemManager {
         // steps 2.1, 2.2, and the storage-task steps 2.3.2-2.3.8.
         // Step 2.1: Let directory be the result of locating an entry
         // given handle’s locator.
+        // Step 2.2: Let accessResult be the result of running directory’s query access given "read".
+        // Note: A bucket file system grants query access.
+        // Step 2.3: Queue a storage task with handle’s relevant global object to run these steps:
+        // Step 2.3.1: If accessResult’s permission state is not "granted", reject promise with a DOMException of accessResult’s error name and abort these steps.:
+        // Step 2.3.2: If directory is null, reject result with a "NotFoundError" DOMException and abort these steps.
         let key = (content_process, env, iterator_id);
         if !self.iterators.contains_key(&key) {
             let directory = self.read_locator_checked(content_process, storage_key, locator)?;
@@ -3360,11 +3483,16 @@ impl FileSystemManager {
     ) -> Result<FileSystemTaskValue, FileSystemError> {
         // Step 4.1: Let entry be the result of locating an entry given locator.
         let entry_id = self.read_locator_checked(content_process, storage_key, locator)?;
+        // Step 4.2: Let accessResult be the result of running entry’s query access given "read".
+        // Note: A bucket file system grants query access.
         let entry = self
             .entries
             .get(&entry_id)
             .cloned()
             .ok_or_else(|| FileSystemError::new("NotFoundError", "the file does not exist"))?;
+        // Step 4.3: Queue a storage task with global to run these steps:
+        // Step 4.3.1: If accessResult’s permission state is not "granted", reject result with a DOMException of accessResult’s error name and abort these steps.
+        // Step 4.3.2: If entry is null, reject result with a "NotFoundError" DOMException and abort these steps.
         // Step 4.3.3: Assert: entry is a file entry.
         if entry.kind != FileSystemHandleKind::File {
             return Err(FileSystemError::new("TypeMismatchError", "not a file"));
@@ -3372,19 +3500,31 @@ impl FileSystemManager {
         let disk = self.entry_data_path(&entry);
         let metadata = fs::metadata(&disk)
             .map_err(|error| FileSystemError::new("NotFoundError", &error.to_string()))?;
+        // Step 4.3.4: Let f be a new File.
+        // Note: The File is created in content (tasks.rs::handle_settle) from
+        // the fields below.
+        // Step 4.3.5: Set f’s snapshot state to the current state of entry.
+        let reference = self.sign_reference(&entry, entry.version);
+        // Step 4.3.6: Set f’s underlying byte sequence to entry’s binary data.
+        let size = metadata.len();
+        // Step 4.3.7: Set f’s name to entry’s name.
+        let name = entry.name;
+        // Step 4.3.8: Set f’s lastModified to entry’s modification timestamp.
+        let last_modified = entry.last_modified_ms;
         // Step 4.3.9: Set f’s type to an implementation-defined value, based on
         // for example entry’s name or its file extension.
-        let media_type = mime_guess::from_path(&entry.name)
+        let media_type = mime_guess::from_path(&name)
             .first_or_octet_stream()
             .essence_str()
             .to_owned();
-        // Step 4.3.5: Set f’s snapshot state to the current state of entry.
-        let reference = self.sign_reference(&entry, entry.version);
+        // Step 4.3.10: Resolve result with f.
+        // Note: The storage task resolves the promise in
+        // content/src/filesystem/tasks.rs::handle_settle.
         Ok(FileSystemTaskValue::File {
             reference,
-            name: entry.name,
-            last_modified: entry.last_modified_ms,
-            size: metadata.len(),
+            name,
+            last_modified,
+            size,
             media_type,
         })
     }
@@ -3405,6 +3545,10 @@ impl FileSystemManager {
     ) -> Result<u64, FileSystemError> {
         // Step 5.1: Let entry be the result of locating an entry given locator.
         let entry_id = self.read_locator_checked(content_process, storage_key, locator)?;
+        // Step 5.2: Let accessResult be the result of running entry’s request access given "readwrite".
+        // Note: A bucket file system grants request access.
+        // Step 5.3: If accessResult’s permission state is not "granted", queue a storage task with global to reject result with a DOMException of accessResult’s error name and abort these steps.
+        // Step 5.4: If entry is null, queue a storage task with global to reject result with a "NotFoundError" DOMException and abort these steps.
         let entry = self
             .entries
             .get(&entry_id)
@@ -3417,6 +3561,7 @@ impl FileSystemManager {
         // Step 5.6: Let lockResult be the result of taking a lock
         // with "shared" on entry.
         if !self.file_entry_lock_take(entry_id, false) {
+            // Step 5.7: Queue a storage task with global to run these steps:
             // Step 5.7.1: If lockResult is "failure", reject result with a
             // "NoModificationAllowedError" DOMException and abort these steps.
             return Err(FileSystemError::new(
@@ -3432,8 +3577,11 @@ impl FileSystemManager {
             return Err(FileSystemError::new("UnknownError", &error.to_string()));
         }
         let swap_path = swap_directory.join(format!("swap-{}.bin", Uuid::new_v4()));
-        // Step 5.7.3: If options["keepExistingData"]
-        // is true:
+        // Step 5.7.2: Let stream be the result of creating a new FileSystemWritableFileStream for entry in realm.
+        // Note: The FileSystemWritableFileStream object is created in content
+        // (content/src/filesystem/tasks.rs::handle_settle via
+        // create_from_stream_id).
+        // Step 5.7.3: If options["keepExistingData"] is true:
         // Step 5.7.3.1: Set stream’s [[buffer]] to a copy of entry’s
         // binary data.
         let copy_result = if keep_existing_data {
@@ -3457,6 +3605,9 @@ impl FileSystemManager {
                 open: true,
             },
         );
+        // Step 5.7.4: Resolve result with stream.
+        // Note: The storage task resolves the promise in
+        // content/src/filesystem/tasks.rs::handle_settle.
         Ok(stream_id)
     }
 
@@ -3506,6 +3657,13 @@ impl FileSystemManager {
             Ok(state) => state,
             Err(error) => return WriteChunkOutcome::Settled(Err(error)),
         };
+        // Step 3.1: Let accessResult be the result of running stream’s [[file]]’s query access given "readwrite".
+        // Note: A bucket file system grants query access.
+        // Step 3.2: Queue a storage task with stream’s relevant global object to run these steps:
+        // Note: The request that reaches this method is that queued step; the
+        // following substeps run here.
+        // Step 3.2.1: If accessResult’s permission state is not "granted", reject p with a DOMException of accessResult’s error name and abort these steps.
+        // Step 3.2.2: Let command be input["type"] if input is a dictionary; otherwise "write".
         if let FileSystemWriteChunk::Write {
             data: FileSystemWriteData::Blob(blob),
             position,
@@ -3515,6 +3673,11 @@ impl FileSystemManager {
                 .iter()
                 .any(|part| matches!(part, SerializedBlobPart::File { .. }))
         {
+            // Step 3.2.3: If command is "write":
+            // Step 3.2.3.1: If input is undefined or input is a dictionary and input["data"] does not exist, reject p with a TypeError and abort these steps.
+            // Note: write_a_chunk step 1 conversion rejects missing data before
+            // sending the request; a file reference Blob is read by
+            // start_write_blob_copy (step 3.2.3.7.1).
             return self.start_write_blob_copy(
                 content_process,
                 env,
@@ -3530,15 +3693,29 @@ impl FileSystemManager {
         let result = (|| -> Result<(), FileSystemError> {
             match chunk {
                 FileSystemWriteChunk::Write { data, position } => {
+                    // Step 3.2.3: If command is "write":
+                    // Step 3.2.3.1: If input is undefined or input is a dictionary and input["data"] does not exist, reject p with a TypeError and abort these steps.
+                    // Note: Conversion in write_a_chunk (step 1) rejects a
+                    // missing data member before the request is sent.
                     // Step 3.2.3.2: Let data be input["data"] if input is a dictionary; otherwise input.
                     // Step 3.2.3.3: Let writePosition be stream’s [[seekOffset]].
                     // Step 3.2.3.4: If input is a dictionary and input["position"]
                     // exists, set writePosition to
                     // input["position"].
                     let data_bytes = match data {
-                        FileSystemWriteData::Bytes(bytes) => bytes,
-                        FileSystemWriteData::Text(text) => text.into_bytes(),
+                        FileSystemWriteData::Bytes(bytes) => {
+                            // Step 3.2.3.6: If data is a BufferSource, let dataBytes be a copy of data.
+                            bytes
+                        }
+                        FileSystemWriteData::Text(text) => {
+                            // Step 3.2.3.8: Otherwise:
+                            // Step 3.2.3.8.1: Assert: data is a USVString.
+                            // Step 3.2.3.8.2: Let dataBytes be the result of UTF-8 encoding data.
+                            text.into_bytes()
+                        }
                         FileSystemWriteData::Blob(blob) => {
+                            // Step 3.2.3.7: Otherwise, if data is a Blob:
+                            // Step 3.2.3.7.1: Let dataBytes be the result of performing the read operation on data. If this throws an exception, reject p with that exception and abort these steps.
                             self.blob_bytes(content_process, storage_key, &blob)?
                         }
                     };
@@ -3576,6 +3753,7 @@ impl FileSystemManager {
                     // bytes of stream’s[[buffer]].
                     // Step 3.2.3.11: Let tail be an empty byte sequence.
                     // Step 3.2.3.12: If writePosition + data’s length is smaller than oldSize:
+                    // Step 3.2.3.12.1: Let tail be a byte sequence containing the last oldSize - (writePosition + data’s length) bytes of stream’s [[buffer]].
                     // Step 3.2.3.13: Set stream’s [[buffer]] to the concatenation of
                     // head, data and tail.
                     // Note: Writing at writePosition in place yields the same head,
@@ -3590,6 +3768,7 @@ impl FileSystemManager {
                     file.set_len(old_size.max(end)).map_err(|error| {
                         FileSystemError::new("UnknownError", &error.to_string())
                     })?;
+                    // Step 3.2.3.14: If the operations modifying stream’s [[buffer]] in the previous steps failed due to exceeding the storage quota, reject p with a QuotaExceededError and abort these steps, leaving stream’s [[buffer]] unmodified.
                     // Step 3.2.3.15: Set stream’s [[seekOffset]] to writePosition + data’s
                     // length.
                     if let Some(state_mut) = self.writables.get_mut(&stream_id) {
@@ -3599,6 +3778,11 @@ impl FileSystemManager {
                     Ok(())
                 }
                 FileSystemWriteChunk::Seek { position } => {
+                    // Step 3.2.4: Otherwise, if command is "seek":
+                    // Step 3.2.4.1: Assert: chunk is a dictionary.
+                    // Note: write_a_chunk (step 1) rejects a missing position
+                    // before the request is sent.
+                    // Step 3.2.4.2: If chunk["position"] does not exist, reject p with a TypeError and abort these steps.
                     // Step 3.2.4.3: Set stream’s [[seekOffset]] to
                     // chunk["position"].
                     if let Some(state_mut) = self.writables.get_mut(&stream_id) {
@@ -3608,8 +3792,12 @@ impl FileSystemManager {
                     Ok(())
                 }
                 FileSystemWriteChunk::Truncate { size } => {
+                    // Step 3.2.5: Otherwise, if command is "truncate":
+                    // Step 3.2.5.1: Assert: chunk is a dictionary.
                     // Step 3.2.5.2: If chunk["size"] does not exist,
                     // reject p with a TypeError and abort these steps.
+                    // Note: write_a_chunk (step 1) rejects a missing size before
+                    // the request is sent.
                     // Step 3.2.5.3: Let newSize be chunk["size"].
                     if size > MAX_FILE_SIZE {
                         return Err(FileSystemError::new(
@@ -3626,8 +3814,14 @@ impl FileSystemManager {
                         .map_err(|error| {
                             FileSystemError::new("UnknownError", &error.to_string())
                         })?;
+                    // Step 3.2.5.4: Let oldSize be stream’s [[buffer]]’s length.
                     // Step 3.2.5.5: If newSize is larger than oldSize:
+                    // Step 3.2.5.5.1: Set stream’s [[buffer]] to a byte sequence formed by concating stream’s [[buffer]] with a byte sequence containing newSize-oldSize 0x00 bytes.
+                    // Step 3.2.5.5.2: If the operation in the previous step failed due to exceeding the storage quota, reject p with a QuotaExceededError and abort these steps, leaving stream’s [[buffer]] unmodified.
                     // Step 3.2.5.6: Otherwise, if newSize is smaller than oldSize:
+                    // Step 3.2.5.6.1: Set stream’s [[buffer]] to a byte sequence containing the first newSize bytes in stream’s [[buffer]].
+                    // Note: set_len in place yields both the zero-padded larger
+                    // buffer and the truncated shorter buffer.
                     file.set_len(size).map_err(|error| {
                         FileSystemError::new("UnknownError", &error.to_string())
                     })?;
@@ -3646,6 +3840,7 @@ impl FileSystemManager {
         WriteChunkOutcome::Settled(result)
     }
 
+    /// Reads a Blob's file-reference parts for <https://fs.spec.whatwg.org/#write-a-chunk> step 3.2.3.7.1 off the file system queue while holding shared locks on the source entries.
     #[allow(clippy::too_many_arguments)]
     fn start_write_blob_copy(
         &mut self,
@@ -3914,6 +4109,11 @@ impl FileSystemManager {
         );
         let old_version = entry.version;
         let disk_path = self.entry_data_path(&entry);
+        // Step 4.2.1: Let accessResult be the result of running file’s query access given "readwrite".
+        // Note: A bucket file system grants query access.
+        // Step 4.2.2: Queue a storage task with file’s relevant global object to run these steps:
+        // Step 4.2.2.1: If accessResult’s permission state is not "granted", reject closeResult with a DOMException of accessResult’s error name and abort these steps.
+        // Step 4.2.2.2: Run implementation-defined malware scans and safe browsing checks. If these checks fail, reject closeResult with an "AbortError" DOMException and abort these steps.
         // Step 4.2.2.3: Set stream’s [[file]]’s
         // binary data to stream’s [[buffer]].
         let result = (|| -> Result<(), FileSystemError> {
@@ -3943,9 +4143,13 @@ impl FileSystemManager {
             self.save_table(storage_key);
             self.touch(state.entry);
         }
+        // Step 4.2.2.4: Enqueue the following steps to the file system queue:
         // Step 4.2.2.4.1: Release the lock on
         // stream’s [[file]].
         self.drop_writable(stream_id);
+        // Step 4.2.2.4.2: Queue a storage task with file’s relevant global object to resolve closeResult with undefined.
+        // Note: The storage task resolves or rejects closeResult in
+        // content/src/filesystem/tasks.rs::handle_settle.
         result
     }
 
@@ -3979,6 +4183,13 @@ impl FileSystemManager {
     ) -> Result<u64, FileSystemError> {
         // Step 6.1: Let entry be the result of locating an entry given locator.
         let entry_id = self.read_locator_checked(content_process, storage_key, locator)?;
+        // Step 6.2: Let accessResult be the result of running entry’s request access given "readwrite".
+        // Note: A bucket file system grants request access.
+        // Step 6.3: If accessResult’s permission state is not "granted", queue a storage task with global to reject result with a DOMException of accessResult’s error name and abort these steps.
+        // Step 6.4: If isInABucketFileSystem is false, queue a storage task with global to reject result with an "InvalidStateError" DOMException and abort these steps.
+        // Note: Every file system here is a bucket file system, so
+        // isInABucketFileSystem is true (step 5).
+        // Step 6.5: If entry is null, queue a storage task with global to reject result with a "NotFoundError" DOMException and abort these steps.
         let entry = self
             .entries
             .get(&entry_id)
@@ -3991,6 +4202,7 @@ impl FileSystemManager {
         // Step 6.7: Let lockResult be the result of taking a lock
         // with "exclusive" on entry.
         if !self.file_entry_lock_take(entry_id, true) {
+            // Step 6.8: Queue a storage task with global to run these steps:
             // Step 6.8.1: If lockResult is "failure", reject result with a
             // "NoModificationAllowedError" DOMException and abort these steps.
             return Err(FileSystemError::new(
@@ -4011,6 +4223,10 @@ impl FileSystemManager {
                 open: true,
             },
         );
+        // Step 6.8.2: Let handle be the result of creating a new FileSystemSyncAccessHandle for entry in realm.
+        // Step 6.8.3: Resolve result with handle.
+        // Note: The handle object and promise resolution happen in
+        // content/src/filesystem/tasks.rs::handle_settle.
         Ok(access_id)
     }
 
@@ -4065,6 +4281,8 @@ impl FileSystemManager {
         // options["at"] exists; otherwise
         // this’s file position cursor.
         let read_start = at.unwrap_or(state.cursor);
+        // Step 6: If the underlying file system does not support reading from a file offset of readStart, throw a TypeError.
+        // Note: The host file system supports reading from any offset.
         // Step 7: If readStart is larger than fileSize:
         if read_start > file_size {
             // Step 7.1: Set this’s file position cursor to fileSize.
@@ -4100,10 +4318,19 @@ impl FileSystemManager {
             .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
         // Step 11: Let result be bytes’s length.
         // Step 12: If the operations reading from fileContents in the previous steps failed:
+        // Step 12.1: If there were partial reads and the number of bytes that were read into bytes is known, set result to the number of read bytes.
+        // Step 12.2: Otherwise set result to 0.
+        // Note: A host read error rejects the synchronous read with
+        // NotReadableError instead of returning a partial result.
+        // Step 13: Let arrayBuffer be buffer’s underlying buffer.
+        // Step 14: Write bytes into arrayBuffer.
+        // Note: Steps 13 and 14 run in content
+        // (content/src/filesystem/sync_access_handle.rs::read).
         // Step 15: Set this’s file position cursor to readStart + result.
         if let Some(state_mut) = self.accesses.get_mut(&access_id) {
             state_mut.cursor = read_start + bytes.len() as u64;
         }
+        // Step 16: Return result.
         Ok(bytes)
     }
 
@@ -4134,7 +4361,10 @@ impl FileSystemManager {
         // options["at"] exists; otherwise
         // this’s file position cursor.
         let write_position = at.unwrap_or(state.cursor);
+        // Step 3: If the underlying file system does not support writing to a file offset of writePosition, throw a TypeError.
+        // Note: The host file system supports writing at any offset.
         let end = write_position.saturating_add(data.len() as u64);
+        // Step 12: If newSize − oldSize exceeds the available storage quota, throw a QuotaExceededError.
         if write_position > MAX_FILE_SIZE || end > MAX_FILE_SIZE {
             return Err(FileSystemError::new(
                 "QuotaExceededError",
@@ -4164,6 +4394,8 @@ impl FileSystemManager {
         // Step 8: Let head be a byte sequence containing the first writePosition bytes of fileContents.
         // Step 9: Let tail be an empty byte sequence.
         // Step 10: If writePosition + bufferSize is smaller than oldSize:
+        // Step 10.1: Set tail to a byte sequence containing the last oldSize − (writePosition + bufferSize) bytes of fileContents.
+        // Step 11: Let newSize be head’s length + bufferSize + tail’s length.
         // Step 13: Set this’s [[file]]’s
         // binary data to the concatenation of
         // head, the contents of buffer and tail.
@@ -4175,6 +4407,14 @@ impl FileSystemManager {
             .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
         file.set_len(old_size.max(end))
             .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
+        // Step 14: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed:
+        // Step 14.1: If there were partial writes and the number of bytes that were written from buffer is known:
+        // Step 14.1.1: Let bytesWritten be the number of bytes that were written from buffer.
+        // Step 14.1.2: Set this’s file position cursor to writePosition + bytesWritten.
+        // Step 14.1.3: Return bytesWritten.
+        // Step 14.2: Otherwise throw an "InvalidStateError" DOMException.
+        // Note: A host write error rejects with UnknownError before this point;
+        // the number of bytes written is not tracked.
         if let Some(entry) = self.entries.get_mut(&state.entry) {
             entry.version += 1;
             entry.last_modified_ms = now_ms();
@@ -4227,8 +4467,15 @@ impl FileSystemManager {
             .truncate(false)
             .open(&disk)
             .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
+        // Step 4: If the underlying file system does not support setting a file’s size to newSize, throw a TypeError.
+        // Note: The host file system supports setting the size.
         // Step 5: If newSize is larger than oldSize:
+        // Step 5.1: If newSize − oldSize exceeds the available storage quota, throw a QuotaExceededError.
+        // Step 5.2: Set this’s [[file]]’s to a byte sequence formed by concatenating fileContents with a byte sequence containing newSize − oldSize 0x00 bytes.
+        // Step 5.3: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed, throw an "InvalidStateError" DOMException.
         // Step 6: Otherwise, if newSize is smaller than oldSize:
+        // Step 6.1: Set this’s [[file]]’s to a byte sequence containing the first newSize bytes in fileContents.
+        // Step 6.2: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed, throw an "InvalidStateError" DOMException.
         file.set_len(new_size)
             .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
         if let Some(entry) = self.entries.get_mut(&state.entry) {
@@ -4305,6 +4552,7 @@ impl FileSystemManager {
     ) -> Result<(), FileSystemError> {
         let state = self.access_owned(content_process, env, access_id)?;
         self.accesses.remove(&access_id);
+        // Step 5: Enqueue the following steps to the file system queue:
         // Step 5.1: Release the lock on file.
         self.file_entry_lock_release(state.entry);
         // Step 5.2: Set lockReleased to true.

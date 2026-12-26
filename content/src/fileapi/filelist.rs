@@ -14,7 +14,11 @@ pub(crate) struct FileList {
 }
 
 impl FileList {
+    /// <https://w3c.github.io/FileAPI/#attributes-filelist>
     pub(crate) fn length(&self, ec: &mut dyn ExecutionContext<Types>) -> usize {
+        // length, of type unsigned long, readonly must return the number of
+        // files in the FileList object. If there are no files, this attribute
+        // must return 0.
         self.entries.borrow(ec).len()
     }
 

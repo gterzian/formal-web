@@ -12,7 +12,9 @@ running Blob byte streams, and FileReader reads.  A `Command::FileSystemTask`
 queues one `Task::RunFileSystem` or `Task::RunFileReader`; net never settles a
 promise except through that task.  File-backed stream entries are removed when
 the stream closes, errors or is cancelled.  A pull request asks net for the
-next bounded chunk, so content reads file bytes with backpressure.
+next bounded chunk, so content reads file bytes with backpressure.  While a
+stream reads a file entry, net holds a shared lock on that entry; closing,
+erroring, cancellation, or releasing the environment releases it.
 
 `FileSystemWritableFileStream` is a `WritableStream` platform object with this
 interface's prototype and native streams sink algorithms

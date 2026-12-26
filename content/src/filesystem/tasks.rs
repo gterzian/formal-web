@@ -160,25 +160,7 @@ fn handle_stream_chunk(
             stream,
             result,
             done,
-        } => match result {
-            Err(error) => {
-                let reason = error_value(&error, ec);
-                error_readable_stream_from_native(&stream, reason, ec)?;
-            }
-            Ok(bytes) => {
-                if !bytes.is_empty() {
-                    let view = create_uint8_array_from_bytes(&bytes, ec)?;
-                    enqueue_chunk_into_readable_stream(
-                        &stream,
-                        Types::value_from_object(view),
-                        ec,
-                    )?;
-                }
-                if done {
-                    close_readable_stream_from_native(&stream, ec)?;
-                }
-            }
-        },
+        } => deliver_readable_stream_chunk(&stream, result, done, ec)?,
         StreamChunkDelivery::BlobBytes {
             kind,
             resolvers,
@@ -256,6 +238,36 @@ fn handle_stream_chunk(
                 }
             }
         },
+    }
+    Ok(())
+}
+
+/// <https://w3c.github.io/FileAPI/#blob-get-stream>
+fn deliver_readable_stream_chunk(
+    stream: &crate::streams::ReadableStream,
+    result: Result<Vec<u8>, ipc_messages::filesystem::FileSystemError>,
+    done: bool,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    match result {
+        Err(error) => {
+            // Step 3.1.2.1: If bytes is failure, then error stream with a failure reason and abort these steps.
+            let reason = error_value(&error, ec);
+            error_readable_stream_from_native(stream, reason, ec)?;
+        }
+        Ok(bytes) => {
+            // Step 3.1.2.2: Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
+            if !bytes.is_empty() {
+                let view = create_uint8_array_from_bytes(&bytes, ec)?;
+                // Step 3.1.2.3: Enqueue chunk in stream.
+                enqueue_chunk_into_readable_stream(stream, Types::value_from_object(view), ec)?;
+            }
+            // Note: The spec's reading loop closes the stream after the last
+            // chunk; a done chunk carries no bytes and closes stream here.
+            if done {
+                close_readable_stream_from_native(stream, ec)?;
+            }
+        }
     }
     Ok(())
 }

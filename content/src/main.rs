@@ -68,7 +68,10 @@ use crate::js::Engine;
 use crate::js::downcast::{
     event_target_from_js_object, try_with_event_target_mut, with_cloned_platform_mut,
 };
-use crate::js::platform_objects::{document_object, resolve_element_object, with_global_scope};
+use crate::js::platform_objects::{
+    document_object, log_tla_event_with_environment, log_tla_event_with_environment_for_scope,
+    resolve_element_object, with_global_scope,
+};
 use crate::ui_event::deserialize_ui_event;
 #[cfg(all(boa_backend, feature = "wasm"))]
 use crate::wasm::{WasmResult, compile_continuation, compile_rejection, instantiate_continuation};
@@ -2578,9 +2581,11 @@ impl ContentProcess {
                     let Some(env) = global_scope.file_system_environment_id() else {
                         return Ok(());
                     };
-                    crate::filesystem::realm::trace_file_system_environment_event(
+                    log_tla_event_with_environment_for_scope(
                         global_scope,
+                        "FileSystem",
                         "Unload",
+                        Vec::new(),
                     );
                     if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
                         ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
@@ -5468,7 +5473,7 @@ impl ContentProcess {
             return Ok(());
         };
         let ec = content_document.settings.ec();
-        crate::filesystem::realm::trace_file_system_event(ec, "RunTask", Vec::new());
+        log_tla_event_with_environment(ec, "FileSystem", "RunTask", Vec::new());
         handle_file_system_task(task, ec).map_err(|error| {
             format!(
                 "file system task failed: {}",

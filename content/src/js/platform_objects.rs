@@ -129,6 +129,68 @@ pub(crate) fn log_tla_event(
     }
 }
 
+/// Log one trace event with the realm's trace environment id as the first
+/// argument, through an already-resolved global scope. General for every
+/// spec whose trace events start with the realm's environment id.
+#[track_caller]
+pub(crate) fn log_tla_event_with_environment_for_scope(
+    global_scope: &GlobalScope,
+    spec: &str,
+    event: &str,
+    mut args: Vec<String>,
+) {
+    if let (Some(sender), Some(environment)) = (
+        global_scope.trace_sender(),
+        global_scope.file_system_environment_id(),
+    ) {
+        args.insert(0, environment.to_string());
+        verification::log_event(&sender, spec, "formal-web:content", event, args);
+    }
+}
+
+/// Log one trace event with the realm's trace environment id as the first
+/// argument. General for every spec whose trace events start with the realm's
+/// environment id.
+#[track_caller]
+pub(crate) fn log_tla_event_with_environment(
+    ec: &mut dyn ExecutionContext<Types>,
+    spec: &str,
+    event: &str,
+    args: Vec<String>,
+) {
+    match with_global_scope(ec, |global_scope, _ec| Ok(global_scope.clone())) {
+        Ok(global_scope) => {
+            log_tla_event_with_environment_for_scope(&global_scope, spec, event, args)
+        }
+        Err(error) => {
+            error!(
+                "failed to read realm for trace event {event}: {}",
+                error.display()
+            );
+        }
+    }
+}
+
+/// Whether the realm has a trace sender, so callers can skip building trace
+/// tokens when tracing is off. General for every spec.
+pub(crate) fn tla_trace_enabled(ec: &mut dyn ExecutionContext<Types>) -> bool {
+    with_global_scope(ec, |global_scope, _ec| {
+        Ok(global_scope.trace_sender().is_some())
+    })
+    .unwrap_or(false)
+}
+
+/// A trace token for a chunk's bytes; specs that compare chunk values and
+/// track their count use a stable hash in place of the bytes.
+pub(crate) fn tla_value_token(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("v{hash:016x}")
+}
+
 /// <https://html.spec.whatwg.org/#global-object>
 pub(crate) fn with_global_scope<R>(
     ec: &mut dyn ExecutionContext<crate::js::Types>,

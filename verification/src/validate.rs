@@ -1309,6 +1309,7 @@ fn render_file_system_trace_event(event: &TraceEvent, state: &FileSystemTraceSta
         "CloseAlgorithm" | "WriteAChunkRejectedInScript" | "WritableStreamAbort" => {
             vec![environment(), mapped_or_zero(&state.writable_ids, 1)]
         }
+        "CancelStream" => vec![environment(), mapped_or_zero(&state.read_stream_ids, 1)],
         "FileSystemSyncAccessHandleRead" | "FileSystemSyncAccessHandleClose" => {
             vec![environment(), mapped_or_zero(&state.access_ids, 1)]
         }

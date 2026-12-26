@@ -10,7 +10,9 @@ with `NotReadableError` when the entry is gone or its version changed.
 `Blob.stream()` creates a byte `ReadableStream`; memory-only blobs enqueue
 their bytes locally, while referenced blobs register the stream id in
 `filesystem/realm.rs` and net delivers chunks as `FileSystemTask::StreamChunk`
-tasks, one bounded chunk per pull.  `text()`/`arrayBuffer()`/`bytes()` and
+tasks, one bounded chunk per pull.  Net holds a shared lock on each file entry
+the stream reads until the stream ends, errors, is cancelled, or its
+environment is released.  `text()`/`arrayBuffer()`/`bytes()` and
 `FileReader` go through the same get stream path and collect its chunks;
 `FileReaderSync` uses the synchronous request channel because its caller is
 blocked on a dedicated worker thread.  Blob and File serialization carries

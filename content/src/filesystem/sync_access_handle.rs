@@ -7,11 +7,11 @@ use ipc_messages::filesystem::{FileSystemRequest, FileSystemSyncReply};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 
-use crate::filesystem::realm::{
-    error_value, file_system_realm_info, file_system_trace_enabled, file_system_value_token,
-    send_file_system_request, trace_file_system_event,
-};
+use crate::filesystem::realm::{error_value, file_system_realm_info, send_file_system_request};
 use crate::js::Types;
+use crate::js::platform_objects::{
+    log_tla_event_with_environment, tla_trace_enabled, tla_value_token,
+};
 use crate::webidl::buffer_source::AllowSharedBufferSource;
 use crate::webidl::dom_exception::invalid_state_error_value;
 
@@ -69,8 +69,9 @@ impl FileSystemSyncAccessHandle {
         // Step 15: Set this’s file position cursor to readStart + result.
         // Step 16: Return result.
         // Note: The bytes live in the network process; we enqueue and pause, as close() does.
-        trace_file_system_event(
+        log_tla_event_with_environment(
             ec,
+            "FileSystem",
             "FileSystemSyncAccessHandleRead",
             vec![self.access_id.to_string()],
         );
@@ -84,7 +85,7 @@ impl FileSystemSyncAccessHandle {
                 at,
             }
         })?;
-        trace_file_system_event(ec, "ResumeWorker", Vec::new());
+        log_tla_event_with_environment(ec, "FileSystem", "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Read(Ok(bytes)) => {
                 buffer.write_bytes(0, &bytes, ec)?;
@@ -112,19 +113,26 @@ impl FileSystemSyncAccessHandle {
         // Step 7: If writePosition is larger than oldSize, append writePosition − oldSize 0x00 (NUL) bytes to the end of fileContents.
         // Step 8: Let head be a byte sequence containing the first writePosition bytes of fileContents.
         // Step 9: Let tail be an empty byte sequence.
-        // Step 10: If writePosition + bufferSize is smaller than oldSize: Step 10.1: Set tail to ...
+        // Step 10: If writePosition + bufferSize is smaller than oldSize:
+        // Step 10.1: Set tail to a byte sequence containing the last oldSize − (writePosition + bufferSize) bytes of fileContents.
         // Step 11: Let newSize be head’s length + bufferSize + tail’s length.
         // Step 12: If newSize − oldSize exceeds the available storage quota, throw a QuotaExceededError.
         // Step 13: Set this’s [[file]]’s binary data to the concatenation of head, the contents of buffer and tail.
-        // Step 14: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed: ...
+        // Step 14: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed:
+        // Step 14.1: If there were partial writes and the number of bytes that were written from buffer is known:
+        // Step 14.1.1: Let bytesWritten be the number of bytes that were written from buffer.
+        // Step 14.1.2: Set this’s file position cursor to writePosition + bytesWritten.
+        // Step 14.1.3: Return bytesWritten.
+        // Step 14.2: Otherwise throw an "InvalidStateError" DOMException.
         // Step 15: Set this’s file position cursor to writePosition + bufferSize.
         // Step 16: Return bufferSize.
         let bytes = buffer.get_a_copy_of_the_buffer_source(ec)?;
-        if file_system_trace_enabled(ec) {
-            trace_file_system_event(
+        if tla_trace_enabled(ec) {
+            log_tla_event_with_environment(
                 ec,
+                "FileSystem",
                 "FileSystemSyncAccessHandleWrite",
-                vec![self.access_id.to_string(), file_system_value_token(&bytes)],
+                vec![self.access_id.to_string(), tla_value_token(&bytes)],
             );
         }
         let reply = self.send_sync(ec, |reply, content_process, env| {
@@ -137,7 +145,7 @@ impl FileSystemSyncAccessHandle {
                 at,
             }
         })?;
-        trace_file_system_event(ec, "ResumeWorker", Vec::new());
+        log_tla_event_with_environment(ec, "FileSystem", "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Written(Ok(bytes)) => Ok(bytes),
             FileSystemSyncReply::Written(Err(error)) => Err(error_value(&error, ec)),
@@ -153,7 +161,19 @@ impl FileSystemSyncAccessHandle {
     ) -> Completion<(), Types> {
         // Step 1: If this’s [[state]] is "closed", throw an "InvalidStateError" DOMException.
         self.ensure_open(ec)?;
-        // Steps 2-7 run in the network process on the entry's binary data.
+        // Step 2: Let fileContents be a copy of this’s [[file]]’s binary data.
+        // Step 3: Let oldSize be the length of this’s [[file]]’s binary data.
+        // Step 4: If the underlying file system does not support setting a file’s size to newSize, throw a TypeError.
+        // Step 5: If newSize is larger than oldSize:
+        // Step 5.1: If newSize − oldSize exceeds the available storage quota, throw a QuotaExceededError.
+        // Step 5.2: Set this’s [[file]]’s to a byte sequence formed by concatenating fileContents with a byte sequence containing newSize − oldSize 0x00 bytes.
+        // Step 5.3: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed, throw an "InvalidStateError" DOMException.
+        // Step 6: Otherwise, if newSize is smaller than oldSize:
+        // Step 6.1: Set this’s [[file]]’s to a byte sequence containing the first newSize bytes in fileContents.
+        // Step 6.2: If the operations modifying the this’s [[file]]’s binary data in the previous steps failed, throw an "InvalidStateError" DOMException.
+        // Step 7: If this’s file position cursor is greater than newSize, then set file position cursor to newSize.
+        // Note: Steps 2 to 7 run in the network process
+        // (net/src/filesystem/manager.rs::sync_truncate).
         let reply = self.send_sync(ec, |reply, content_process, env| {
             FileSystemRequest::SyncAccessTruncate {
                 reply,
@@ -224,8 +244,9 @@ impl FileSystemSyncAccessHandle {
         // Step 5.1: Release the lock on file.
         // Step 5.2: Set lockReleased to true.
         // Step 6: Pause until lockReleased is true.
-        trace_file_system_event(
+        log_tla_event_with_environment(
             ec,
+            "FileSystem",
             "FileSystemSyncAccessHandleClose",
             vec![self.access_id.to_string()],
         );
@@ -237,7 +258,7 @@ impl FileSystemSyncAccessHandle {
                 access_id: self.access_id,
             }
         })?;
-        trace_file_system_event(ec, "ResumeWorker", Vec::new());
+        log_tla_event_with_environment(ec, "FileSystem", "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Closed(Ok(())) => Ok(()),
             FileSystemSyncReply::Closed(Err(error)) => Err(error_value(&error, ec)),

@@ -298,6 +298,13 @@ ReadChunkTrace ==
     /\ Base!ReadChunk(EventArg(2))
     /\ Advance
 
+CancelStreamTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "CancelStream"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!CancelStream(EventArg(1), EventArg(2))
+    /\ Advance
+
 RunTaskTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "RunTask"
@@ -361,6 +368,7 @@ Next ==
     \/ GetFileStepsTrace
     \/ GetStreamStepsTrace
     \/ ReadChunkTrace
+    \/ CancelStreamTrace
     \/ RunTaskTrace
     \/ ResumeWorkerTrace
     \/ UnloadTrace

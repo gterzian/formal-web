@@ -3,10 +3,9 @@
 use ipc_messages::filesystem::{FileSystemRequest, SignedLocator};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
-use crate::filesystem::realm::{
-    PromiseKind, start_file_system_call, trace_file_system_event, with_file_system_realm,
-};
+use crate::filesystem::realm::{PromiseKind, start_file_system_call, with_file_system_realm};
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event_with_environment;
 
 type JsObject = <Types as JsTypes>::JsObject;
 
@@ -55,6 +54,8 @@ impl FileSystemHandle {
         // Step 3: Enqueue the following steps to the file system queue:
         // Step 3.1: If this’s locator is the same locator as other’s locator, resolve p with true.
         // Step 3.2: Otherwise resolve p with false.
+        // Note: Steps 3.1 and 3.2 run in the network process
+        // (net/src/filesystem/manager.rs::same_entry).
         // Step 4: Return p.
         let first = self.locator.clone();
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
@@ -81,9 +82,17 @@ impl FileSystemFileHandle {
         // Step 2: Let locator be this’s locator.
         // Step 3: Let global be this’s relevant global object.
         // Step 4: Enqueue the following steps to the file system queue.
+        // Note: Steps 4.1 to 4.3.9 run in the network process
+        // (net/src/filesystem/manager.rs::get_file); the storage task steps
+        // 4.3.4 to 4.3.10 run in content/src/filesystem/tasks.rs::handle_settle.
         // Step 5: Return result.
         let locator = self.handle.locator.clone();
-        trace_file_system_event(ec, "FileSystemFileHandleGetFile", vec![locator.name()]);
+        log_tla_event_with_environment(
+            ec,
+            "FileSystem",
+            "FileSystemFileHandleGetFile",
+            vec![locator.name()],
+        );
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::GetFile {
                 reply: info.reply.clone(),
@@ -107,10 +116,15 @@ impl FileSystemFileHandle {
         // Step 3: Let realm be this’s relevant Realm.
         // Step 4: Let global be this’s relevant global object.
         // Step 5: Enqueue the following steps to the file system queue:
+        // Note: Steps 5.1 to 5.7.1 run in the network process
+        // (net/src/filesystem/manager.rs::create_writable); steps 5.7.2 and
+        // 5.7.4 run in content/src/filesystem/tasks.rs::handle_settle via
+        // create_from_stream_id.
         // Step 6: Return result.
         let locator = self.handle.locator.clone();
-        trace_file_system_event(
+        log_tla_event_with_environment(
             ec,
+            "FileSystem",
             "FileSystemFileHandleCreateWritable",
             vec![locator.name(), keep_existing_data.to_string()],
         );
@@ -138,10 +152,14 @@ impl FileSystemFileHandle {
         // Step 4: Let global be this’s relevant global object.
         // Step 5: Let isInABucketFileSystem be true if this is in a bucket file system; otherwise false.
         // Step 6: Enqueue the following steps to the file system queue.
+        // Note: Steps 6.1 to 6.8.1 run in the network process
+        // (net/src/filesystem/manager.rs::create_sync_access_handle); steps
+        // 6.8.2 and 6.8.3 run in content/src/filesystem/tasks.rs::handle_settle.
         // Step 7: Return result.
         let locator = self.handle.locator.clone();
-        trace_file_system_event(
+        log_tla_event_with_environment(
             ec,
+            "FileSystem",
             "FileSystemFileHandleCreateSyncAccessHandle",
             vec![locator.name()],
         );
@@ -171,10 +189,13 @@ impl FileSystemDirectoryHandle {
         // Step 3: Let locator be this’s locator.
         // Step 4: Let global be this’s relevant global object.
         // Step 5: Enqueue the following steps to the file system queue.
+        // Note: Steps 5.1 to 5.5 run in the network process
+        // (net/src/filesystem/manager.rs::get_file_handle).
         // Step 6: Return result.
         let locator = self.handle.locator.clone();
-        trace_file_system_event(
+        log_tla_event_with_environment(
             ec,
+            "FileSystem",
             "FileSystemDirectoryHandleGetFileHandle",
             vec![name.clone(), create.to_string()],
         );
@@ -204,6 +225,8 @@ impl FileSystemDirectoryHandle {
         // Step 3: Let locator be this’s locator.
         // Step 4: Let global be this’s relevant global object.
         // Step 5: Enqueue the following steps to the file system queue.
+        // Note: Steps 5.1 to 5.5 run in the network process
+        // (net/src/filesystem/manager.rs::get_directory_handle).
         // Step 6: Return result.
         let locator = self.handle.locator.clone();
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
@@ -231,10 +254,13 @@ impl FileSystemDirectoryHandle {
         // Step 2: Let locator be this’s locator.
         // Step 3: Let global be this’s relevant global object.
         // Step 4: Enqueue the following steps to the file system queue.
+        // Note: Steps 4.1 to 4.4 run in the network process
+        // (net/src/filesystem/manager.rs::remove_entry).
         // Step 5: Return result.
         let locator = self.handle.locator.clone();
-        trace_file_system_event(
+        log_tla_event_with_environment(
             ec,
+            "FileSystem",
             "FileSystemDirectoryHandleRemoveEntry",
             vec![name.clone()],
         );
@@ -260,6 +286,8 @@ impl FileSystemDirectoryHandle {
     ) -> Completion<JsObject, Types> {
         // The resolve(possibleDescendant) method steps are to return the result
         // of resolving possibleDescendant’s locator relative to this’s locator.
+        // Note: The locator resolve algorithm runs in the network process
+        // (net/src/filesystem/manager.rs::resolve_entry).
         let root = self.handle.locator.clone();
         start_file_system_call(ec, PromiseKind::Value, |info, call| {
             FileSystemRequest::ResolveEntry {
@@ -274,12 +302,18 @@ impl FileSystemDirectoryHandle {
         })
     }
 
+    /// <https://fs.spec.whatwg.org/#ref-for-dfn-get-the-next-iteration-result>
     pub(crate) fn next_iteration_entry(
         &self,
         iterator_id: u64,
         kind: PromiseKind,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
+        // Step 1: Let promise be a new promise.
+        // Step 2: Enqueue the following steps to the file system queue:
+        // Note: Steps 2.1 to 2.3 run in the network process
+        // (net/src/filesystem/manager.rs::iterate_entry).
+        // Step 3: Return promise.
         let locator = self.handle.locator.clone();
         crate::filesystem::realm::start_iteration_call(ec, kind, iterator_id, locator)
     }

@@ -28,6 +28,7 @@ use crate::html::structured_data::safe_passing_of_structured_data::SerializeWith
 use crate::html::timers::{MapOfActiveTimers, TimerRealm};
 use crate::indexeddb::handle_indexed_db_task;
 use crate::js::platform_objects::{
+    log_tla_event_with_environment, log_tla_event_with_environment_for_scope,
     with_dedicated_worker_global_scope, with_global_scope, with_worker_global_scope,
 };
 use js_engine::gc_struct;
@@ -448,9 +449,11 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
                     global_scope.network_process_token(),
                     global_scope.file_system_environment_id(),
                 ) {
-                    crate::filesystem::realm::trace_file_system_environment_event(
+                    log_tla_event_with_environment_for_scope(
                         global_scope,
+                        "FileSystem",
                         "Unload",
+                        Vec::new(),
                     );
                     if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
                         ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
@@ -927,7 +930,7 @@ impl DedicatedWorkerAgentState {
                     return Ok(());
                 }
                 let ec = self.settings.ec();
-                crate::filesystem::realm::trace_file_system_event(ec, "RunTask", Vec::new());
+                log_tla_event_with_environment(ec, "FileSystem", "RunTask", Vec::new());
                 handle_file_system_task(task, ec).map_err(|error| {
                     format!(
                         "file system task failed: {}",

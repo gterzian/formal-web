@@ -5,6 +5,7 @@ use std::{
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
+use crate::js::platform_objects::log_tla_event_with_environment;
 use crate::js::{Types, create_builtin_fn_with_traced_captures};
 
 use crate::streams::{SizeAlgorithm, extract_high_water_mark, extract_size_algorithm};
@@ -331,8 +332,9 @@ impl WritableStream {
         if self.state() == WritableStreamState::Writable && !self.close_queued_or_in_flight(ec) {
             let controller = controller.as_default_controller();
             if let Some(stream_id) = controller.file_system_abort_stream_id(ec)? {
-                crate::filesystem::realm::trace_file_system_event(
+                log_tla_event_with_environment(
                     ec,
+                    "FileSystem",
                     "WritableStreamAbort",
                     vec![stream_id.to_string()],
                 );

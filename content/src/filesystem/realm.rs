@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use ipc_messages::content::EventLoopId;
 use ipc_messages::filesystem::{
-    FileSystemError, FileSystemReplyTarget, FileSystemRequest, SerializedBlob, SignedLocator,
+    FileSystemError, FileSystemReplyTarget, FileSystemRequest, SignedLocator,
 };
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::gc::{GcCell, gc_cell_new};
@@ -15,7 +15,6 @@ use uuid::Uuid;
 use crate::filesystem::handle::{
     FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
 };
-use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::storage::obtain_a_storage_key;
@@ -390,80 +389,6 @@ impl FileSystemRealm {
     }
 }
 
-/// Emit a File System trace event for the environment of `global_scope`.
-#[track_caller]
-pub(crate) fn trace_file_system_environment_event(global_scope: &GlobalScope, event: &str) {
-    if let (Some(sender), Some(environment)) = (
-        global_scope.trace_sender(),
-        global_scope.file_system_environment_id(),
-    ) {
-        verification::log_event(
-            &sender,
-            "FileSystem",
-            "formal-web:content",
-            event,
-            vec![environment.to_string()],
-        );
-    }
-}
-
-/// Emit a File System trace event for `ec`'s realm, with the environment id
-/// as the first event argument.
-#[track_caller]
-pub(crate) fn trace_file_system_event(
-    ec: &mut dyn ExecutionContext<Types>,
-    event: &str,
-    args: Vec<String>,
-) {
-    let context = with_global_scope(ec, |global_scope, _ec| {
-        Ok((
-            global_scope.trace_sender(),
-            global_scope.file_system_environment_id(),
-        ))
-    });
-    let (sender, environment) = match context {
-        Ok((Some(sender), Some(environment))) => (sender, environment),
-        Ok(_) => return,
-        Err(error) => {
-            log::error!(
-                "failed to read the realm for the file system trace event {event}: {}",
-                error.display()
-            );
-            return;
-        }
-    };
-    let mut full_args = Vec::with_capacity(args.len() + 1);
-    full_args.push(environment.to_string());
-    full_args.extend(args);
-    verification::log_event(
-        &sender,
-        "FileSystem",
-        "formal-web:content",
-        event,
-        full_args,
-    );
-}
-
-/// Whether the realm has a File System trace sender, so content can skip
-/// building trace tokens when tracing is off.
-pub(crate) fn file_system_trace_enabled(ec: &mut dyn ExecutionContext<Types>) -> bool {
-    with_global_scope(ec, |global_scope, _ec| {
-        Ok(global_scope.trace_sender().is_some())
-    })
-    .unwrap_or(false)
-}
-
-/// A trace token for a chunk's bytes; the model only compares chunk values and
-/// tracks their count, so a stable hash stands for the bytes.
-pub(crate) fn file_system_value_token(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("v{hash:016x}")
-}
-
 pub(crate) struct FileSystemRealmInfo {
     pub(crate) reply: FileSystemReplyTarget,
     pub(crate) env: EventLoopId,
@@ -608,43 +533,6 @@ pub(crate) fn cancel_file_system_stream(
         log::error!("failed to cancel file system stream {stream_id}: {error:?}");
     }
     resolve_promise_undefined(ec)
-}
-
-pub(crate) fn start_get_stream(
-    stream_id: u64,
-    blob: &SerializedBlob,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<Result<(), FileSystemError>, Types> {
-    let info = match file_system_realm_info(ec)? {
-        Ok(info) => info,
-        Err(error) => return Ok(Err(error)),
-    };
-    let get_request = FileSystemRequest::GetStream {
-        reply: info.reply.clone(),
-        content_process: info.content_process,
-        env: info.env,
-        storage_key: info.storage_key.clone(),
-        stream_id,
-        blob: blob.clone(),
-    };
-    send_file_system_request(ec, get_request)?;
-    let should_pull =
-        with_file_system_realm(
-            ec,
-            |realm, ec| Ok(realm.stream_mark_awaiting(stream_id, ec)),
-        )?;
-    if should_pull {
-        send_file_system_request(
-            ec,
-            FileSystemRequest::PullStream {
-                content_process: info.content_process,
-                env: info.env,
-                storage_key: info.storage_key,
-                stream_id,
-            },
-        )?;
-    }
-    Ok(Ok(()))
 }
 
 pub(crate) fn with_file_system_realm<R>(
