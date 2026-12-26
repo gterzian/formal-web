@@ -1,3 +1,4 @@
+use ipc_messages::filesystem::FileSystemRequest;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use ipc::IpcSender;
 use ipc_messages::content::{
     Command, DocumentFetchId, DocumentId, Event as ContentEvent, EventLoopId,
     FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse, PortId,
-    PortTaskKind, WorkerId, WorkerOwner, WorkerRequest,
+    PortTaskKind, WorkerId, WorkerOwner, WorkerRequest, WorkerScriptBlob,
 };
 use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
@@ -19,6 +20,8 @@ use uuid::Uuid;
 use super::worker::WorkerType;
 use crate::dom::event::EventTarget;
 use crate::dom::fire_event;
+use crate::fileapi::filereader::handle_file_reader_task;
+use crate::filesystem::handle_file_system_task;
 use crate::html::environment_settings_object::{EnvironmentSettingsObject, WorkerRealmWiring};
 use crate::html::event_loop::{EventLoopTaskSources, Task, TaskQueue};
 use crate::html::messageport::deliver_serialized_message;
@@ -26,6 +29,7 @@ use crate::html::structured_data::safe_passing_of_structured_data::SerializeWith
 use crate::html::timers::{MapOfActiveTimers, TimerRealm};
 use crate::indexeddb::handle_indexed_db_task;
 use crate::js::platform_objects::{
+    log_tla_event_with_environment, log_tla_event_with_environment_for_scope,
     with_dedicated_worker_global_scope, with_global_scope, with_worker_global_scope,
 };
 use js_engine::gc_struct;
@@ -365,6 +369,10 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         dedicated_scope
             .worker_global_scope
             .global_scope
+            .set_file_system_environment_id(EventLoopId::new());
+        dedicated_scope
+            .worker_global_scope
+            .global_scope
             .set_worker_owner_inbox(inbox_sender);
         dedicated_scope
             .worker_global_scope
@@ -418,7 +426,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // through the net process.  The onComplete steps (12.1-12.15) run when
     // the fetch completes (for a data: URL, inline below; for a net fetch,
     // when the reply arrives on the worker's net channel).
-    state.start_script_fetch(request.script_url)?;
+    state.start_script_fetch(request.script_url, request.script_body, request.script_blob)?;
 
     // Step 12.18: "Event loop: Run the responsible event loop specified by
     // inside settings until it is destroyed."
@@ -432,6 +440,38 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         ))
     {
         error!("failed to force-close IndexedDB connections for exiting worker: {error}");
+    }
+    {
+        let sender = state.network_extension_sender.clone();
+        if let Err(error) =
+            with_worker_global_scope(state.settings.ec(), |worker_global_scope, _ec| {
+                let global_scope = &worker_global_scope.global_scope;
+                if let (Some(content_process), Some(env)) = (
+                    global_scope.network_process_token(),
+                    global_scope.file_system_environment_id(),
+                ) {
+                    log_tla_event_with_environment_for_scope(
+                        global_scope,
+                        "FileSystem",
+                        "Unload",
+                        Vec::new(),
+                    );
+                    if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
+                        FileSystemRequest::ReleaseEnvironment {
+                            content_process,
+                            env,
+                        },
+                    )) {
+                        error!(
+                            "failed to release file system locks for exiting worker: {send_error}"
+                        );
+                    }
+                }
+                Ok(())
+            })
+        {
+            error!("failed to read worker global scope for file system release: {error:?}");
+        }
     }
 
     // The owner-set cascade of this worker's teardown: the workers this
@@ -498,7 +538,12 @@ impl DedicatedWorkerAgentState {
     /// the agent's thread and drops the owner end of its channel).  Runs as
     /// the thread's last act, also on failure or panic.
     /// <https://html.spec.whatwg.org/#fetch-a-classic-worker-script>
-    fn start_script_fetch(&mut self, script_url: String) -> Result<(), String> {
+    fn start_script_fetch(
+        &mut self,
+        script_url: String,
+        script_body: Option<Vec<u8>>,
+        script_blob: Option<WorkerScriptBlob>,
+    ) -> Result<(), String> {
         // Note: Partial implementation of fetch a classic worker script (the
         // fetch run-a-worker step 12's "classic" branch performs): only the
         // URL is resolved and the fetch dispatched — a data: URL decodes
@@ -507,6 +552,37 @@ impl DedicatedWorkerAgentState {
         // and the algorithm's response steps are not modeled; the
         // implemented response handling runs in
         // complete_worker_script_fetch once the script response arrives.
+        if let Some(body) = script_body {
+            let response = ContentFetchResponse {
+                final_url: script_url,
+                status: 200,
+                content_type: String::from("text/javascript"),
+                body,
+            };
+            return self.complete_worker_script_fetch(response);
+        }
+        if let Some(blob) = script_blob {
+            let handler_id = DocumentFetchId::new();
+            let network_request = NetworkRequest::BlobFetch {
+                request_id: uuid::Uuid::new_v4(),
+                content_process: blob.content_process,
+                storage_key: blob.storage_key,
+                blob: blob.blob,
+                final_url: script_url,
+                content_type: String::from("text/javascript"),
+                reply_to: ResponseRecipient::ContentProcess {
+                    content_command_sender: self.net_command_sender.clone(),
+                    handler_id,
+                },
+            };
+            self.network_extension_sender
+                .send(network_request)
+                .map_err(|error| {
+                    format!("failed to send worker blob script fetch request to net: {error}")
+                })?;
+            self.pending_script_fetch = Some(handler_id);
+            return Ok(());
+        }
         let resolved_url = Url::parse(&script_url)
             .map_err(|error| format!("invalid worker script URL: {error}"))?;
         if resolved_url.scheme() == "data" {
@@ -850,6 +926,31 @@ impl DedicatedWorkerAgentState {
                     )
                 })
             }
+            Task::RunFileSystem { task, .. } => {
+                if self.closing_flag() {
+                    return Ok(());
+                }
+                let ec = self.settings.ec();
+                log_tla_event_with_environment(ec, "FileSystem", "RunTask", Vec::new());
+                handle_file_system_task(task, ec).map_err(|error| {
+                    format!(
+                        "file system task failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
+            Task::RunFileReader { task, .. } => {
+                if self.closing_flag() {
+                    return Ok(());
+                }
+                let ec = self.settings.ec();
+                handle_file_reader_task(task, ec).map_err(|error| {
+                    format!(
+                        "FileReader task failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
 
             _ => Err(format!(
                 "worker {} event loop received a document task",
@@ -1174,6 +1275,11 @@ impl DedicatedWorkerAgentState {
             Command::IndexedDbTask { document_id, task } => {
                 self.task_queue
                     .queue_a_task(Task::RunIndexedDb { document_id, task });
+                Ok(())
+            }
+            Command::FileSystemTask { document_id, task } => {
+                self.task_queue
+                    .queue_a_task(Task::RunFileSystem { document_id, task });
                 Ok(())
             }
             other => {

@@ -108,6 +108,7 @@ pub(crate) fn execute_operation(
         cursor: None,
     };
     match operation {
+        IdbOperation::Fail { error } => return Err(error.clone()),
         IdbOperation::Add {
             store: store_name,
             value,

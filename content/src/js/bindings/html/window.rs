@@ -1,5 +1,5 @@
-type JsValue = <crate::js::Types as JsTypes>::JsValue;
-type JsObject = <crate::js::Types as JsTypes>::JsObject;
+type JsValue = <Types as JsTypes>::JsValue;
+type JsObject = <Types as JsTypes>::JsObject;
 
 use crate::html::windowproxy::resolve_window;
 use crate::html::{
@@ -7,6 +7,7 @@ use crate::html::{
     structured_data::safe_passing_of_structured_data::StructuredCloneOptions,
     window_computed_style_properties_for_element,
 };
+use crate::js::Types;
 use crate::js::bindings::html::global_event_handlers::{
     define_global_event_handlers, define_window_event_handlers,
 };
@@ -18,7 +19,7 @@ use super::style_declaration_object;
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
-impl WebIdlInterface<crate::js::Types> for Window {
+impl WebIdlInterface<Types> for Window {
     const NAME: &'static str = "Window";
 
     fn parent_name() -> Option<&'static str> {
@@ -29,10 +30,23 @@ impl WebIdlInterface<crate::js::Types> for Window {
         true
     }
 
-    fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
+    fn define_members(def: &mut InterfaceDefinition<Types>) {
         define_global_event_handlers(def);
         define_window_event_handlers(def);
         define_indexed_db_attribute(def);
+        def.add_attribute(AttributeDef {
+            id: "navigator",
+            getter: get_navigator,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
         def.add_attribute(AttributeDef {
             id: "window",
             getter: get_window,
@@ -313,8 +327,8 @@ impl WebIdlInterface<crate::js::Types> for Window {
 /// while the domain method runs.
 fn window_domain_from(
     this: &JsValue,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<Window, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Window, Types> {
     let window_object = current_window_object_from(this, ec);
     ec.with_object_any(&window_object)
         .and_then(|data| data.downcast_ref::<Window>().cloned())
@@ -324,8 +338,8 @@ fn window_domain_from(
 fn structured_clone_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let value = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let options = parse_structured_clone_options(args.get(1), ec);
@@ -341,14 +355,13 @@ fn structured_clone_method(
 
 fn parse_structured_clone_options(
     options_arg: Option<&JsValue>,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
+    ec: &mut dyn ExecutionContext<Types>,
 ) -> Option<StructuredCloneOptions> {
     let options_val = options_arg?;
-    let object = <crate::js::Types as JsTypes>::value_as_object(options_val)?;
+    let object = <Types as JsTypes>::value_as_object(options_val)?;
     // Get options["transfer"]
     let transfer_key = ec.property_key_from_str("transfer");
-    let Ok(transfer_value) =
-        ExecutionContext::<crate::js::Types>::get(ec, object.clone(), transfer_key)
+    let Ok(transfer_value) = ExecutionContext::<Types>::get(ec, object.clone(), transfer_key)
     else {
         return Some(StructuredCloneOptions { transfer: None });
     };
@@ -356,13 +369,12 @@ fn parse_structured_clone_options(
         return Some(StructuredCloneOptions { transfer: None });
     }
     // Convert JS array to Vec<JsValue>
-    let transfer_object = match <crate::js::Types as JsTypes>::value_as_object(&transfer_value) {
+    let transfer_object = match <Types as JsTypes>::value_as_object(&transfer_value) {
         Some(obj) => obj,
         None => return Some(StructuredCloneOptions { transfer: None }),
     };
     let length_key = ec.property_key_from_str("length");
-    let Ok(length_val) =
-        ExecutionContext::<crate::js::Types>::get(ec, transfer_object.clone(), length_key)
+    let Ok(length_val) = ExecutionContext::<Types>::get(ec, transfer_object.clone(), length_key)
     else {
         return Some(StructuredCloneOptions { transfer: None });
     };
@@ -375,9 +387,7 @@ fn parse_structured_clone_options(
     let mut transfer = Vec::with_capacity(length as usize);
     for i in 0..length {
         let idx_key = ec.property_key_from_str(&i.to_string());
-        if let Ok(item) =
-            ExecutionContext::<crate::js::Types>::get(ec, transfer_object.clone(), idx_key)
-        {
+        if let Ok(item) = ExecutionContext::<Types>::get(ec, transfer_object.clone(), idx_key) {
             transfer.push(item);
         }
     }
@@ -389,8 +399,8 @@ fn parse_structured_clone_options(
 fn post_message_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://webidl.spec.whatwg.org/#es-operations>
     // The message argument is required; calling with no arguments is a
     // Web IDL TypeError.
@@ -405,11 +415,10 @@ fn post_message_method(
     Ok(ec.value_undefined())
 }
 
-/// <https://html.spec.whatwg.org/#dom-window-postmessage-options>
 pub(crate) fn parse_post_message_options(
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<PostMessageOptions, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<PostMessageOptions, Types> {
     let undefined = ec.value_undefined();
 
     // <https://html.spec.whatwg.org/#dom-window-postmessage-options>
@@ -420,7 +429,7 @@ pub(crate) fn parse_post_message_options(
     // otherwise (including `undefined`).
     let is_legacy_form = args
         .get(1)
-        .is_some_and(|second| crate::js::Types::value_as_string(second).is_some());
+        .is_some_and(|second| Types::value_as_string(second).is_some());
     if is_legacy_form {
         let second = args.get(1).cloned().unwrap_or_else(|| undefined.clone());
         let target_origin = ec.to_rust_string(second)?;
@@ -442,16 +451,16 @@ pub(crate) fn parse_post_message_options(
 /// member is absent or `undefined`.
 fn options_dict_string(
     dict: &JsValue,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
+    ec: &mut dyn ExecutionContext<Types>,
     key: &str,
     default: &str,
-) -> Completion<String, crate::js::Types> {
-    let Some(object) = crate::js::Types::value_as_object(dict) else {
+) -> Completion<String, Types> {
+    let Some(object) = Types::value_as_object(dict) else {
         return Ok(default.to_owned());
     };
     let key_pk = ec.property_key_from_str(key);
     let value = ExecutionContext::get(ec, object, key_pk)?;
-    if crate::js::Types::value_is_undefined(&value) {
+    if Types::value_is_undefined(&value) {
         return Ok(default.to_owned());
     }
     ec.to_rust_string(value)
@@ -461,9 +470,9 @@ fn options_dict_string(
 /// dictionary.
 fn options_dict_transfer(
     dict: &JsValue,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<Vec<JsValue>, crate::js::Types> {
-    let Some(object) = crate::js::Types::value_as_object(dict) else {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Vec<JsValue>, Types> {
+    let Some(object) = Types::value_as_object(dict) else {
         return Ok(Vec::new());
     };
     let key_pk = ec.property_key_from_str("transfer");
@@ -478,15 +487,15 @@ fn options_dict_transfer(
 /// <https://webidl.spec.whatwg.org/#es-sequence>
 fn parse_transfer_sequence(
     transfer_value: Option<&JsValue>,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<Vec<JsValue>, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Vec<JsValue>, Types> {
     let Some(transfer_value) = transfer_value else {
         return Ok(Vec::new());
     };
-    if crate::js::Types::value_is_undefined(transfer_value) {
+    if Types::value_is_undefined(transfer_value) {
         return Ok(Vec::new());
     }
-    if crate::js::Types::value_as_object(transfer_value).is_none() {
+    if Types::value_as_object(transfer_value).is_none() {
         // Step 1: If V is not an Object, throw a TypeError.
         return Err(ec.new_type_error("transfer is not an object"));
     }
@@ -503,7 +512,7 @@ fn parse_transfer_sequence(
         };
         // <https://webidl.spec.whatwg.org/#es-object>
         // Each element converts to the `object` IDL type.
-        if crate::js::Types::value_as_object(&next).is_none() {
+        if Types::value_as_object(&next).is_none() {
             return Err(ec.new_type_error("transfer element is not an object"));
         }
         transfer.push(next);
@@ -517,12 +526,10 @@ fn optional_string(
     args: &[JsValue],
     index: usize,
     default: &str,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<String, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<String, Types> {
     match args.get(index) {
-        Some(value) if !crate::js::Types::value_is_undefined(value) => {
-            ec.to_rust_string(value.clone())
-        }
+        Some(value) if !Types::value_is_undefined(value) => ec.to_rust_string(value.clone()),
         _ => Ok(String::from(default)),
     }
 }
@@ -530,8 +537,8 @@ fn optional_string(
 fn open_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let url = optional_string(args, 0, "", ec)?;
     let target = optional_string(args, 1, "_blank", ec)?;
     let features = optional_string(args, 2, "", ec)?;
@@ -543,8 +550,8 @@ fn open_method(
 fn post_host_message_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let body = ec.to_rust_string(args.first().cloned().unwrap_or_else(|| undefined.clone()))?;
     let window = window_domain_from(this, ec)?;
@@ -555,8 +562,8 @@ fn post_host_message_method(
 fn request_animation_frame_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let callback = callback_function_value(args.first().unwrap_or(&undefined), ec)?;
     let window = window_domain_from(this, ec)?;
@@ -567,8 +574,8 @@ fn request_animation_frame_method(
 fn get_window(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-window>
     let window = window_domain_from(this, ec)?;
     Ok(window.window_value(ec))
@@ -577,8 +584,8 @@ fn get_window(
 fn get_self(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-self>
     let window = window_domain_from(this, ec)?;
     Ok(window.self_value(ec))
@@ -587,8 +594,8 @@ fn get_self(
 fn get_frames(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-frames>
     let window = window_domain_from(this, ec)?;
     Ok(window.frames_value(ec))
@@ -597,8 +604,8 @@ fn get_frames(
 fn get_name(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-name>
     let window = window_domain_from(this, ec)?;
     let name = window.name_value();
@@ -608,8 +615,8 @@ fn get_name(
 fn set_name(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-name>
     let window = window_domain_from(this, ec)?;
     let undefined = ec.value_undefined();
@@ -621,8 +628,8 @@ fn set_name(
 fn get_length(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-length>
     let window = window_domain_from(this, ec)?;
     Ok(ec.value_from_number(window.length_value() as f64))
@@ -631,8 +638,8 @@ fn get_length(
 fn get_top(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-top>
     let window = window_domain_from(this, ec)?;
     window.top_value(ec)
@@ -641,8 +648,8 @@ fn get_top(
 fn get_parent(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-parent>
     let window = window_domain_from(this, ec)?;
     window.parent_value(ec)
@@ -651,8 +658,8 @@ fn get_parent(
 fn get_opener(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-opener>
     let window = window_domain_from(this, ec)?;
     Ok(window.opener_value(ec))
@@ -661,8 +668,8 @@ fn get_opener(
 fn get_document(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-document>
     let window = window_domain_from(this, ec)?;
     window.document_value(ec)
@@ -671,8 +678,8 @@ fn get_document(
 fn get_location(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-location>
     let window = window_domain_from(this, ec)?;
     // The domain method creates the Location on first access and caches its
@@ -682,16 +689,28 @@ fn get_location(
         .global_scope
         .location_object(ec)
         .ok_or_else(|| ec.new_type_error("window has no Location object"))?;
-    Ok(<crate::js::Types as JsTypes>::value_from_object(
-        location_object,
-    ))
+    Ok(<Types as JsTypes>::value_from_object(location_object))
+}
+
+fn get_navigator(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let window = window_domain_from(this, ec)?;
+    window.navigator_value(ec)?;
+    let navigator_object = window
+        .navigator_object
+        .get(ec)
+        .ok_or_else(|| ec.new_type_error("window has no Navigator object"))?;
+    Ok(<Types as JsTypes>::value_from_object(navigator_object))
 }
 
 fn close_method(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-window-close>
     let window = window_domain_from(this, ec)?;
     window.close();
@@ -701,8 +720,8 @@ fn close_method(
 fn get_closed(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-window-closed>
     let window = window_domain_from(this, ec)?;
     Ok(ec.value_from_bool(window.closed_value()))
@@ -711,8 +730,8 @@ fn get_closed(
 fn focus_method(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-window-focus>
     let window = window_domain_from(this, ec)?;
     window.focus();
@@ -722,8 +741,8 @@ fn focus_method(
 fn blur_method(
     this: &JsValue,
     _: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     // <https://html.spec.whatwg.org/#dom-window-blur>
     let window = window_domain_from(this, ec)?;
     window.blur();
@@ -733,8 +752,8 @@ fn blur_method(
 fn cancel_animation_frame_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let handle = ec.to_uint32(args.first().cloned().unwrap_or(undefined))?;
     let window = window_domain_from(this, ec)?;
@@ -745,8 +764,8 @@ fn cancel_animation_frame_method(
 fn set_timeout_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let handler = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let delay = args.get(1).cloned().unwrap_or(undefined);
@@ -760,8 +779,8 @@ fn set_timeout_method(
 fn clear_timeout_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let timer_id = ec.to_uint32(args.first().cloned().unwrap_or(undefined))?;
     let window = window_domain_from(this, ec)?;
@@ -772,8 +791,8 @@ fn clear_timeout_method(
 fn set_interval_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let handler = args.first().cloned().unwrap_or_else(|| undefined.clone());
     let delay = args.get(1).cloned().unwrap_or(undefined);
@@ -787,8 +806,8 @@ fn set_interval_method(
 fn clear_interval_method(
     this: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
     let timer_id = ec.to_uint32(args.first().cloned().unwrap_or(undefined))?;
     let window = window_domain_from(this, ec)?;
@@ -799,12 +818,13 @@ fn clear_interval_method(
 fn get_computed_style_method(
     _: &JsValue,
     args: &[JsValue],
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<JsValue, crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
     let undefined = ec.value_undefined();
-    let pseudo_elt = if args.get(1).is_none_or(|v| {
-        crate::js::Types::value_is_null(v) || crate::js::Types::value_is_undefined(v)
-    }) {
+    let pseudo_elt = if args
+        .get(1)
+        .is_none_or(|v| Types::value_is_null(v) || Types::value_is_undefined(v))
+    {
         None
     } else {
         Some(ec.to_rust_string(args.get(1).cloned().unwrap_or_else(|| undefined.clone()))?)
@@ -813,30 +833,24 @@ fn get_computed_style_method(
     // Extract element ref using with_object_any, release ec borrow before calling _ec fn.
     let properties = {
         let err_object = ec.new_type_error("element receiver is not an object");
-        let object = match args
-            .first()
-            .and_then(<crate::js::Types as JsTypes>::value_as_object)
-        {
+        let object = match args.first().and_then(<Types as JsTypes>::value_as_object) {
             Some(o) => o,
             None => return Err(err_object),
         };
-        let receiver = <crate::js::Types as JsTypes>::value_from_object(object.clone());
+        let receiver = <Types as JsTypes>::value_from_object(object.clone());
         let element = crate::js::bindings::dom::try_with_element_ref(&receiver, ec, |element| {
             element.clone()
         })?;
         window_computed_style_properties_for_element(&element, pseudo_elt.as_deref())
     };
     // ec borrow from with_object_any is released here.
-    style_declaration_object(&properties, ec).map(crate::js::Types::value_from_object)
+    style_declaration_object(&properties, ec).map(Types::value_from_object)
 }
 
 /// <https://html.spec.whatwg.org/#the-windowproxy-exotic-object>
 ///
 /// Resolve the Window from a receiver that may be a Window or a WindowProxy.
 /// Delegates to the domain layer's `resolve_window`.
-fn current_window_object_from(
-    this: &JsValue,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> JsObject {
+fn current_window_object_from(this: &JsValue, ec: &mut dyn ExecutionContext<Types>) -> JsObject {
     resolve_window(this, ec)
 }

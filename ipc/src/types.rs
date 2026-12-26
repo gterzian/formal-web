@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::time::Duration;
 
 use crate::IpcError;
@@ -752,6 +753,91 @@ impl<T> IpcIncoming<T> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IpcSharedRegion(ipc_channel::ipc::IpcSharedMemory);
+
+impl serde::Serialize for IpcSharedRegion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for IpcSharedRegion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let shared_memory =
+            <ipc_channel::ipc::IpcSharedMemory as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(IpcSharedRegion(shared_memory))
+    }
+}
+
+/// Bytes sent over IPC through shared memory instead of copied inline into
+/// the serialized message.
+#[derive(Clone, Debug)]
+pub struct SharedBytes(IpcSharedRegion);
+
+impl PartialEq for SharedBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SharedBytes {}
+
+impl serde::Serialize for SharedBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SharedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IpcSharedRegion::deserialize(deserializer).map(SharedBytes)
+    }
+}
+
+impl SharedBytes {
+    pub fn empty() -> Self {
+        Self(IpcSharedRegion::from_bytes(&[]))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self(IpcSharedRegion::from_bytes(bytes))
+    }
+
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(IpcSharedRegion::from_bytes(&bytes))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0.into_inner().take().unwrap_or_default()
+    }
+}
+
+impl Default for SharedBytes {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 impl IpcSharedRegion {
     pub fn allocate(size: usize) -> Result<Self, IpcError> {

@@ -67,6 +67,19 @@ pub(crate) trait WebIdlInterface<T: JsTypes + JsTypesWithRealm>: 'static {
         Self::is_global()
     }
 
+    /// Whether the interface carries the `[SecureContext]` extended attribute.
+    fn secure_context() -> bool {
+        false
+    }
+
+    /// Defines the interface's members for a realm's secure-context state.
+    fn define_members_in_realm(def: &mut InterfaceDefinition<T>, _secure_context: bool)
+    where
+        Self: Sized,
+    {
+        Self::define_members(def);
+    }
+
     /// The legacy factory function's identifier and length, for an interface
     /// declared with the `[LegacyFactoryFunction]` extended attribute.
     /// <https://webidl.spec.whatwg.org/#legacy-factory-functions>
@@ -145,6 +158,21 @@ where
     Ok(instance)
 }
 
+/// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
+pub(crate) fn create_interface_instance_with_prototype<Ty, T>(
+    prototype: Ty::JsObject,
+    data: T,
+    ec: &mut dyn ExecutionContext<Ty>,
+) -> Completion<Ty::JsObject, Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    T: js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+{
+    let instance = js_engine::create_platform_object(ec, &prototype, data);
+    <Ty as PostCreateReflector<Ty>>::set_reflector(&instance, ec);
+    Ok(instance)
+}
+
 /// <https://webidl.spec.whatwg.org/#create-a-legacy-factory-function>
 fn run_legacy_factory_function_steps<Ty, I>(
     args: &[Ty::JsValue],
@@ -170,6 +198,23 @@ where
     I::run_legacy_factory_function(args, ec).map(Ty::value_from_object)
 }
 
+/// The global interface a realm exposes for `[Exposed]` member filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RealmExposure {
+    Window,
+    DedicatedWorker,
+}
+
+fn member_exposed(exposed: Option<&str>, realm: RealmExposure) -> bool {
+    let Some(exposed) = exposed else {
+        return true;
+    };
+    exposed.split(',').map(str::trim).any(|name| match realm {
+        RealmExposure::Window => name == "Window",
+        RealmExposure::DedicatedWorker => name == "DedicatedWorker" || name == "Worker",
+    })
+}
+
 /// <https://webidl.spec.whatwg.org/#create-an-interface-object>
 pub(crate) fn register_interface_spec<Ty, I, E>(engine: &mut E) -> Completion<(), Ty>
 where
@@ -177,6 +222,36 @@ where
     I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
     E: JsEngine<Ty> + ExecutionContext<Ty>,
 {
+    register_interface_spec_in_realm::<Ty, I, E>(engine, RealmExposure::Window)
+}
+
+/// <https://webidl.spec.whatwg.org/#create-an-interface-object>
+pub(crate) fn register_interface_spec_in_realm<Ty, I, E>(
+    engine: &mut E,
+    exposure: RealmExposure,
+) -> Completion<(), Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+    E: JsEngine<Ty> + ExecutionContext<Ty>,
+{
+    register_interface_spec_in_realm_with_secure_context::<Ty, I, E>(engine, exposure, true)
+}
+
+/// <https://webidl.spec.whatwg.org/#create-an-interface-object>
+pub(crate) fn register_interface_spec_in_realm_with_secure_context<Ty, I, E>(
+    engine: &mut E,
+    exposure: RealmExposure,
+    secure_context: bool,
+) -> Completion<(), Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+    E: JsEngine<Ty> + ExecutionContext<Ty>,
+{
+    if I::secure_context() && !secure_context {
+        return Ok(());
+    }
     // <https://webidl.spec.whatwg.org/#create-an-interface-object>
 
     let realm = engine.current_realm();
@@ -194,7 +269,18 @@ where
     let proto = engine.create_object_with_any(intrinsics.object_prototype.clone(), Box::new(()));
 
     let mut def = InterfaceDefinition::<Ty>::new();
-    I::define_members(&mut def);
+    I::define_members_in_realm(&mut def, secure_context);
+    // Step 1.1 of <https://webidl.spec.whatwg.org/#define-the-attributes>: If attr is not exposed in realm, then continue.
+    // Step 1.1 of <https://webidl.spec.whatwg.org/#define-the-operations>: If op is not exposed in realm, then continue.
+    // Step 1.1 of <https://webidl.spec.whatwg.org/#define-the-constants>: If const is not exposed in realm, then continue.
+    // Note: The three member lists are filtered here, before the define
+    // algorithms iterate them.
+    def.attributes
+        .retain(|attribute| member_exposed(attribute.exposed, exposure));
+    def.operations
+        .retain(|operation| member_exposed(operation.exposed, exposure));
+    def.constants
+        .retain(|constant| member_exposed(constant.exposed, exposure));
     let proto_val = Ty::value_from_object(proto.clone());
 
     // <https://webidl.spec.whatwg.org/#dfn-class-string>

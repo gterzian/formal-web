@@ -16,6 +16,10 @@
 // structured serialize/deserialize flows.)
 #![allow(dead_code)]
 
+use crate::fileapi::{Blob, File};
+use crate::filesystem::handle::locator_from_js_value;
+use crate::filesystem::realm::make_handle_object;
+use crate::webidl::bindings::create_interface_instance;
 use std::collections::HashMap;
 
 use ipc_messages::safe_passing_of_structured_data::{
@@ -446,7 +450,41 @@ fn structured_serialize_internal_walk(
     }
 
     // Step 19: Otherwise, if value is a platform object that is a serializable object.
-    // TODO: Check registered [Serializable] platform objects.
+    // Note: Blob, File and FileSystemHandle are the registered serializable platform objects.
+    if let Some(blob) = ec
+        .with_object_any(&object)
+        .and_then(|data| data.downcast_ref::<Blob>().cloned())
+    {
+        return Ok(memoize(
+            memory,
+            &object,
+            SerializedRecord::Blob(blob.serialized()),
+            ec,
+        ));
+    }
+    if let Some(file) = ec
+        .with_object_any(&object)
+        .and_then(|data| data.downcast_ref::<File>().cloned())
+    {
+        return Ok(memoize(
+            memory,
+            &object,
+            SerializedRecord::File {
+                blob: file.blob.serialized(),
+                name: file.name.clone(),
+                last_modified: file.last_modified,
+            },
+            ec,
+        ));
+    }
+    if let Some(locator) = locator_from_js_value(value, ec) {
+        return Ok(memoize(
+            memory,
+            &object,
+            SerializedRecord::FileSystemHandle(locator),
+            ec,
+        ));
+    }
     // Step 20: Otherwise, if value is a platform object, then throw a "DataCloneError" DOMException.
     if ec.with_object_any(&object).is_some() {
         return Err(crate::webidl::data_clone_error_value(ec));
@@ -1333,6 +1371,23 @@ fn structured_deserialize_walk(
         SerializedRecord::PlatformObject { .. } => {
             return Err(crate::webidl::data_clone_error_value(ec));
         }
+        SerializedRecord::Blob(serialized_blob) => {
+            let blob = Blob::from_serialized(serialized_blob.clone());
+            let object = create_interface_instance::<Types, Blob>(blob, ec)?;
+            value = Types::value_from_object(object);
+        }
+        SerializedRecord::File {
+            blob,
+            name,
+            last_modified,
+        } => {
+            let file = File::from_serialized(blob.clone(), name.clone(), *last_modified);
+            let object = create_interface_instance::<Types, File>(file, ec)?;
+            value = Types::value_from_object(object);
+        }
+        SerializedRecord::FileSystemHandle(locator) => {
+            value = make_handle_object(locator.clone(), ec)?;
+        }
         // Back references resolve at step 2 (the memory map); a reference to
         // an index not yet built is a malformed record.
         SerializedRecord::BackReference(index) => {
@@ -1362,6 +1417,9 @@ fn structured_deserialize_walk(
             | SerializedRecord::SharedArrayBuffer { .. }
             | SerializedRecord::ArrayBuffer { .. }
             | SerializedRecord::ArrayBufferView { .. }
+            | SerializedRecord::Blob(_)
+            | SerializedRecord::File { .. }
+            | SerializedRecord::FileSystemHandle(_)
             | SerializedRecord::TransferredValue(_)
     );
     if needs_index && let Some(obj) = Types::value_as_object(&value) {

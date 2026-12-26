@@ -28,6 +28,7 @@ use super::{
     ReadRequest, ReadableStream, ReadableStreamController, ReadableStreamState, SourceMethod,
     TransformStream, range_error_value,
 };
+use crate::filesystem::realm::cancel_file_system_stream;
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -101,6 +102,10 @@ pub(crate) enum CancelAlgorithm {
     ReadableByteStreamTeeBranch1(GcCell<ByteTeeState>),
     ReadableByteStreamTeeBranch2(GcCell<ByteTeeState>),
     TransformStreamDefaultSourceCancel(TransformStream),
+    FileSystemBlob {
+        #[ignore_trace]
+        stream_id: u64,
+    },
 }
 
 impl CancelAlgorithm {
@@ -134,6 +139,7 @@ impl CancelAlgorithm {
             Self::TransformStreamDefaultSourceCancel(stream) => {
                 transform_stream_default_source_cancel_algorithm(stream.clone(), reason, ec)
             }
+            Self::FileSystemBlob { stream_id } => cancel_file_system_stream(*stream_id, ec),
         }
     }
 }

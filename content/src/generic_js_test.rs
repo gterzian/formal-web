@@ -718,14 +718,14 @@ mod tests {
     };
     use crate::html::{EnvironmentSettingsObject, SandboxingFlagSet};
     use crate::js::Engine;
-    use crate::webidl::bindings::register_interface_spec;
+    use crate::webidl::bindings::interface::register_interface_spec;
 
     /// Create an initialized engine context with the TestWidget interface registered.
     /// Returns the concrete engine type so callers can use both
     /// `ExecutionContext` and `JsEngine` trait methods.
     #[cfg(boa_backend)]
     fn setup() -> js_engine::boa::BoaContext {
-        use crate::webidl::bindings::{initialize_registry, register_interface_spec};
+        use crate::webidl::bindings::{initialize_registry, interface::register_interface_spec};
         use boa_engine::context::ContextBuilder;
         use js_engine::boa::BoaContext;
 
@@ -740,7 +740,7 @@ mod tests {
 
     #[cfg(v8_backend)]
     fn setup() -> js_engine::v8::V8Engine {
-        use crate::webidl::bindings::{initialize_registry, register_interface_spec};
+        use crate::webidl::bindings::{initialize_registry, interface::register_interface_spec};
         let mut engine = js_engine::v8::V8Engine::new();
         initialize_registry::<TestTypes>(&mut engine);
         register_interface_spec::<TestTypes, TestWidget, _>(&mut engine)

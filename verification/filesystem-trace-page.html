@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>File System trace</title>
+<base href="https://example.com/">
+<script>
+const workerSource = `
+(async () => {
+  try {
+    const directory = await navigator.storage.getDirectory();
+    const handle = await directory.getFileHandle("worker.txt", { create: true });
+    const access = await handle.createSyncAccessHandle();
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    access.write(bytes);
+    const target = new Uint8Array(4);
+    access.read(target);
+    access.close();
+    postMessage("done");
+  } catch (error) {
+    postMessage("error:" + (error && error.message));
+  } finally {
+    close();
+  }
+})();
+`;
+
+function runWorker() {
+  return new Promise((resolve) => {
+    const worker = new Worker(
+      "data:text/javascript," + encodeURIComponent(workerSource)
+    );
+    worker.onmessage = (event) => {
+      window.fileSystemTraceWorkerResult = event.data;
+      worker.terminate();
+      resolve(event.data);
+    };
+    worker.onerror = (event) => {
+      window.fileSystemTraceWorkerResult = "error:" + event.message;
+      resolve(window.fileSystemTraceWorkerResult);
+    };
+  });
+}
+
+async function run() {
+  try {
+    const directory = await navigator.storage.getDirectory();
+
+    const writeHandle = await directory.getFileHandle("write.txt", { create: true });
+    const writable = await writeHandle.createWritable({ keepExistingData: false });
+    await writable.write("first");
+    await writable.close();
+
+    const file = await writeHandle.getFile();
+
+    const copyHandle = await directory.getFileHandle("copy.txt", { create: true });
+    const copyWritable = await copyHandle.createWritable();
+    await copyWritable.write(file);
+    await copyWritable.close();
+
+    const rejectHandle = await directory.getFileHandle("reject.txt", { create: true });
+    const rejectWritable = await rejectHandle.createWritable();
+    try {
+      await rejectWritable.write({ type: "write" });
+      window.fileSystemTraceError = "rejected write succeeded";
+    } catch (_) {
+      // The rejected chunk errors the stream and releases its lock.
+    }
+
+    const abortHandle = await directory.getFileHandle("abort.txt", { create: true });
+    const abortWritable = await abortHandle.createWritable();
+    await abortWritable.abort();
+
+    const reader = file.stream().getReader();
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) {
+        break;
+      }
+    }
+
+    const cancelReader = file.stream().getReader();
+    await cancelReader.read();
+    await cancelReader.cancel();
+
+    await directory.removeEntry("reject.txt");
+    window.fileSystemTraceWorkerResult = await runWorker();
+  } catch (error) {
+    window.fileSystemTraceError = String(error && error.message ? error.message : error);
+  }
+}
+
+run();
+</script>

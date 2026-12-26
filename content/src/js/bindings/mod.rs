@@ -1,9 +1,14 @@
 pub(crate) mod compression;
 pub(crate) mod dom;
 pub(crate) mod encoding;
+pub(crate) mod fileapi;
+pub(crate) mod filelist;
+pub(crate) mod filesystem;
 pub(crate) mod html;
 pub(crate) mod indexeddb;
 pub(crate) mod initialization;
+pub(crate) mod response;
+pub(crate) mod storage;
 pub(crate) mod streams;
 pub(crate) mod testutils;
 pub(crate) mod ui_events;

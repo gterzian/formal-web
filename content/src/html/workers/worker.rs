@@ -1,15 +1,21 @@
-use ipc_messages::content::{Event as ContentEvent, WorkerId, WorkerOwner, WorkerRequest};
+use ipc_messages::content::{
+    Event as ContentEvent, WorkerId, WorkerOwner, WorkerRequest, WorkerScriptBlob,
+};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use log::error;
+use url_crate::Url;
+use uuid::Uuid;
 
 use super::dedicated_worker_agent::{
     DedicatedWorkerAgentConfig, WorkerEvent, WorkerInbound, run_a_worker,
 };
 use crate::dom::event::{EventTarget, EventTargetAccess};
+use crate::html::GlobalScope;
 use crate::html::structured_data::safe_passing_of_structured_data::structured_serialize_with_transfer;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
+use crate::storage::obtain_a_storage_key;
 use crate::webidl::syntax_error_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -176,9 +182,17 @@ impl Worker {
                     .ok_or_else(|| ec.new_type_error("worker constructor: no owner document"))?,
             ),
         };
+        let (script_body, script_blob) =
+            match resolve_blob_worker_script(&worker_url, &global_scope, network_process_token) {
+                Some(ResolvedWorkerBlobScript::Bytes(bytes)) => (Some(bytes), None),
+                Some(ResolvedWorkerBlobScript::Referenced(blob)) => (None, Some(blob)),
+                None => (None, None),
+            };
         let request = WorkerRequest {
             worker_id,
             script_url: worker_url.to_string(),
+            script_body,
+            script_blob,
             name,
             worker_type: worker_type.as_str().to_owned(),
             owner,
@@ -315,4 +329,35 @@ impl Worker {
             );
         }
     }
+}
+
+enum ResolvedWorkerBlobScript {
+    Bytes(Vec<u8>),
+    Referenced(WorkerScriptBlob),
+}
+
+fn resolve_blob_worker_script(
+    worker_url: &Url,
+    global_scope: &GlobalScope,
+    content_process: Uuid,
+) -> Option<ResolvedWorkerBlobScript> {
+    if worker_url.scheme() != "blob" {
+        return None;
+    }
+    let mut lookup_url = worker_url.clone();
+    lookup_url.set_fragment(None);
+    let blob = global_scope
+        .blob_url_store()
+        .borrow()
+        .get(lookup_url.as_str())
+        .cloned()?;
+    if let Some(bytes) = blob.memory_bytes() {
+        return Some(ResolvedWorkerBlobScript::Bytes(bytes));
+    }
+    let storage_key = obtain_a_storage_key(global_scope)?;
+    Some(ResolvedWorkerBlobScript::Referenced(WorkerScriptBlob {
+        content_process,
+        storage_key,
+        blob: blob.serialized(),
+    }))
 }

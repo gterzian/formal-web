@@ -3666,6 +3666,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "env_logger",
+ "getrandom 0.2.17",
  "ipc",
  "ipc_messages",
  "log",
@@ -3675,6 +3676,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "url",
  "url_session_sys",
  "uuid",

@@ -1,9 +1,13 @@
+#![recursion_limit = "512"]
+
 #[path = "../../webview/src/ui_event.rs"]
 #[allow(dead_code)]
 pub(crate) mod ui_event;
 
 pub mod css;
 pub(crate) mod fetch;
+pub(crate) mod fileapi;
+pub(crate) mod filesystem;
 pub mod infra;
 pub mod js;
 pub mod testutils;
@@ -26,6 +30,9 @@ pub mod webidl;
 
 use crate::dom::document::DocumentReadiness;
 use crate::dom::{EventTargetAccess, dispatch_with_path, fire_event, simple_path};
+use crate::fetch::BlobUrlContext;
+use crate::fileapi::filereader::{FileReaderTask, handle_file_reader_task};
+use crate::filesystem::handle_file_system_task;
 use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};
 use crate::html::document_providers::{
     AssetRequest, DocumentProviders, IframeMutationSteps, PaintDirty,
@@ -62,7 +69,11 @@ use crate::js::Engine;
 use crate::js::downcast::{
     event_target_from_js_object, try_with_event_target_mut, with_cloned_platform_mut,
 };
-use crate::js::platform_objects::{document_object, resolve_element_object, with_global_scope};
+use crate::js::platform_objects::{
+    document_object, log_tla_event_with_environment, log_tla_event_with_environment_for_scope,
+    resolve_element_object, with_global_scope,
+};
+use crate::storage::obtain_a_storage_key;
 use crate::ui_event::deserialize_ui_event;
 #[cfg(all(boa_backend, feature = "wasm"))]
 use crate::wasm::{WasmResult, compile_continuation, compile_rejection, instantiate_continuation};
@@ -75,6 +86,7 @@ use blitz_traits::net::Request;
 use blitz_traits::shell::{ClipboardError, ColorScheme, ShellProvider, Viewport};
 use data_url::DataUrl;
 use html5ever::local_name;
+use ipc_messages::filesystem::FileSystemRequest;
 use js_engine::{EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
@@ -96,6 +108,7 @@ use ipc_messages::content::{
     ResourcePartitionKey, ScriptEvaluationResult, TitleChanged, TraversableViewport, UserScript,
     ViewportSnapshot, WebviewId, WindowTimerKey, WorkerId, WorkerOwner,
 };
+use ipc_messages::filesystem::FileSystemTask;
 use ipc_messages::graphics::{DecodedImage, GraphicsCommand, ImageFormat};
 use ipc_messages::indexeddb::{IdbTask, IndexedDbRequest};
 use ipc_messages::media::{
@@ -777,6 +790,7 @@ impl ContentProcess {
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender.clone());
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
                 global_scope.set_trace_sender(trace_sender.clone());
@@ -832,6 +846,25 @@ impl ContentProcess {
     ) -> Result<(), String> {
         let queue = settings.realm_execution_context.realm_job_queue();
         providers.set_job_queue(queue);
+        let blob_url = with_global_scope(
+            &mut settings.realm_execution_context,
+            |global_scope, _ec| {
+                let store = global_scope.blob_url_store();
+                let content_process = global_scope.network_process_token();
+                let storage_key = obtain_a_storage_key(global_scope);
+                Ok(content_process
+                    .zip(storage_key)
+                    .map(|(content_process, storage_key)| BlobUrlContext {
+                        store,
+                        content_process,
+                        storage_key,
+                    }))
+            },
+        )
+        .map_err(|error| format!("failed to read blob URL context: {}", error.display()))?;
+        if let Some(blob_url) = blob_url {
+            providers.set_blob_url_context(blob_url);
+        }
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
@@ -1005,6 +1038,15 @@ impl ContentProcess {
             "request remote fetch handler={} method={} url={}",
             handler_id, request.method, request.url,
         ));
+        let document_id = match &pending {
+            PendingNetworkHandler::Asset { document_id, .. }
+            | PendingNetworkHandler::Image { document_id, .. }
+            | PendingNetworkHandler::DeferredScript { document_id, .. } => Some(*document_id),
+        };
+        let blob_url = document_id
+            .and_then(|document_id| self.documents.get(&document_id))
+            .and_then(|document| document.providers.as_ref())
+            .and_then(|providers| providers.blob_url_context());
         let context = FetchContext {
             event_loop_id: self.event_loop_id,
             navigable_id,
@@ -1013,6 +1055,7 @@ impl ContentProcess {
             network_extension_sender: &self.network_extension_sender,
             embedder_schemes: self.embedder_schemes.as_ref(),
             local_state: &self.local_state,
+            blob_url,
         };
         fetch(
             &context,
@@ -2049,6 +2092,7 @@ impl ContentProcess {
             let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
             with_global_scope(settings.ec(), |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender);
                 global_scope.set_trace_sender(trace_sender);
                 global_scope.set_worker_owner_inbox(worker_event_sender);
@@ -2526,6 +2570,36 @@ impl ContentProcess {
                 error!(
                     "failed to force-close IndexedDB connections for destroyed document: {error:?}"
                 );
+            }
+            if let Err(error) =
+                with_global_scope(content_document.settings.ec(), |global_scope, _ec| {
+                    let Some(sender) = global_scope.network_extension_sender() else {
+                        return Ok(());
+                    };
+                    let Some(content_process) = global_scope.network_process_token() else {
+                        return Ok(());
+                    };
+                    let Some(env) = global_scope.file_system_environment_id() else {
+                        return Ok(());
+                    };
+                    log_tla_event_with_environment_for_scope(
+                        global_scope,
+                        "FileSystem",
+                        "Unload",
+                        Vec::new(),
+                    );
+                    if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
+                        FileSystemRequest::ReleaseEnvironment {
+                            content_process,
+                            env,
+                        },
+                    )) {
+                        error!("failed to send file system environment release: {send_error}");
+                    }
+                    Ok(())
+                })
+            {
+                error!("failed to release file system locks for destroyed document: {error:?}");
             }
             if self
                 .active_documents_by_traversable
@@ -5342,6 +5416,12 @@ impl ContentProcess {
             Task::FireDomContentLoaded { document_id } => self.fire_dom_content_loaded(document_id),
             Task::CompleteLoad { document_id } => self.complete_load(document_id),
             Task::RunIndexedDb { document_id, task } => self.run_indexed_db_task(document_id, task),
+            Task::RunFileSystem { document_id, task } => {
+                self.run_file_system_task(document_id, task)
+            }
+            Task::RunFileReader { document_id, task } => {
+                self.run_file_reader_task(document_id, task)
+            }
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -5380,6 +5460,41 @@ impl ContentProcess {
         handle_indexed_db_task(task, ec).map_err(|error| {
             format!(
                 "IndexedDB task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
+    fn run_file_reader_task(
+        &mut self,
+        document_id: DocumentId,
+        task: FileReaderTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        handle_file_reader_task(task, ec).map_err(|error| {
+            format!(
+                "FileReader task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
+    fn run_file_system_task(
+        &mut self,
+        document_id: DocumentId,
+        task: FileSystemTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        log_tla_event_with_environment(ec, "FileSystem", "RunTask", Vec::new());
+        handle_file_system_task(task, ec).map_err(|error| {
+            format!(
+                "file system task failed: {}",
                 ec.to_rust_string(error).unwrap_or_default()
             )
         })
@@ -6051,6 +6166,10 @@ impl ContentProcess {
                 queue_a_database_task(&self.task_queue, document_id, task);
                 Ok(true)
             }
+            Command::FileSystemTask { document_id, task } => {
+                queue_a_file_system_task(&self.task_queue, document_id, task);
+                Ok(true)
+            }
             ContentBootstrap { .. } => {
                 // Handled before the event loop in run_content_process.
                 debug_assert!(false, "ContentBootstrap should not reach handle_command");
@@ -6380,4 +6499,12 @@ fn fire_event_at_window(
     dispatch_with_path(ec, &path, event)
         .map(|_| ())
         .map_err(|error| format!("failed to dispatch event: {error:?}"))
+}
+
+pub(crate) fn queue_a_file_system_task(
+    task_queue: &TaskQueue,
+    document_id: DocumentId,
+    task: FileSystemTask,
+) {
+    task_queue.queue_a_task(Task::RunFileSystem { document_id, task });
 }

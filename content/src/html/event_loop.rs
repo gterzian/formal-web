@@ -1,3 +1,5 @@
+use crate::fileapi::filereader::FileReaderTask;
+use ipc_messages::filesystem::FileSystemTask;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -158,6 +160,19 @@ pub(crate) enum Task {
     RunIndexedDb {
         document_id: DocumentId,
         task: IdbTask,
+    },
+
+    /// A task queued by the File System or File API parallel steps in the
+    /// network process (storage tasks and file reading tasks).
+    RunFileSystem {
+        document_id: DocumentId,
+        task: FileSystemTask,
+    },
+
+    /// A FileReader event task on the file reading task source.
+    RunFileReader {
+        document_id: DocumentId,
+        task: FileReaderTask,
     },
 }
 

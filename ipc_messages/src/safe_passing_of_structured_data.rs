@@ -12,6 +12,7 @@
 //! boundary in both directions (the source content process serializes, the
 //! target content process deserializes).
 
+use crate::filesystem::{SerializedBlob, SerializedBlobPart, SignedLocator};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -102,6 +103,16 @@ pub enum SerializedRecord {
     },
     /// { [[Type]]: "Object" }
     Object(Vec<(Vec<u16>, SerializedRecord)>),
+    /// <https://w3c.github.io/FileAPI/#serializing-a-blob>
+    Blob(SerializedBlob),
+    /// <https://w3c.github.io/FileAPI/#file-section>
+    File {
+        blob: SerializedBlob,
+        name: String,
+        last_modified: i64,
+    },
+    /// <https://fs.spec.whatwg.org/#filesystemhandle>
+    FileSystemHandle(SignedLocator),
     /// A back-reference to a record that was serialized earlier in the
     /// graph, by its memory-map index: a cyclic or shared (DAG) object is
     /// serialized once and every other occurrence becomes this reference.
@@ -132,6 +143,41 @@ pub enum SerializedRecord {
 /// `BackReference(index)` resolves to the record at `index`.
 pub struct SerializedRecordGraph<'a> {
     records: Vec<&'a SerializedRecord>,
+}
+
+impl SerializedRecord {
+    /// Whether any part of this record holds a net file reference, so the
+    /// value needs copying on the file system queue before storage.
+    pub fn contains_file_reference(&self) -> bool {
+        match self {
+            SerializedRecord::Blob(blob) => blob
+                .byte_sequence
+                .iter()
+                .any(|part| matches!(part, SerializedBlobPart::File { .. })),
+            SerializedRecord::File { blob, .. } => blob
+                .byte_sequence
+                .iter()
+                .any(|part| matches!(part, SerializedBlobPart::File { .. })),
+            SerializedRecord::Map(entries) => entries.iter().any(|(key, value)| {
+                key.contains_file_reference() || value.contains_file_reference()
+            }),
+            SerializedRecord::Set(entries) => entries
+                .iter()
+                .any(SerializedRecord::contains_file_reference),
+            SerializedRecord::Array { properties, .. } | SerializedRecord::Object(properties) => {
+                properties
+                    .iter()
+                    .any(|(_, value)| value.contains_file_reference())
+            }
+            SerializedRecord::Error { cause, .. } => cause
+                .as_ref()
+                .is_some_and(|cause| cause.contains_file_reference()),
+            SerializedRecord::PlatformObject { fields, .. } => fields
+                .values()
+                .any(SerializedRecord::contains_file_reference),
+            _ => false,
+        }
+    }
 }
 
 impl<'a> SerializedRecordGraph<'a> {
@@ -186,6 +232,9 @@ impl<'a> SerializedRecordGraph<'a> {
             }
             SerializedRecord::Primitive(_)
             | SerializedRecord::PlatformObject { .. }
+            | SerializedRecord::Blob(_)
+            | SerializedRecord::File { .. }
+            | SerializedRecord::FileSystemHandle(_)
             | SerializedRecord::BackReference(_)
             | SerializedRecord::TransferredValue(_) => {}
         }

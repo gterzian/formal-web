@@ -1,3 +1,4 @@
+use crate::html::Navigator;
 use log::error;
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,6 +15,7 @@ use url_crate::Url;
 use crate::js::{Engine, Types};
 
 type JsValue = <Types as JsTypes>::JsValue;
+type JsObject = <Types as JsTypes>::JsObject;
 
 /// The state `postMessage` reads out of the incumbent realm's global scope.
 type IncumbentRealmState = (
@@ -44,6 +46,9 @@ pub struct Window {
 
     /// <https://html.spec.whatwg.org/#global-object>
     pub global_scope: GlobalScope,
+
+    /// <https://html.spec.whatwg.org/#the-navigator-object>
+    pub(crate) navigator_object: js_engine::gc::GcCell<Option<JsObject>>,
 }
 
 impl EventTargetAccess for Window {
@@ -57,7 +62,28 @@ impl Window {
         Self {
             event_target: EventTarget::new(ec),
             global_scope,
+            navigator_object: js_engine::gc::gc_cell_new(None, ec),
         }
+    }
+
+    /// <https://html.spec.whatwg.org/#the-navigator-object>
+    pub(crate) fn navigator_value(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Navigator, Types> {
+        // The navigator attribute must return the Navigator object, whose
+        // navigator object's associated Document is this's associated Document.
+        if let Some(navigator_object) = self.navigator_object.get(ec) {
+            let navigator = ec
+                .with_object_any(&navigator_object)
+                .and_then(|data| data.downcast_ref::<Navigator>().cloned())
+                .ok_or_else(|| ec.new_type_error("navigator object is not a Navigator"))?;
+            return Ok(navigator);
+        }
+        let navigator = Navigator::new();
+        let object = create_interface_instance::<Types, Navigator>(navigator.clone(), ec)?;
+        self.navigator_object.set(Some(object), ec);
+        Ok(navigator)
     }
 
     /// <https://html.spec.whatwg.org/#dom-open>
@@ -66,8 +92,9 @@ impl Window {
         url: &str,
         target: &str,
         features: &str,
-        ec: &mut dyn ExecutionContext<crate::js::Types>,
-    ) -> Completion<JsValue, crate::js::Types> {
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // The open(url, target, features) method steps are to run the window open steps with url, target, and features.
         let Some(event_sender) = self.global_scope.event_sender() else {
             return Ok(ec.value_null());
         };
@@ -275,8 +302,10 @@ impl Window {
         &self,
         message: JsValue,
         options: PostMessageOptions,
-        ec: &mut dyn ExecutionContext<crate::js::Types>,
-    ) -> Completion<(), crate::js::Types> {
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // The Window interface's postMessage(message, targetOrigin, transfer) method steps are to run the window post message steps given this, message, and «[ "targetOrigin" → targetOrigin, "transfer" → transfer ]».
+        // The Window interface's postMessage(message, options) method steps are to run the window post message steps given this, message, and options.
         let target_navigable_id = self
             .global_scope
             .source_navigable_id()
@@ -397,8 +426,8 @@ pub(crate) fn window_post_message_steps(
     target_navigable_id: NavigableId,
     message: JsValue,
     options: PostMessageOptions,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<(), crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
     // Step 1: Let targetRealm be targetWindow's realm.
     // Note: The target realm is resolved in the target content process, which
     // owns the targetWindow's realm; the deserialization of step 8.4 runs
@@ -473,7 +502,7 @@ pub(crate) fn window_post_message_steps(
 
 /// <https://html.spec.whatwg.org/#window-open-steps>
 pub(crate) fn window_open_steps(
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
+    ec: &mut dyn ExecutionContext<Types>,
     url: &str,
     target: &str,
     features: &str,

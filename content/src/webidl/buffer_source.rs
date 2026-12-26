@@ -98,6 +98,83 @@ pub(crate) fn convert_js_to_buffer_source(
 }
 
 impl AllowSharedBufferSource {
+    /// <https://webidl.spec.whatwg.org/#buffersource-byte-length>
+    pub(crate) fn byte_length(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<usize, Types> {
+        match self {
+            Self::ArrayBuffer(buffer) => Ok(ec.array_buffer_byte_length(buffer) as usize),
+            Self::SharedArrayBuffer(buffer) => {
+                let object = Types::object_from_shared_array_buffer(buffer.clone());
+                let value = Types::value_from_object(object);
+                let realm = ec.current_realm();
+                let intrinsics = ec.realm_intrinsics(&realm);
+                let view = ec.construct(intrinsics.uint8_array, &[value], None)?;
+                let typed = Types::object_as_typed_array(&view)
+                    .ok_or_else(|| ec.new_type_error("Uint8Array construction failed"))?;
+                Ok(ec.typed_array_byte_length(&typed)? as usize)
+            }
+            Self::TypedArray(view) => Ok(ec.typed_array_byte_length(view)? as usize),
+            Self::DataView(view) => Ok(ec.data_view_byte_length(view)? as usize),
+        }
+    }
+
+    /// <https://webidl.spec.whatwg.org/#arraybuffer-write>
+    pub(crate) fn write_bytes(
+        &self,
+        starting_offset: usize,
+        bytes: &[u8],
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        match self {
+            Self::ArrayBuffer(buffer) => {
+                if ec.array_buffer_data(buffer).is_none() {
+                    return Ok(());
+                }
+                ec.set_buffer_bytes(buffer, starting_offset as u64, bytes)
+            }
+            Self::SharedArrayBuffer(buffer) => {
+                let object = Types::object_from_shared_array_buffer(buffer.clone());
+                let value = Types::value_from_object(object);
+                let realm = ec.current_realm();
+                let intrinsics = ec.realm_intrinsics(&realm);
+                let view = ec.construct(intrinsics.uint8_array, &[value], None)?;
+                let typed = Types::object_as_typed_array(&view)
+                    .ok_or_else(|| ec.new_type_error("Uint8Array construction failed"))?;
+                let bytes_view = Uint8Array(typed);
+                bytes_view.write_bytes(starting_offset, bytes, ec)
+            }
+            Self::TypedArray(view) => {
+                if let Ok(buffer) = ec.typed_array_buffer(view)
+                    && ec.array_buffer_data(&buffer).is_some()
+                {
+                    let byte_offset = ec.typed_array_byte_offset(view)? as usize;
+                    return ec.set_buffer_bytes(
+                        &buffer,
+                        (byte_offset + starting_offset) as u64,
+                        bytes,
+                    );
+                }
+                let view_object = Types::object_from_typed_array(view.clone());
+                for (index, byte) in bytes.iter().enumerate() {
+                    let key = ec.property_key_from_index((starting_offset + index) as u32);
+                    let value = ec.value_from_number(f64::from(*byte));
+                    ec.set(view_object.clone(), key, value, true)?;
+                }
+                Ok(())
+            }
+            Self::DataView(view) => {
+                let buffer = ec.data_view_buffer(view)?;
+                let byte_offset = ec.data_view_byte_offset(view)? as usize;
+                if ec.array_buffer_data(&buffer).is_none() {
+                    return Ok(());
+                }
+                ec.set_buffer_bytes(&buffer, (byte_offset + starting_offset) as u64, bytes)
+            }
+        }
+    }
+
     /// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
     pub(crate) fn get_a_copy_of_the_buffer_source(
         &self,

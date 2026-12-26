@@ -1,3 +1,6 @@
+use crate::js::Types;
+use js_engine::{Completion, ExecutionContext, JsTypes};
+
 mod readablebytestreamcontroller;
 mod readablestream;
 mod readablestreamasynciterator;
@@ -19,6 +22,7 @@ pub(crate) use readablebytestreamcontroller::{
 };
 pub use readablebytestreamcontroller::{ReadableByteStreamController, ReadableStreamBYOBRequest};
 pub use readablestream::ReadableStream;
+pub(crate) use readablestream::create_readable_byte_stream;
 pub(crate) use readablestream::{
     PipeToState, construct_readable_stream, readable_stream_add_read_request,
     readable_stream_close, readable_stream_error, readable_stream_from_iterable,
@@ -59,7 +63,55 @@ pub(crate) use transformstream::{
 };
 pub use transformstream::{TransformStream, TransformStreamDefaultController};
 pub use writablestream::WritableStream;
-pub(crate) use writablestream::{construct_writable_stream, with_writable_stream_ref};
+pub(crate) use writablestream::{
+    construct_writable_stream, create_writable_stream_with_prototype, with_writable_stream_ref,
+};
+
+type NativeJsValue = <Types as JsTypes>::JsValue;
+
+pub(crate) fn enqueue_chunk_into_readable_stream(
+    stream: &ReadableStream,
+    chunk: NativeJsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let Some(controller) = stream.controller_slot(ec) else {
+        return Ok(());
+    };
+    if let Some(byte) = controller.as_byte_controller() {
+        byte.enqueue(chunk, ec)
+    } else {
+        controller.as_default_controller().enqueue(chunk, ec)
+    }
+}
+
+pub(crate) fn close_readable_stream_from_native(
+    stream: &ReadableStream,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let Some(controller) = stream.controller_slot(ec) else {
+        return Ok(());
+    };
+    if let Some(byte) = controller.as_byte_controller() {
+        byte.close(ec)
+    } else {
+        controller.as_default_controller().close(ec)
+    }
+}
+
+pub(crate) fn error_readable_stream_from_native(
+    stream: &ReadableStream,
+    error: NativeJsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let Some(controller) = stream.controller_slot(ec) else {
+        return Ok(());
+    };
+    if let Some(byte) = controller.as_byte_controller() {
+        byte.error(error, ec)
+    } else {
+        controller.as_default_controller().error(error, ec)
+    }
+}
 pub use writablestreamdefaultcontroller::WritableStreamDefaultController;
 pub(crate) use writablestreamdefaultcontroller::{
     AbortAlgorithm, CloseAlgorithm, StartAlgorithm as WritableStartAlgorithm, WriteAlgorithm,

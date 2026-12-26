@@ -1159,7 +1159,7 @@ fn create_readable_stream_object(
 }
 
 /// <https://streams.spec.whatwg.org/#abstract-opdef-createreadablebytestream>
-fn create_readable_byte_stream(
+pub(crate) fn create_readable_byte_stream(
     start_algorithm: StartAlgorithm,
     pull_algorithm: PullAlgorithm,
     cancel_algorithm: CancelAlgorithm,

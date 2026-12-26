@@ -4,7 +4,9 @@
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
+use crate::fileapi::blob::blob_from_js_value;
 use crate::js::Types;
+use crate::js::platform_objects::with_global_scope;
 use crate::url::{Url, UrlSearchParams, UrlSearchParamsInit};
 use crate::webidl::bindings::{
     AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface, create_interface_instance,
@@ -241,6 +243,24 @@ impl WebIdlInterface<Types> for Url {
             id: "parse",
             length: 1,
             method: parse_method,
+            static_: true,
+            unforgeable: false,
+            promise_type: false,
+            exposed: None,
+        });
+        def.add_operation(OperationDef {
+            id: "createObjectURL",
+            length: 1,
+            method: create_object_url_method,
+            static_: true,
+            unforgeable: false,
+            promise_type: false,
+            exposed: None,
+        });
+        def.add_operation(OperationDef {
+            id: "revokeObjectURL",
+            length: 1,
+            method: revoke_object_url_method,
             static_: true,
             unforgeable: false,
             promise_type: false,
@@ -752,4 +772,38 @@ fn params_to_string_method(
 ) -> Completion<JsValue, Types> {
     let params = downcast::<UrlSearchParams>(this, ec, "URLSearchParams")?;
     Ok(js_string(&params.serialize(), ec))
+}
+
+fn create_object_url_method(
+    _this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let Some(value) = args.first() else {
+        return Err(ec.new_type_error("createObjectURL requires an object"));
+    };
+    let Some(blob) = blob_from_js_value(value, ec) else {
+        return Err(ec.new_type_error("argument is not a Blob or MediaSource"));
+    };
+    let url = with_global_scope(ec, |global_scope, _ec| {
+        Ok(global_scope.add_blob_url(blob.clone()))
+    })?;
+    Ok(js_string(&url, ec))
+}
+
+fn revoke_object_url_method(
+    _this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let value = args
+        .first()
+        .cloned()
+        .ok_or_else(|| ec.new_type_error("revokeObjectURL requires a URL"))?;
+    let url = convert_js_to_usv_string(value, ec)?.to_rust_string();
+    with_global_scope(ec, |global_scope, _ec| {
+        global_scope.remove_blob_url(&url);
+        Ok(())
+    })?;
+    Ok(ec.value_undefined())
 }

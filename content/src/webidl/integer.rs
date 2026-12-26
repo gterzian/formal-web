@@ -24,6 +24,24 @@ pub(crate) fn enforce_range_unsigned_long_long(
     Ok(rounded as u64)
 }
 
+/// <https://webidl.spec.whatwg.org/#js-to-unsigned-long-long>
+pub(crate) fn convert_js_to_unsigned_long_long(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<u64, Types> {
+    // Step 1: "Let x be ? ConvertToInt(V, 64, \"unsigned\")."
+    // Note: the non-[EnforceRange] branch of ConvertToInt wraps modulo 2^64;
+    // NaN and the infinities convert to 0.
+    let number = ec.to_number(value.clone())?;
+    if !number.is_finite() || number == 0.0 {
+        return Ok(0);
+    }
+    let modulo = 18_446_744_073_709_551_616.0_f64;
+    let wrapped = number.trunc().rem_euclid(modulo);
+    // Step 2: "Return the IDL unsigned long long value that represents the same numeric value as x."
+    Ok(wrapped as u64)
+}
+
 /// <https://webidl.spec.whatwg.org/#js-to-unsigned-long>
 pub(crate) fn enforce_range_unsigned_long(
     value: &JsValue,

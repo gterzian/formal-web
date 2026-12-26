@@ -29,6 +29,12 @@ compiled on Apple).
 The root build prebuilds `formal-web-net` with the platform default backend
 (see `build.rs`).
 
+## File System storage
+
+The file system queue runs in `net/src/filesystem/` on its own manager thread.
+Its on-disk layout, signed locators, lock invariants and asynchronous Indexed
+Database copy path are documented in `net/src/filesystem/README.md`.
+
 ### Session partitioning by event loop
 
 Each backend keeps one session per

@@ -1,8 +1,13 @@
 # content/src/storage
 
-Implements the storage key algorithms of <https://storage.spec.whatwg.org/>.
-Storage keys are the partition identity used by Indexed Database and future
-storage endpoints.
+Implements the storage key algorithms of <https://storage.spec.whatwg.org/>
+and the `StorageManager` object exposed as `navigator.storage`.  Storage keys
+are the partition identity used by Indexed Database and the File System
+Standard; `StorageManager.getDirectory()` is implemented in
+`content/src/filesystem/` and its request path runs on the file system queue.
+
+Remaining work: `StorageManager.persisted()`, `persist()`, `estimate()` and the
+quota/eviction parts of the Storage Standard are not implemented.
 
 ## Known discrepancy
 

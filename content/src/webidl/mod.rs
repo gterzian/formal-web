@@ -1,7 +1,7 @@
 mod array_index;
 mod async_iterable;
 pub(crate) mod bindings;
-mod buffer_source;
+pub(crate) mod buffer_source;
 mod callback;
 pub(crate) mod dictionary;
 pub(crate) mod dom_exception;
@@ -17,7 +17,8 @@ pub(crate) use array_index::is_array_index_key;
 pub(crate) use async_iterable::{AsyncValueIterable, create_value_async_iterator};
 pub(crate) use buffer_source::{
     AllowSharedBufferSource, Uint8Array, convert_js_to_allow_shared_buffer_source,
-    convert_js_to_buffer_source, convert_js_to_uint8_array, create_uint8_array_from_bytes,
+    convert_js_to_buffer_source, convert_js_to_uint8_array, create_array_buffer_from_bytes,
+    create_uint8_array_from_bytes,
 };
 #[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) use buffer_source::{get_a_copy_of_the_buffer_source, is_buffer_source};
@@ -39,7 +40,9 @@ pub(crate) use dom_exception::{
     data_clone_error_value, invalid_state_error_value, not_supported_error_value,
     security_error_value, syntax_error_value,
 };
-pub(crate) use integer::{enforce_range_unsigned_long, enforce_range_unsigned_long_long};
+pub(crate) use integer::{
+    convert_js_to_unsigned_long_long, enforce_range_unsigned_long, enforce_range_unsigned_long_long,
+};
 pub(crate) use iterable::{PairIterable, define_pair_iteration_methods};
 pub(crate) use promise::{
     mark_promise_as_handled, promise_from_value, rejected_promise, rejected_promise_from_error,

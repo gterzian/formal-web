@@ -39,6 +39,7 @@ mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
 mod navigator;
+pub(crate) use navigator::Navigator;
 pub(crate) mod page_transition_event;
 pub(crate) mod sandboxing;
 pub(crate) mod spin_the_event_loop;
@@ -54,7 +55,7 @@ use blitz_dom::{BaseDocument, DocumentConfig};
 use ipc::IpcSender;
 use ipc_messages::content::{
     BrowsingContextCreationKind, BrowsingContextCreationRequest, DocumentId, Event as ContentEvent,
-    FrameId, NavigableId, NavigateRequest, NavigationId, UserNavigationInvolvement,
+    EventLoopId, FrameId, NavigableId, NavigateRequest, NavigationId, UserNavigationInvolvement,
 };
 
 pub(crate) use activation_behavior::ActivationBehavior;
@@ -618,6 +619,7 @@ pub(crate) fn create_a_new_realm(
                 if let Some(event_loop_id) = event_loop_id {
                     global_scope.set_event_loop_id(event_loop_id);
                 }
+                global_scope.set_file_system_environment_id(EventLoopId::new());
                 if let Some(content_command_sender) = content_command_sender {
                     global_scope.set_content_command_sender(content_command_sender);
                 }

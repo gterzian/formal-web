@@ -1,5 +1,9 @@
 //! <https://storage.spec.whatwg.org/>
 
+mod manager;
+
+pub(crate) use manager::StorageManager;
+
 use ipc_messages::origin::Origin;
 
 use crate::html::GlobalScope;

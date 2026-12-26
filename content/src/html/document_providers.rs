@@ -20,7 +20,7 @@ use log::error;
 use style::stylesheets::Origin;
 use url_crate::Url;
 
-use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
+use crate::fetch::{BlobUrlContext, FetchContext, InternalFetchRequest, fetch};
 use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};
 use crate::html::images_processing_model::{ImageFetchSink, ImageRegistry, draws_an_embed_layer};
 use crate::js::{RealmJob, RealmJobQueue};
@@ -203,6 +203,7 @@ pub(crate) struct DocumentProviders {
     /// (<https://html.spec.whatwg.org/#queue-a-microtask>).  Set once the
     /// document's realm exists.
     job_queue: RefCell<Option<RealmJobQueue>>,
+    blob_url_context: RefCell<Option<BlobUrlContext>>,
     paint_dirty: Rc<PaintDirty>,
 }
 
@@ -237,6 +238,7 @@ impl DocumentProviders {
             image_registry,
             load_state,
             job_queue: RefCell::new(None),
+            blob_url_context: RefCell::new(None),
             paint_dirty,
         }
     }
@@ -245,6 +247,14 @@ impl DocumentProviders {
     /// document.
     pub(crate) fn set_job_queue(&self, queue: RealmJobQueue) {
         self.job_queue.borrow_mut().replace(queue);
+    }
+
+    pub(crate) fn set_blob_url_context(&self, context: BlobUrlContext) {
+        self.blob_url_context.borrow_mut().replace(context);
+    }
+
+    pub(crate) fn blob_url_context(&self) -> Option<BlobUrlContext> {
+        self.blob_url_context.borrow().clone()
     }
 
     /// Queue a microtask in the realm that owns this document.
@@ -387,6 +397,7 @@ impl DocumentProviders {
             network_extension_sender: &self.network_extension_sender,
             embedder_schemes: self.embedder_schemes.as_ref(),
             local_state: &self.local_state,
+            blob_url: self.blob_url_context(),
         };
         if let Err(error) = fetch(
             &context,

@@ -6,6 +6,7 @@
 use crate::dom::{
     AbortController, AbortSignal, Document, Element, Event, EventTarget, HasEvent, Node,
 };
+use crate::fileapi::FileReader;
 use crate::html::{
     CanvasRenderingContext2D, DedicatedWorkerGlobalScope, HTMLAnchorElement, HTMLCanvasElement,
     HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement,
@@ -121,6 +122,7 @@ fn with_platform_event_target_mut<R>(
         return Some(f(target_value));
     }
     target!(MessagePort, port, port.event_target);
+    target!(FileReader, reader, reader.event_target);
     target!(IdbRequest, request, request.event_target);
     target!(IdbOpenDBRequest, request, request.request.event_target);
     target!(IdbDatabase, database, database.event_target);
@@ -200,6 +202,7 @@ fn with_platform_reflector_slot_mut<R>(
         return Some(f(&mut target_value.reflector));
     }
     slot!(MessagePort, port, port.event_target);
+    slot!(FileReader, reader, reader.event_target);
     slot!(IdbRequest, request, request.event_target);
     slot!(IdbOpenDBRequest, request, request.request.event_target);
     slot!(IdbDatabase, database, database.event_target);
@@ -443,6 +446,8 @@ pub(crate) fn event_target_from_js_object(
             )
         } else if let Some(node) = data.downcast_ref::<Node>() {
             Some(node.event_target.clone())
+        } else if let Some(reader) = data.downcast_ref::<FileReader>() {
+            Some(reader.event_target.clone())
         } else if let Some(port) = data.downcast_ref::<MessagePort>() {
             Some(port.event_target.clone())
         } else if let Some(request) = data.downcast_ref::<IdbRequest>() {

@@ -1,10 +1,12 @@
 pub mod backend;
+mod filesystem;
 mod indexeddb;
 
 use backend::{Backend, FetchReply, NetworkBackend, NetworkPartitionKey};
 use ipc_messages::content::{
     Command as ContentCommand, DocumentFetchId, FetchRequest, FetchResponse,
 };
+use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request, Response, ResponseRecipient};
 use std::collections::HashMap;
 use std::env;
@@ -88,21 +90,34 @@ pub fn run_net_process_with_server(
     let mut pending: HashMap<Uuid, ResponseRecipient> = HashMap::new();
     let mut net_backend = Backend::new();
     let storage_root = storage_dir_from_args().unwrap_or_else(indexeddb::default_storage_root);
+    let mut file_system = filesystem::FileSystemHandle::spawn(storage_root.clone());
+    let (copy_completion_sender, copy_completion_receiver) =
+        crossbeam_channel::unbounded::<filesystem::CopyCompletion>();
+    let file_system_copy = file_system.copy_handle(copy_completion_sender);
     let mut indexed_db = indexeddb::IndexedDbHandle::spawn(
         storage_root,
         TLATracer::new("IndexedDB", "formal-web:net", None),
+        file_system_copy,
+        copy_completion_receiver,
     );
 
+    let mut sequence: u64 = 0;
     let loop_result: Result<(), String> = loop {
         crossbeam_channel::select! {
             recv(request_receiver) -> incoming => {
                 match incoming {
                     Ok(incoming) => {
+                        sequence += 1;
                         let request = incoming.payload;
                         match request {
                             Request::SetTraceSender(sender) => {
                                 indexed_db.set_tracer(TLATracer::new(
                                     "IndexedDB",
+                                    "formal-web:net",
+                                    sender.clone(),
+                                ));
+                                file_system.set_tracer(TLATracer::new(
+                                    "FileSystem",
                                     "formal-web:net",
                                     sender,
                                 ));
@@ -158,17 +173,62 @@ pub fn run_net_process_with_server(
                                     break Ok(());
                                 }
                             }
+                            Request::BlobFetch {
+                                request_id,
+                                content_process,
+                                storage_key,
+                                blob,
+                                final_url,
+                                content_type,
+                                reply_to,
+                            } => {
+                                log::debug!(
+                                    "[net] blob fetch request_id={request_id} url={final_url}"
+                                );
+                                pending.insert(request_id, reply_to);
+                                let request = filesystem::BlobFetchRequest {
+                                    request_id,
+                                    content_process,
+                                    storage_key,
+                                    blob,
+                                    final_url,
+                                    content_type,
+                                    reply: reply_sender.clone(),
+                                };
+                                if let Err(error) = file_system.read_blob_for_fetch(request)
+                                    && let Some(reply_to) = pending.remove(&request_id)
+                                    && let Err(route_error) = route_response(
+                                        request_id,
+                                        reply_to,
+                                        Err(error),
+                                        &ua_sender,
+                                    )
+                                {
+                                    log::error!("{route_error}");
+                                }
+                            }
                             Request::IndexedDb(indexeddb_request) => {
-                                indexed_db.handle_request(indexeddb_request);
+                                if matches!(
+                                    &indexeddb_request,
+                                    IndexedDbRequest::ExecuteRequest { .. }
+                                ) {
+                                    file_system.begin_barrier(sequence);
+                                }
+                                indexed_db.handle_request(indexeddb_request, sequence);
+                            }
+                            Request::FileSystem(request) => {
+                                file_system.handle_request(request, sequence);
                             }
                             Request::RegisterContentProcess { content_process } => {
                                 indexed_db.register_content_process(content_process);
+                                file_system.register_content_process(content_process);
                             }
                             Request::AuthorizeStorageKey {
                                 content_process,
                                 storage_key,
                             } => {
-                                indexed_db.authorize_storage_key(content_process, storage_key);
+                                indexed_db.authorize_storage_key(content_process, storage_key.clone());
+                                file_system.authorize_storage_key(content_process, storage_key);
                             }
                             Request::Shutdown => break Ok(()),
                         }
@@ -192,6 +252,7 @@ pub fn run_net_process_with_server(
         }
     };
     indexed_db.shutdown();
+    file_system.shutdown();
     loop_result
 }
 
