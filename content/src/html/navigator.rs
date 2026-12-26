@@ -1,4 +1,5 @@
 use js_engine::gc_struct;
+use std::thread;
 
 /// <https://html.spec.whatwg.org/#the-navigator-object>
 #[gc_struct]
@@ -44,7 +45,7 @@ impl Navigator {
         // number between 1 and the number of logical processors potentially
         // available to the user agent. If this cannot be determined, the
         // getter must return 1.
-        std::thread::available_parallelism()
+        thread::available_parallelism()
             .map(|parallelism| parallelism.get() as u64)
             .unwrap_or(1)
     }

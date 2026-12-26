@@ -59,10 +59,7 @@ fn rejected_promise_from_error_boa(
 /// Marker type for the `WebAssembly` namespace.
 struct WasmNamespace;
 
-/// <https://www.w3.org/TR/wasm-js-api/#webassembly-namespace>
-///
-/// The `WebAssembly` namespace object exposes validate, compile, instantiate,
-/// and the JSTag attribute.
+/// <https://webassembly.github.io/spec/js-api/#webassembly-namespace>
 impl WebIdlNamespace<crate::js::Types> for WasmNamespace {
     const NAME: &'static str = "WebAssembly";
 
@@ -117,10 +114,8 @@ impl WebIdlNamespace<crate::js::Types> for WasmNamespace {
     }
 }
 
-/// <https://webassembly.github.io/spec/js-api/#webassembly-namespace>
+/// Registers the WebAssembly namespace object and its `[LegacyNamespace]` interfaces.
 pub(crate) fn install_wasm_namespace(engine: &mut BoaContext) -> JsResult<()> {
-    // Step 1: "Let namespaceObject be OrdinaryObjectCreate(...)."
-    // Step 2-3: Define regular attributes and operations.
     register_namespace_spec::<crate::js::Types, WasmNamespace, BoaContext>(engine)
         .map_err(JsError::from_opaque)?;
 

@@ -1,3 +1,5 @@
+use crate::fileapi::filereader::FileReaderTask;
+use ipc_messages::filesystem::FileSystemTask;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -164,13 +166,13 @@ pub(crate) enum Task {
     /// network process (storage tasks and file reading tasks).
     RunFileSystem {
         document_id: DocumentId,
-        task: ipc_messages::filesystem::FileSystemTask,
+        task: FileSystemTask,
     },
 
-    /// A FileReader task on the file reading task source.
+    /// A FileReader event task on the file reading task source.
     RunFileReader {
         document_id: DocumentId,
-        task: crate::fileapi::filereader::FileReaderTask,
+        task: FileReaderTask,
     },
 }
 

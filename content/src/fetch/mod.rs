@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use url_crate::Url;
 use uuid::Uuid;
 
+use crate::fileapi::Blob;
 use crate::{LocalContentStateRef, PendingNetworkHandler};
 
 pub(crate) mod response;
@@ -123,7 +124,7 @@ impl InternalFetchRequest {
 
 #[derive(Clone)]
 pub(crate) struct BlobUrlContext {
-    pub(crate) store: Rc<RefCell<HashMap<String, crate::fileapi::Blob>>>,
+    pub(crate) store: Rc<RefCell<HashMap<String, Blob>>>,
     pub(crate) content_process: Uuid,
     pub(crate) storage_key: String,
 }
@@ -314,10 +315,10 @@ fn scheme_fetch(
                         });
                 }
             };
-            let media_type = if blob.media_type().is_empty() {
+            let type_ = if blob.type_().is_empty() {
                 String::from("application/octet-stream")
             } else {
-                blob.media_type()
+                blob.type_()
             };
             if let Some(bytes) = blob.memory_bytes() {
                 return context
@@ -327,7 +328,7 @@ fn scheme_fetch(
                         response: WireFetchResponse {
                             final_url: url.to_string(),
                             status: 200,
-                            content_type: media_type,
+                            content_type: type_,
                             body: bytes,
                         },
                     })
@@ -346,7 +347,7 @@ fn scheme_fetch(
                 storage_key: blob_context.storage_key.clone(),
                 blob: blob.serialized(),
                 final_url: url.to_string(),
-                content_type: media_type,
+                content_type: type_,
                 reply_to: ResponseRecipient::ContentProcess {
                     content_command_sender: context.content_command_sender.clone(),
                     handler_id,
@@ -428,29 +429,28 @@ fn scheme_fetch(
 fn data_url_processor(data_url: &Url) -> Result<(String, Vec<u8>), String> {
     // Step 1: Assert: dataURL’s scheme is "data".
     assert_eq!(data_url.scheme(), "data");
-    // Step 2: Let input be the result of running the URL serializer on dataURL with exclude fragment set to true.
+    // Step 2: Let input be the result of running the URL serializer on dataURL with exclude scheme and exclude fragment set to true.
     let mut input_url = data_url.clone();
     input_url.set_fragment(None);
-    // Step 3: Remove the leading "data:" from input.
-    // Step 4: Let position point at the start of input.
-    // Step 5: Let mimeType be the result of collecting a sequence of code points that are not equal to U+002C (,), given position.
-    // Step 6: Strip leading and trailing ASCII whitespace from mimeType.
-    // Step 7: If position is past the end of input, then return failure.
-    // Step 8: Advance position by 1.
-    // Step 9: Let encodedBody be the remainder of input.
-    // Step 10: Let body be the percent-decoding of encodedBody.
-    // Step 11: If mimeType ends with U+003B (;), followed by zero or more U+0020 SPACE, followed by an ASCII case-insensitive match for "base64", then:
-    // Step 11.1: Let stringBody be the isomorphic decode of body.
-    // Step 11.2: Set body to the forgiving-base64 decode of stringBody.
-    // Step 11.3: If body is failure, then return failure.
-    // Step 11.4: Remove the last 6 code points from mimeType.
-    // Step 11.5: Remove trailing U+0020 SPACE code points from mimeType, if any.
-    // Step 11.6: Remove the last U+003B (;) from mimeType.
-    // Step 12: If mimeType starts with ";", then prepend "text/plain" to mimeType.
-    // Step 13: Let mimeTypeRecord be the result of parsing mimeType.
-    // Step 14: If mimeTypeRecord is failure, then set mimeTypeRecord to text/plain;charset=US-ASCII.
-    // Step 15: Return a new data: URL struct whose MIME type is mimeTypeRecord and body is body.
-    // Note: Steps 3-15 are implemented by the `data_url` crate on the fragment-excluded serialization.
+    // Step 3: Let position point at the start of input.
+    // Step 4: Let mimeType be the result of collecting a sequence of code points that are not equal to U+002C (,), given position.
+    // Step 5: Strip leading and trailing ASCII whitespace from mimeType.
+    // Step 6: If position is past the end of input, then return failure.
+    // Step 7: Advance position by 1.
+    // Step 8: Let encodedBody be the remainder of input.
+    // Step 9: Let body be the percent-decoding of encodedBody.
+    // Step 10: If mimeType ends with U+003B (;), followed by zero or more U+0020 SPACE, followed by an ASCII case-insensitive match for "base64", then:
+    // Step 10.1: Let stringBody be the isomorphic decode of body.
+    // Step 10.2: Set body to the forgiving-base64 decode of stringBody.
+    // Step 10.3: If body is failure, then return failure.
+    // Step 10.4: Remove the last 6 code points from mimeType.
+    // Step 10.5: Remove trailing U+0020 SPACE code points from mimeType, if any.
+    // Step 10.6: Remove the last U+003B (;) from mimeType.
+    // Step 11: If mimeType starts with ";", then prepend "text/plain" to mimeType.
+    // Step 12: Let mimeTypeRecord be the result of parsing mimeType.
+    // Step 13: If mimeTypeRecord is failure, then set mimeTypeRecord to text/plain;charset=US-ASCII.
+    // Step 14: Return a new data: URL struct whose MIME type is mimeTypeRecord and body is body.
+    // Note: Steps 2-14 are implemented by the `data_url` crate on the fragment-excluded URL, which consumes the scheme itself.
     let data_url = DataUrl::process(input_url.as_str())
         .map_err(|error| format!("invalid data URL: {error}"))?;
     let mime_type = data_url.mime_type().to_string();

@@ -32,8 +32,8 @@ The root build prebuilds `formal-web-net` with the platform default backend
 ## File System storage
 
 The file system queue runs in `net/src/filesystem/` on its own manager thread.
-Its on-disk layout, signed locators, lock invariants and Indexed Database
-copy path are documented in `net/src/filesystem/README.md`.
+Its on-disk layout, signed locators, lock invariants and asynchronous Indexed
+Database copy path are documented in `net/src/filesystem/README.md`.
 
 ### Session partitioning by event loop
 

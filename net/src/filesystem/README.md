@@ -31,17 +31,19 @@ and increments its version.  Sync access handles use the same entry bytes
 through the entry's exclusive lock and reply over the per-request synchronous
 IPC channel; `flush()` calls `sync_all()`.
 
-`get stream` reads at most one bounded chunk per content pull request, giving
-content backpressure and allowing queued steps to run between chunks.  A stream
-reading a file entry takes a shared lock on that entry and holds it until the
-stream closes, errors, is cancelled, or its environment is released.  File
-copies — both writing a referenced `File` into a writable stream and copying a
-referenced blob for Indexed Database storage — run off the queue in bounded
-chunks while holding shared locks on the source entries.  Indexed Database
-copies are ordered with the content's later file system requests by the net
-main loop's sequence barriers.  A `blob:` URL fetch's referenced bytes are read
-on a `filesystem-blob-read` worker thread; the net main loop keeps the fetch
-pending and routes the reply the worker sends back on the fetch reply channel.
+`get stream` reads the whole byte sequence of the blob in one go and sends it
+back as one stream chunk task.  A read of a file entry takes a shared lock on
+that entry and holds it until the read finishes, errors, or its environment is
+released.  File copies — both writing a referenced `File` into a writable
+stream and copying a referenced blob for Indexed Database storage — run off the
+queue in bounded chunks while holding shared locks on the source entries.  The
+Indexed Database copy is asynchronous: the put request waits in the manager's
+pending-copy set until the file system manager reports completion.  Indexed
+Database copies are ordered with the content's later file system requests by
+the net main loop's sequence barriers.  A `blob:` URL fetch's referenced bytes
+are read on a `filesystem-blob-read` worker thread; the net main loop keeps the
+fetch pending and routes the reply the worker sends back on the fetch reply
+channel.
 
 The user agent sends `ReleaseContentProcess` when a content process exits, so
 net releases the locks and jobs of every environment in that process.
@@ -51,10 +53,11 @@ and `ContentsChangeUnderALock`; closed stream and access records are removed
 from the manager maps instead of accumulating.
 
 `FileSystemCopyHandle` is a second handle to the manager's command channel.
-The Indexed Database manager uses it to copy blobs and files referenced by a
-record before storing the record; a missing or changed reference turns the put
-into an `IdbOperation::Fail` with that error, and a value with no file
-reference is not copied or cloned.
+The Indexed Database manager uses it to copy the file-referenced parts of a
+record before storing the record; in-memory byte-sequence parts move through
+untouched, a missing or changed reference turns the put into an
+`IdbOperation::Fail` with that error, and a value with no file reference is not
+copied or cloned.
 
 ## Remaining work
 

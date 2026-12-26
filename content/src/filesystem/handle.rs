@@ -1,5 +1,7 @@
 //! <https://fs.spec.whatwg.org/#api-filesystemhandle>
 
+use crate::filesystem::realm::start_iteration_call;
+use crate::webidl::{AsyncValueIterable, create_value_async_iterator};
 use ipc_messages::filesystem::{FileSystemRequest, SignedLocator};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
@@ -315,7 +317,7 @@ impl FileSystemDirectoryHandle {
         // (net/src/filesystem/manager.rs::iterate_entry).
         // Step 3: Return promise.
         let locator = self.handle.locator.clone();
-        crate::filesystem::realm::start_iteration_call(ec, kind, iterator_id, locator)
+        start_iteration_call(ec, kind, iterator_id, locator)
     }
 }
 
@@ -327,7 +329,7 @@ pub(crate) struct DirectoryIteratorState {
     iterator_id: u64,
 }
 
-impl crate::webidl::AsyncValueIterable for FileSystemDirectoryHandle {
+impl AsyncValueIterable for FileSystemDirectoryHandle {
     type State = DirectoryIteratorState;
 
     fn create_async_iterator_state(
@@ -372,7 +374,7 @@ pub(crate) fn directory_iterator_value(
         }
     };
     let kind_value = ec.value_from_number(kind);
-    crate::webidl::create_value_async_iterator(directory, &[kind_value], ec)
+    create_value_async_iterator(directory, &[kind_value], ec)
 }
 
 pub(crate) enum DirectoryOrFile {
@@ -409,7 +411,7 @@ pub(crate) fn locator_from_js_value(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Option<SignedLocator> {
     match handle_from_js_value(this, ec)? {
-        DirectoryOrFile::File(handle) => Some(handle.handle.locator),
-        DirectoryOrFile::Directory(handle) => Some(handle.handle.locator),
+        DirectoryOrFile::File(handle) => Some(handle.handle.locator.clone()),
+        DirectoryOrFile::Directory(handle) => Some(handle.handle.locator.clone()),
     }
 }

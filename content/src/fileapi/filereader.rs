@@ -1,17 +1,16 @@
 //! <https://w3c.github.io/FileAPI/#APIASynch>
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
-use ipc_messages::filesystem::{FileSystemRequest, SerializedBlob};
+use ipc_messages::filesystem::{FileSystemError, FileSystemRequest};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::dom::event::{EventTarget, EventTargetAccess};
 use crate::dom::fire_event;
-use crate::fileapi::blob::blob_from_js_value;
-use crate::fileapi::blob::{Blob, bytes_to_js_value, first_file_reference, start_get_stream};
+use crate::fileapi::blob::{Blob, blob_from_js_value, bytes_to_js_value, start_get_stream};
 use crate::filesystem::realm::{
     PromiseKind, error_value, file_system_realm_info, send_file_system_request,
     with_file_system_realm,
@@ -53,9 +52,6 @@ pub(crate) struct FileReader {
 
     #[ignore_trace]
     generation: Rc<Cell<u64>>,
-
-    #[ignore_trace]
-    pending_bytes: Rc<RefCell<Vec<u8>>>,
 }
 
 impl EventTargetAccess for FileReader {
@@ -72,7 +68,6 @@ impl FileReader {
             result: gc_cell_new(None, ec),
             error: gc_cell_new(None, ec),
             generation: Rc::new(Cell::new(0)),
-            pending_bytes: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -103,7 +98,7 @@ impl FileReader {
     }
 
     /// <https://w3c.github.io/FileAPI/#readOperation>
-    pub(crate) fn initiate_read(
+    pub(crate) fn read_operation(
         &self,
         blob: Blob,
         operation: FileReaderOperation,
@@ -119,23 +114,162 @@ impl FileReader {
         self.result.set(None, ec);
         // Step 4: Set fr’s error to null.
         self.error.set(None, ec);
-        // Step 10: In parallel, while true:
-        // Note: Steps 5 to 9, and the loop's steps 10.1 to 10.6, are driven by
-        // the file reading tasks queued below: read_blob_for_reader calls get
-        // stream (step 5), and handle_file_reader_task runs the loop steps.
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        self.pending_bytes.borrow_mut().clear();
-        queue_file_reader_task(
+        let type_ = blob.type_();
+        if let Some(bytes) = blob.memory_bytes() {
+            // Note: An all-in-memory blob's bytes are already available, so
+            // steps 5-9 are skipped; the loop's event tasks (loadstart,
+            // progress, load and loadend) run on the file reading task source
+            // without the Start task the network blob path no longer needs.
+            return self.schedule_local_result(generation, operation, type_, Ok(bytes), ec);
+        }
+        // Step 5: Let stream be the result of calling get stream on blob.
+        // Step 6: Let reader be the result of getting a reader from stream.
+        // Step 7: Let bytes be an empty byte sequence.
+        // Step 8: Let chunkPromise be the result of reading a chunk from stream with reader.
+        // Step 9: Let isFirstChunk be true.
+        // Note: The stream reader is the FileReader stream consumer in
+        // content/src/filesystem/realm.rs; net reads the whole blob and sends
+        // one FileSystemTask::StreamChunk, which content handles as the queued
+        // file reading task.
+        let (stream_id, realm) =
+            with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
+        realm.register_file_reader_stream(
+            stream_id,
+            self.clone(),
+            generation,
+            operation.clone(),
+            type_.clone(),
             ec,
-            FileReaderTask::Start {
-                reader: self.clone(),
-                generation,
-                blob,
-                operation,
-            },
-        )?;
-        Ok(())
+        );
+        if let Some(snapshot_state) = blob.first_file_reference() {
+            log_tla_event_with_environment(
+                ec,
+                "FileSystem",
+                "BlobGetStream",
+                vec![
+                    snapshot_state.entry.to_string(),
+                    snapshot_state.version.to_string(),
+                    stream_id.to_string(),
+                ],
+            );
+        }
+        let serialized = blob.serialized();
+        match start_get_stream(stream_id, &serialized, ec)? {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
+                self.schedule_local_result(generation, operation, type_, Err(error), ec)
+            }
+        }
+    }
+
+    fn schedule_local_result(
+        &self,
+        generation: u64,
+        operation: FileReaderOperation,
+        type_: String,
+        result: Result<Vec<u8>, FileSystemError>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        match result {
+            Ok(bytes) => queue_file_reader_task(
+                ec,
+                FileReaderTask::Fulfilled {
+                    reader: self.clone(),
+                    generation,
+                    operation,
+                    type_,
+                    bytes,
+                },
+            ),
+            Err(error) => {
+                let error = error_value(&error, ec);
+                queue_file_reader_task(
+                    ec,
+                    FileReaderTask::Rejected {
+                        reader: self.clone(),
+                        generation,
+                        error,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Runs steps 10.2 to 10.6 of <https://w3c.github.io/FileAPI/#readOperation> in the
+    /// current file reading task once a fulfilled or rejected chunk arrives.
+    pub(crate) fn handle_read_operation_result(
+        &self,
+        generation: u64,
+        operation: FileReaderOperation,
+        type_: String,
+        result: Result<Vec<u8>, FileSystemError>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        if self.generation.get() != generation || self.state.get() != LOADING {
+            return Ok(());
+        }
+        match result {
+            Ok(bytes) => {
+                // Step 10.1: Wait for chunkPromise to be fulfilled or rejected.
+                // Step 10.2: If chunkPromise is fulfilled, and isFirstChunk is true, queue a task to fire a progress event called loadstart at fr.
+                // Note: This runs in that task (the net StreamChunk task for a
+                // file-backed blob, or FileReaderTask::Fulfilled for a memory
+                // blob).
+                fire_event(ec, &self.event_target, "loadstart", false, 0.0, None)?;
+                if self.generation.get() != generation || self.state.get() != LOADING {
+                    return Ok(());
+                }
+                // Step 10.3: Set isFirstChunk to false.
+                if bytes.is_empty() {
+                    queue_file_reader_task(
+                        ec,
+                        FileReaderTask::Complete {
+                            reader: self.clone(),
+                            generation,
+                            operation,
+                            type_,
+                            bytes,
+                        },
+                    )
+                } else {
+                    queue_file_reader_task(
+                        ec,
+                        FileReaderTask::Progress {
+                            reader: self.clone(),
+                            generation,
+                            operation,
+                            type_,
+                            bytes,
+                        },
+                    )
+                }
+            }
+            Err(error) => {
+                // Step 10.6: Otherwise, if chunkPromise is rejected with an error error, queue a task to run the following steps and abort this algorithm:
+                // Step 10.6.1: Set fr’s state to "done".
+                self.state.set(DONE);
+                // Step 10.6.2: Set fr’s error to error.
+                let reason = error_value(&error, ec);
+                self.error.set(Some(reason), ec);
+                // Step 10.6.3: Fire a progress event called error at fr.
+                fire_event(ec, &self.event_target, "error", false, 0.0, None)?;
+                // Step 10.6.4: If fr’s state is not "loading", fire a progress event called loadend at fr.
+                if self.state.get() != LOADING {
+                    queue_file_reader_task(
+                        ec,
+                        FileReaderTask::LoadEnd {
+                            reader: self.clone(),
+                            generation,
+                        },
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-abort>
@@ -154,7 +288,9 @@ impl FileReader {
         // Step 5: Fire a progress event called abort at this.
         fire_event(ec, &self.event_target, "abort", false, 0.0, None)?;
         // Step 6: If this’s state is not "loading", fire a progress event called loadend at this.
-        fire_event(ec, &self.event_target, "loadend", false, 0.0, None)?;
+        if self.state.get() != LOADING {
+            fire_event(ec, &self.event_target, "loadend", false, 0.0, None)?;
+        }
         Ok(())
     }
 
@@ -170,28 +306,31 @@ impl FileReader {
 
 #[derive(Clone)]
 pub(crate) enum FileReaderTask {
-    Start {
+    Fulfilled {
         reader: FileReader,
         generation: u64,
-        blob: Blob,
         operation: FileReaderOperation,
+        type_: String,
+        bytes: Vec<u8>,
+    },
+    Rejected {
+        reader: FileReader,
+        generation: u64,
+        error: JsValue,
     },
     Progress {
         reader: FileReader,
         generation: u64,
+        operation: FileReaderOperation,
+        type_: String,
         bytes: Vec<u8>,
     },
     Complete {
         reader: FileReader,
         generation: u64,
-        bytes: Vec<u8>,
-        media_type: String,
         operation: FileReaderOperation,
-    },
-    Error {
-        reader: FileReader,
-        generation: u64,
-        error: JsValue,
+        type_: String,
+        bytes: Vec<u8>,
     },
     LoadEnd {
         reader: FileReader,
@@ -217,83 +356,82 @@ pub(crate) fn queue_file_reader_task(
     Ok(())
 }
 
-/// Runs one file reading task on the file reading task source.
 pub(crate) fn handle_file_reader_task(
     task: FileReaderTask,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     match task {
-        FileReaderTask::Start {
+        FileReaderTask::Fulfilled {
             reader,
             generation,
-            blob,
             operation,
+            type_,
+            bytes,
         } => {
             if reader.generation.get() != generation || reader.state.get() != LOADING {
                 return Ok(());
             }
-            // Step 10.1: Wait for chunkPromise to be fulfilled or rejected.
-            // Step 10.2: If chunkPromise is fulfilled, and isFirstChunk is true, queue a task to fire a progress event called loadstart at fr.
-            // Note: The queued Start task itself fires loadstart.
-            fire_event(ec, &reader.event_target, "loadstart", false, 0.0, None)?;
-            // Step 10.3: Set isFirstChunk to false.
-            // Note: The generation guard makes Start run once per read, so a
-            // later Start is step 10.4.4's next read.
+            reader.handle_read_operation_result(generation, operation, type_, Ok(bytes), ec)
+        }
+        FileReaderTask::Rejected {
+            reader,
+            generation,
+            error,
+        } => {
             if reader.generation.get() != generation || reader.state.get() != LOADING {
                 return Ok(());
             }
-            let media_type = blob.media_type();
-            if let Some(bytes) = blob.memory_bytes() {
-                queue_file_reader_task(
-                    ec,
-                    FileReaderTask::Progress {
-                        reader: reader.clone(),
-                        generation,
-                        bytes: bytes.clone(),
-                    },
-                )?;
-                queue_file_reader_task(
-                    ec,
-                    FileReaderTask::Complete {
-                        reader,
-                        generation,
-                        bytes,
-                        media_type,
-                        operation,
-                    },
-                )?;
+            // Step 10.6: Otherwise, if chunkPromise is rejected with an error error, queue a task to run the following steps and abort this algorithm:
+            // Step 10.6.1: Set fr’s state to "done".
+            reader.state.set(DONE);
+            // Step 10.6.2: Set fr’s error to error.
+            reader.error.set(Some(error), ec);
+            // Step 10.6.3: Fire a progress event called error at fr.
+            fire_event(ec, &reader.event_target, "error", false, 0.0, None)?;
+            // Step 10.6.4: If fr’s state is not "loading", fire a progress event called loadend at fr.
+            if reader.state.get() != LOADING {
+                queue_file_reader_task(ec, FileReaderTask::LoadEnd { reader, generation })
             } else {
-                read_blob_for_reader(reader, generation, operation, blob.serialized(), ec)?;
+                Ok(())
             }
-            Ok(())
         }
         FileReaderTask::Progress {
             reader,
             generation,
+            operation,
+            type_,
             bytes,
         } => {
             if reader.generation.get() != generation || reader.state.get() != LOADING {
                 return Ok(());
             }
             // Step 10.4: If chunkPromise is fulfilled with an object whose done property is false and whose value property is a Uint8Array object, run these steps:
-            if !bytes.is_empty() {
-                // Step 10.4.1: Let bs be the byte sequence represented by the Uint8Array object.
-                // Step 10.4.2: Append bs to bytes.
-                reader.pending_bytes.borrow_mut().extend_from_slice(&bytes);
-                // Step 10.4.3: If roughly 50ms have passed since these steps were last invoked, queue a task to fire a progress event called progress at fr.
-                // Note: This fires one progress event per non-empty chunk
-                // rather than throttling to roughly 50ms.
-                fire_event(ec, &reader.event_target, "progress", false, 0.0, None)?;
-                // Step 10.4.4: Set chunkPromise to the result of reading a chunk from stream with reader.
+            // Step 10.4.1: Let bs be the byte sequence represented by the Uint8Array object.
+            // Step 10.4.2: Append bs to bytes.
+            // Step 10.4.3: If roughly 50ms have passed since these steps were last invoked, queue a task to fire a progress event called progress at fr.
+            // Note: One progress event fires for the delivered non-empty byte sequence instead of throttling to roughly 50ms.
+            fire_event(ec, &reader.event_target, "progress", false, 0.0, None)?;
+            // Step 10.4.4: Set chunkPromise to the result of reading a chunk from stream with reader.
+            if reader.generation.get() != generation || reader.state.get() != LOADING {
+                return Ok(());
             }
-            Ok(())
+            queue_file_reader_task(
+                ec,
+                FileReaderTask::Complete {
+                    reader,
+                    generation,
+                    operation,
+                    type_,
+                    bytes,
+                },
+            )
         }
         FileReaderTask::Complete {
             reader,
             generation,
-            bytes,
-            media_type,
             operation,
+            type_,
+            bytes,
         } => {
             if reader.generation.get() != generation || reader.state.get() != LOADING {
                 return Ok(());
@@ -302,7 +440,7 @@ pub(crate) fn handle_file_reader_task(
             // Step 10.5.1: Set fr’s state to "done".
             reader.state.set(DONE);
             // Step 10.5.2: Let result be the result of package data given bytes, type, blob’s type, and encodingLabel.
-            let prepared = package_data(&bytes, &media_type, &operation, ec);
+            let prepared = package_data(&bytes, &type_, &operation, ec);
             match prepared {
                 Err(error) => {
                     // Step 10.5.3: If package data threw an exception error:
@@ -320,102 +458,25 @@ pub(crate) fn handle_file_reader_task(
                 }
             }
             // Step 10.5.5: If fr’s state is not "loading", fire a progress event called loadend at the fr.
-            // Note: The loadend event is queued as a file reading task; the
-            // LoadEnd task checks the state after load/error handlers have run.
-            queue_file_reader_task(ec, FileReaderTask::LoadEnd { reader, generation })
-        }
-        FileReaderTask::Error {
-            reader,
-            generation,
-            error,
-        } => {
-            if reader.generation.get() != generation || reader.state.get() != LOADING {
-                return Ok(());
+            if reader.state.get() != LOADING {
+                queue_file_reader_task(ec, FileReaderTask::LoadEnd { reader, generation })
+            } else {
+                Ok(())
             }
-            // Step 10.6: Otherwise, if chunkPromise is rejected with an error error, queue a task to run the following steps and abort this algorithm:
-            // Step 10.6.1: Set fr’s state to "done".
-            reader.state.set(DONE);
-            // Step 10.6.2: Set fr’s error to error.
-            reader.error.set(Some(error), ec);
-            // Step 10.6.3: Fire a progress event called error at fr.
-            fire_event(ec, &reader.event_target, "error", false, 0.0, None)?;
-            // Step 10.6.4: If fr’s state is not "loading", fire a progress event called loadend at fr.
-            // Note: Queued as a file reading task.
-            queue_file_reader_task(ec, FileReaderTask::LoadEnd { reader, generation })
         }
         FileReaderTask::LoadEnd { reader, generation } => {
-            if reader.generation.get() != generation {
+            if reader.generation.get() != generation || reader.state.get() == LOADING {
                 return Ok(());
             }
-            // Note: Runs the loadend event queued by step 10.5.5 or 10.6.4 when
-            // the state is not "loading".
-            if reader.state.get() != LOADING {
-                fire_event(ec, &reader.event_target, "loadend", false, 0.0, None)?;
-            }
+            fire_event(ec, &reader.event_target, "loadend", false, 0.0, None)?;
             Ok(())
-        }
-    }
-}
-
-/// <https://w3c.github.io/FileAPI/#readOperation>
-fn read_blob_for_reader(
-    reader: FileReader,
-    generation: u64,
-    operation: FileReaderOperation,
-    blob: SerializedBlob,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    // Step 5: Let stream be the result of calling get stream on blob.
-    // Step 6: Let reader be the result of getting a reader from stream.
-    // Step 7: Let bytes be an empty byte sequence.
-    // Step 8: Let chunkPromise be the result of reading a chunk from stream with reader.
-    // Step 9: Let isFirstChunk be true.
-    // Note: The stream's chunks are consumed by the FileReader stream consumer
-    // in content/src/filesystem/tasks.rs, which queues FileReaderTask::Progress,
-    // Complete and Error; the JS reader and chunkPromise are represented by it.
-    let (stream_id, realm) =
-        with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
-    let media_type = blob.media_type.clone();
-    realm.register_file_reader_stream(
-        stream_id,
-        reader.clone(),
-        generation,
-        operation.clone(),
-        media_type,
-        ec,
-    );
-    if let Some(reference) = first_file_reference(&blob) {
-        log_tla_event_with_environment(
-            ec,
-            "FileSystem",
-            "BlobGetStream",
-            vec![
-                reference.entry.to_string(),
-                reference.version.to_string(),
-                stream_id.to_string(),
-            ],
-        );
-    }
-    match start_get_stream(stream_id, &blob, ec)? {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
-            let reason = error_value(&error, ec);
-            queue_file_reader_task(
-                ec,
-                FileReaderTask::Error {
-                    reader,
-                    generation,
-                    error: reason,
-                },
-            )
         }
     }
 }
 
 fn package_data(
     bytes: &[u8],
-    media_type: &str,
+    type_: &str,
     operation: &FileReaderOperation,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Result<JsValue, JsValue> {
@@ -429,19 +490,19 @@ fn package_data(
             let encoding = label
                 .as_ref()
                 .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-                .or_else(|| charset_from_media_type(media_type))
+                .or_else(|| charset_from_type(type_))
                 .unwrap_or(encoding_rs::UTF_8);
             let (decoded, _, _) = encoding.decode(bytes);
             Ok(ec.value_from_string(ec.js_string_from_str(&decoded)))
         }
         FileReaderOperation::DataUrl => {
-            let media_type = if media_type.is_empty() {
+            let type_ = if type_.is_empty() {
                 String::from("application/octet-stream")
             } else {
-                media_type.to_owned()
+                type_.to_owned()
             };
             let encoded = base64_encode(bytes);
-            let result = format!("data:{media_type};base64,{encoded}");
+            let result = format!("data:{type_};base64,{encoded}");
             Ok(ec.value_from_string(ec.js_string_from_str(&result)))
         }
     }
@@ -485,6 +546,10 @@ impl FileReaderSync {
         if let Some(bytes) = blob.memory_bytes() {
             return Ok(bytes);
         }
+        // Note: The synchronous IPC reply channel is used only here and in
+        // FileSystemSyncAccessHandle, because the FileReaderSync read methods
+        // are specified as synchronous and their caller is a dedicated worker
+        // thread; synchronous IPC is disallowed everywhere else.
         let info = match file_system_realm_info(ec)? {
             Ok(info) => info,
             Err(error) => return Err(error_value(&error, ec)),
@@ -503,7 +568,10 @@ impl FileReaderSync {
         let incoming = reply_receiver
             .recv()
             .map_err(|error| ec.new_type_error(&format!("sync blob reply failed: {error}")))?;
-        incoming.payload.map_err(|error| error_value(&error, ec))
+        incoming
+            .payload
+            .map(|bytes| bytes.into_vec())
+            .map_err(|error| error_value(&error, ec))
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-readAsArrayBufferSync>
@@ -579,7 +647,7 @@ impl FileReaderSync {
         let encoding = label
             .as_ref()
             .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-            .or_else(|| charset_from_media_type(&blob.media_type()))
+            .or_else(|| charset_from_type(&blob.type_()))
             .unwrap_or(encoding_rs::UTF_8);
         // Step 5.1: Return the result of package data given bytes, Text, blob’s type, and encoding.
         let (decoded, _, _) = encoding.decode(&bytes);
@@ -607,18 +675,18 @@ impl FileReaderSync {
         };
         // Step 5: If promise fulfilled with a byte sequence bytes:
         // Step 5.1: Return the result of package data given bytes, DataURL, and blob’s type.
-        let media_type = if blob.media_type().is_empty() {
+        let type_ = if blob.type_().is_empty() {
             String::from("application/octet-stream")
         } else {
-            blob.media_type()
+            blob.type_()
         };
-        let result = format!("data:{media_type};base64,{}", base64_encode(&bytes));
+        let result = format!("data:{type_};base64,{}", base64_encode(&bytes));
         Ok(ec.value_from_string(ec.js_string_from_str(&result)))
     }
 }
 
-fn charset_from_media_type(media_type: &str) -> Option<&'static encoding_rs::Encoding> {
-    let mut parts = media_type.split(';').skip(1);
+fn charset_from_type(type_: &str) -> Option<&'static encoding_rs::Encoding> {
+    let mut parts = type_.split(';').skip(1);
     for part in parts.by_ref() {
         let part = part.trim();
         if let Some(value) = part.strip_prefix("charset=") {

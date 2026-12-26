@@ -8,13 +8,12 @@ handle ids are owned per environment (event loop); a request that names an id
 the sender does not own is rejected.
 
 `realm.rs` keeps per-realm pendings keyed by a call id: promise resolvers,
-running Blob byte streams, and FileReader reads.  A `Command::FileSystemTask`
-queues one `Task::RunFileSystem` or `Task::RunFileReader`; net never settles a
-promise except through that task.  File-backed stream entries are removed when
-the stream closes, errors or is cancelled.  A pull request asks net for the
-next bounded chunk, so content reads file bytes with backpressure.  While a
-stream reads a file entry, net holds a shared lock on that entry; closing,
-erroring, cancellation, or releasing the environment releases it.
+Blob byte streams, and FileReader reads.  A `Command::FileSystemTask` queues
+one `Task::RunFileSystem`; net never settles a promise except through that
+task.  A `StreamChunk` task delivers the whole byte sequence for a Blob stream
+or FileReader read and is removed when it arrives.  While net reads a file
+entry it holds a shared lock on that entry until the read finishes or the
+environment is released.
 
 `FileSystemWritableFileStream` is a `WritableStream` platform object with this
 interface's prototype and native streams sink algorithms

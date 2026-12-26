@@ -30,7 +30,8 @@ pub mod webidl;
 
 use crate::dom::document::DocumentReadiness;
 use crate::dom::{EventTargetAccess, dispatch_with_path, fire_event, simple_path};
-use crate::fileapi::filereader::handle_file_reader_task;
+use crate::fetch::BlobUrlContext;
+use crate::fileapi::filereader::{FileReaderTask, handle_file_reader_task};
 use crate::filesystem::handle_file_system_task;
 use crate::html::document_load::{DocumentLoadState, LoadEventDelayHolder};
 use crate::html::document_providers::{
@@ -72,6 +73,7 @@ use crate::js::platform_objects::{
     document_object, log_tla_event_with_environment, log_tla_event_with_environment_for_scope,
     resolve_element_object, with_global_scope,
 };
+use crate::storage::obtain_a_storage_key;
 use crate::ui_event::deserialize_ui_event;
 #[cfg(all(boa_backend, feature = "wasm"))]
 use crate::wasm::{WasmResult, compile_continuation, compile_rejection, instantiate_continuation};
@@ -84,6 +86,7 @@ use blitz_traits::net::Request;
 use blitz_traits::shell::{ClipboardError, ColorScheme, ShellProvider, Viewport};
 use data_url::DataUrl;
 use html5ever::local_name;
+use ipc_messages::filesystem::FileSystemRequest;
 use js_engine::{EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
@@ -848,16 +851,14 @@ impl ContentProcess {
             |global_scope, _ec| {
                 let store = global_scope.blob_url_store();
                 let content_process = global_scope.network_process_token();
-                let storage_key = crate::storage::obtain_a_storage_key(global_scope);
+                let storage_key = obtain_a_storage_key(global_scope);
                 Ok(content_process
                     .zip(storage_key)
-                    .map(
-                        |(content_process, storage_key)| crate::fetch::BlobUrlContext {
-                            store,
-                            content_process,
-                            storage_key,
-                        },
-                    ))
+                    .map(|(content_process, storage_key)| BlobUrlContext {
+                        store,
+                        content_process,
+                        storage_key,
+                    }))
             },
         )
         .map_err(|error| format!("failed to read blob URL context: {}", error.display()))?;
@@ -2588,7 +2589,7 @@ impl ContentProcess {
                         Vec::new(),
                     );
                     if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
-                        ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
+                        FileSystemRequest::ReleaseEnvironment {
                             content_process,
                             env,
                         },
@@ -5464,6 +5465,23 @@ impl ContentProcess {
         })
     }
 
+    fn run_file_reader_task(
+        &mut self,
+        document_id: DocumentId,
+        task: FileReaderTask,
+    ) -> Result<(), String> {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        handle_file_reader_task(task, ec).map_err(|error| {
+            format!(
+                "FileReader task failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
     fn run_file_system_task(
         &mut self,
         document_id: DocumentId,
@@ -5477,23 +5495,6 @@ impl ContentProcess {
         handle_file_system_task(task, ec).map_err(|error| {
             format!(
                 "file system task failed: {}",
-                ec.to_rust_string(error).unwrap_or_default()
-            )
-        })
-    }
-
-    fn run_file_reader_task(
-        &mut self,
-        document_id: DocumentId,
-        task: crate::fileapi::filereader::FileReaderTask,
-    ) -> Result<(), String> {
-        let Some(content_document) = self.documents.get_mut(&document_id) else {
-            return Ok(());
-        };
-        let ec = content_document.settings.ec();
-        handle_file_reader_task(task, ec).map_err(|error| {
-            format!(
-                "FileReader task failed: {}",
                 ec.to_rust_string(error).unwrap_or_default()
             )
         })
@@ -6501,9 +6502,9 @@ fn fire_event_at_window(
 }
 
 pub(crate) fn queue_a_file_system_task(
-    task_queue: &crate::html::event_loop::TaskQueue,
+    task_queue: &TaskQueue,
     document_id: DocumentId,
     task: FileSystemTask,
 ) {
-    task_queue.queue_a_task(crate::html::event_loop::Task::RunFileSystem { document_id, task });
+    task_queue.queue_a_task(Task::RunFileSystem { document_id, task });
 }

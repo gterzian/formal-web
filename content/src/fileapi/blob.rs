@@ -1,6 +1,6 @@
 //! <https://w3c.github.io/FileAPI/#blob-section>
 
-use std::rc::Rc;
+use std::mem::take;
 
 use ipc_messages::filesystem::{
     FileReference, FileSystemError, FileSystemRequest, SerializedBlob, SerializedBlobPart,
@@ -8,6 +8,8 @@ use ipc_messages::filesystem::{
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
+use crate::encoding::TextDecoderStream;
+use crate::fileapi::file::File;
 use crate::filesystem::realm::{
     PromiseKind, error_value, file_system_realm_info, send_file_system_request,
     with_file_system_realm,
@@ -17,89 +19,178 @@ use crate::js::platform_objects::log_tla_event_with_environment;
 use crate::streams::{
     CancelAlgorithm, PullAlgorithm, StartAlgorithm, close_readable_stream_from_native,
     create_readable_byte_stream, enqueue_chunk_into_readable_stream,
+    error_readable_stream_from_native, with_readable_stream_ref,
 };
+use crate::webidl::bindings::get_registry_constructor;
 use crate::webidl::{create_array_buffer_from_bytes, create_uint8_array_from_bytes};
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
 
+/// One part of a Blob's associated byte sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ByteSequencePart {
+    Bytes(Vec<u8>),
+    File {
+        /// <https://w3c.github.io/FileAPI/#snapshot-state>
+        snapshot_state: FileReference,
+        offset: u64,
+        length: u64,
+    },
+}
+
+impl ByteSequencePart {
+    fn length(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::File { length, .. } => *length,
+        }
+    }
+
+    fn serialized(&self) -> SerializedBlobPart {
+        match self {
+            Self::Bytes(bytes) => SerializedBlobPart::Bytes(bytes.clone()),
+            Self::File {
+                snapshot_state,
+                offset,
+                length,
+            } => SerializedBlobPart::File {
+                snapshot_state: snapshot_state.clone(),
+                offset: *offset,
+                length: *length,
+            },
+        }
+    }
+
+    fn from_serialized(part: SerializedBlobPart) -> Self {
+        match part {
+            SerializedBlobPart::Bytes(bytes) => Self::Bytes(bytes),
+            SerializedBlobPart::File {
+                snapshot_state,
+                offset,
+                length,
+            } => Self::File {
+                snapshot_state,
+                offset,
+                length,
+            },
+        }
+    }
+}
+
 /// <https://w3c.github.io/FileAPI/#dfn-Blob>
 #[derive(Clone)]
 pub(crate) struct BlobData {
     /// <https://w3c.github.io/FileAPI/#dfn-type>
-    pub(crate) media_type: String,
+    pub(crate) type_: String,
 
-    /// The blob's byte-sequence parts.
-    pub(crate) parts: Vec<SerializedBlobPart>,
+    /// The Blob's associated byte sequence. A file-backed part carries the
+    /// snapshot state captured from its source entry.
+    /// <https://w3c.github.io/FileAPI/#dfn-Blob>
+    pub(crate) byte_sequence: Vec<ByteSequencePart>,
 }
 
 /// <https://w3c.github.io/FileAPI/#dfn-Blob>
 #[gc_struct]
 pub(crate) struct Blob {
     #[ignore_trace]
-    pub(crate) data: Rc<BlobData>,
+    pub(crate) data: BlobData,
 }
 
-pub(crate) enum BlobInputPart {
+/// <https://w3c.github.io/FileAPI/#typedefdef-blobpart>
+pub(crate) enum BlobPart {
     Bytes(Vec<u8>),
-    Blob(SerializedBlob),
+    Blob(Blob),
     String(String),
 }
 
-impl Blob {
+/// <https://w3c.github.io/FileAPI/#enumdef-endingtype>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EndingType {
+    /// <https://w3c.github.io/FileAPI/#dom-endingtype-transparent>
+    #[default]
+    Transparent,
+    /// <https://w3c.github.io/FileAPI/#dom-endingtype-native>
+    Native,
+}
+
+/// <https://w3c.github.io/FileAPI/#dfn-BlobPropertyBag>
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BlobPropertyBag {
+    /// The `type` member of BlobPropertyBag.
+    pub(crate) type_: String,
+    /// <https://w3c.github.io/FileAPI/#dom-blobpropertybag-endings>
+    pub(crate) endings: EndingType,
+}
+
+impl BlobData {
     pub(crate) fn from_serialized(serialized: SerializedBlob) -> Self {
         Self {
-            data: Rc::new(BlobData {
-                media_type: serialized.media_type,
-                parts: serialized.parts,
-            }),
-        }
-    }
-
-    /// <https://w3c.github.io/FileAPI/#process-blob-parts>
-    pub(crate) fn from_parts(parts: Vec<BlobInputPart>, media_type: String, endings: &str) -> Self {
-        let media_type = normalize_media_type(media_type);
-        // Step 1: Let bytes be an empty sequence of bytes.
-        let mut collected = Vec::new();
-        // Step 2: For each element in parts:
-        for part in parts {
-            match part {
-                BlobInputPart::String(string) => {
-                    // Step 2.1: If element is a USVString, run the following substeps:
-                    // Step 2.1.1: Let s be element.
-                    let string = if endings == "native" {
-                        // Step 2.1.2: If the endings member of options is "native", set s to the result of converting line endings to native of element.
-                        convert_line_endings_to_native(&string)
-                    } else {
-                        string
-                    };
-                    // Step 2.1.3: Append the result of UTF-8 encoding s to bytes.
-                    collected.push(SerializedBlobPart::Bytes(string.into_bytes()));
-                }
-                BlobInputPart::Bytes(bytes) => {
-                    // Step 2.2: If element is a BufferSource, get a copy of the bytes held by the buffer source, and append those bytes to bytes.
-                    collected.push(SerializedBlobPart::Bytes(bytes));
-                }
-                BlobInputPart::Blob(serialized) => {
-                    // Step 2.3: If element is a Blob, append the bytes it represents to bytes.
-                    collected.extend(serialized.parts);
-                }
-            }
-        }
-        // Step 3: Return bytes.
-        Self {
-            data: Rc::new(BlobData {
-                media_type,
-                parts: collected,
-            }),
+            type_: serialized.type_,
+            byte_sequence: serialized
+                .byte_sequence
+                .into_iter()
+                .map(ByteSequencePart::from_serialized)
+                .collect(),
         }
     }
 
     pub(crate) fn serialized(&self) -> SerializedBlob {
         SerializedBlob {
-            media_type: self.data.media_type.clone(),
-            parts: self.data.parts.clone(),
+            type_: self.type_.clone(),
+            byte_sequence: self
+                .byte_sequence
+                .iter()
+                .map(ByteSequencePart::serialized)
+                .collect(),
         }
+    }
+}
+
+impl Blob {
+    /// <https://w3c.github.io/FileAPI/#dom-blob-blob>
+    pub(crate) fn constructor(parts: Option<Vec<BlobPart>>, options: BlobPropertyBag) -> Self {
+        // Step 1: If invoked with zero parameters, return a new Blob object consisting of 0 bytes, with size set to 0, and with type set to the empty string.
+        let Some(parts) = parts else {
+            return Self::from_byte_sequence(String::new(), Vec::new());
+        };
+        // Step 2: Let bytes be the result of processing blob parts given blobParts and options.
+        let byte_sequence = process_blob_parts(parts, &options);
+        // Step 3: If the type member of the options argument is not the empty string, run the following sub-steps:
+        let mut type_ = options.type_;
+        if !type_.is_empty() {
+            // Step 3.1: Let t be the type dictionary member. If t contains any characters outside the range U+0020 to U+007E, then set t to the empty string and return from these substeps.
+            if type_
+                .chars()
+                .any(|ch| !(('\u{0020}'..='\u{007e}').contains(&ch)))
+            {
+                type_.clear();
+            } else {
+                // Step 3.2: Convert every character in t to ASCII lowercase.
+                type_.make_ascii_lowercase();
+            }
+        }
+        // Step 4: Return a Blob object referring to bytes as its associated byte sequence, with its size set to the length of bytes, and its type set to the value of t from the substeps above.
+        Self::from_byte_sequence(type_, byte_sequence)
+    }
+
+    pub(crate) fn from_byte_sequence(type_: String, byte_sequence: Vec<ByteSequencePart>) -> Self {
+        Self {
+            data: BlobData {
+                type_,
+                byte_sequence,
+            },
+        }
+    }
+
+    pub(crate) fn from_serialized(serialized: SerializedBlob) -> Self {
+        Self {
+            data: BlobData::from_serialized(serialized),
+        }
+    }
+
+    pub(crate) fn serialized(&self) -> SerializedBlob {
+        self.data.serialized()
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-size>
@@ -109,34 +200,38 @@ impl Blob {
         // be read by a FileReader or FileReaderSync object, or 0 if the Blob
         // has no bytes to be read.
         self.data
-            .parts
+            .byte_sequence
             .iter()
-            .map(|part| match part {
-                SerializedBlobPart::Bytes(bytes) => bytes.len() as u64,
-                SerializedBlobPart::File { length, .. } => *length,
-            })
+            .map(ByteSequencePart::length)
             .sum()
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-type>
-    pub(crate) fn media_type(&self) -> String {
+    pub(crate) fn type_(&self) -> String {
         // The ASCII-encoded string in lower case representing the media type
         // of the Blob. On getting, user agents must return the type of a Blob
         // as an ASCII-encoded string in lower case, such that when it is
         // converted to a byte sequence, it is a parsable MIME type, or the
         // empty string – 0 bytes – if the type cannot be determined.
-        self.data.media_type.clone()
+        self.data.type_.clone()
     }
 
     pub(crate) fn memory_bytes(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
-        for part in &self.data.parts {
+        for part in &self.data.byte_sequence {
             match part {
-                SerializedBlobPart::Bytes(data) => bytes.extend_from_slice(data),
-                SerializedBlobPart::File { .. } => return None,
+                ByteSequencePart::Bytes(data) => bytes.extend_from_slice(data),
+                ByteSequencePart::File { .. } => return None,
             }
         }
         Some(bytes)
+    }
+
+    pub(crate) fn first_file_reference(&self) -> Option<&FileReference> {
+        self.data.byte_sequence.iter().find_map(|part| match part {
+            ByteSequencePart::File { snapshot_state, .. } => Some(snapshot_state),
+            ByteSequencePart::Bytes(_) => None,
+        })
     }
 
     /// <https://w3c.github.io/FileAPI/#slice-blob>
@@ -188,16 +283,13 @@ impl Blob {
         // Step 5: Let span be max((relativeEnd - relativeStart), 0).
         let span = relative_end.saturating_sub(relative_start);
         // Step 6: Return a new Blob object S with the following characteristics:
-        let mut parts = Vec::new();
+        let mut byte_sequence = Vec::new();
         if span > 0 {
             // Step 6.1: S refers to span consecutive bytes from blob’s associated byte sequence, beginning with the byte at byte-order position relativeStart.
             let slice_end = relative_start + span;
             let mut position = 0u64;
-            for part in &self.data.parts {
-                let part_len = match part {
-                    SerializedBlobPart::Bytes(bytes) => bytes.len() as u64,
-                    SerializedBlobPart::File { length, .. } => *length,
-                };
+            for part in &self.data.byte_sequence {
+                let part_len = part.length();
                 let part_start = position;
                 let part_end = position + part_len;
                 position = part_end;
@@ -208,16 +300,18 @@ impl Blob {
                 let overlap_end = slice_end.min(part_end) - part_start;
                 let overlap_len = overlap_end - overlap_start;
                 match part {
-                    SerializedBlobPart::Bytes(bytes) => {
-                        parts.push(SerializedBlobPart::Bytes(
+                    ByteSequencePart::Bytes(bytes) => {
+                        byte_sequence.push(ByteSequencePart::Bytes(
                             bytes[overlap_start as usize..overlap_end as usize].to_vec(),
                         ));
                     }
-                    SerializedBlobPart::File {
-                        reference, offset, ..
+                    ByteSequencePart::File {
+                        snapshot_state,
+                        offset,
+                        ..
                     } => {
-                        parts.push(SerializedBlobPart::File {
-                            reference: reference.clone(),
+                        byte_sequence.push(ByteSequencePart::File {
+                            snapshot_state: snapshot_state.clone(),
                             offset: offset + overlap_start,
                             length: overlap_len,
                         });
@@ -227,12 +321,7 @@ impl Blob {
         }
         // Step 6.2: S.size = span.
         // Step 6.3: S.type = relativeContentType.
-        Self {
-            data: Rc::new(BlobData {
-                media_type: relative_content_type,
-                parts,
-            }),
-        }
+        Self::from_byte_sequence(relative_content_type, byte_sequence)
     }
 
     /// <https://w3c.github.io/FileAPI/#blob-get-stream>
@@ -253,9 +342,7 @@ impl Blob {
         let (stream, stream_object) = match &file_stream {
             Some((stream_id, _)) => create_readable_byte_stream(
                 StartAlgorithm::ReturnUndefined,
-                PullAlgorithm::FileSystemBlob {
-                    stream_id: *stream_id,
-                },
+                PullAlgorithm::ReturnUndefined,
                 CancelAlgorithm::FileSystemBlob {
                     stream_id: *stream_id,
                 },
@@ -273,10 +360,9 @@ impl Blob {
         }
         // Step 3: Run the following steps in parallel:
         // Note: For a Blob whose parts are all bytes, the bytes are enqueued
-        // inline below without a file reading task.  For a file reference, this
-        // sends the get-stream request to the network process, which runs the
-        // reading loop and queues each file reading task (steps 3.1.2.1 to
-        // 3.1.2.3 run in content/src/filesystem/tasks.rs::deliver_readable_stream_chunk).
+        // inline below without a file reading task. For a file reference, the
+        // network process reads the whole blob in one go and sends one
+        // FileSystemTask::StreamChunk, which content runs as the queued task.
         if let Some(bytes) = memory_bytes {
             if !bytes.is_empty() {
                 // Step 3.1.2.2: Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
@@ -289,14 +375,14 @@ impl Blob {
             close_readable_stream_from_native(&stream, ec)?;
         } else if let Some((stream_id, _)) = file_stream {
             let serialized = self.serialized();
-            if let Some(reference) = first_file_reference(&serialized) {
+            if let Some(snapshot_state) = self.first_file_reference() {
                 log_tla_event_with_environment(
                     ec,
                     "FileSystem",
                     "BlobGetStream",
                     vec![
-                        reference.entry.to_string(),
-                        reference.version.to_string(),
+                        snapshot_state.entry.to_string(),
+                        snapshot_state.version.to_string(),
                         stream_id.to_string(),
                     ],
                 );
@@ -306,7 +392,7 @@ impl Blob {
                 Err(error) => {
                     with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
                     let reason = error_value(&error, ec);
-                    crate::streams::error_readable_stream_from_native(&stream, reason, ec)?;
+                    error_readable_stream_from_native(&stream, reason, ec)?;
                 }
             }
         }
@@ -320,8 +406,10 @@ impl Blob {
         // Step 2: Let reader be the result of getting a reader from stream. If that threw an exception, return a new promise rejected with that exception.
         // Step 3: Let promise be the result of reading all bytes from stream with reader.
         // Step 4: Return the result of transforming promise by a fulfillment handler that returns the result of running UTF-8 decode on its first argument.
-        // Note: read_as_bytes runs the read for a memory Blob directly and, for a
-        // file reference, consumes the get-stream chunks as BlobBytes.
+        // Note: This implementation skips the stream and reader steps (steps
+        // 1-3): an all-in-memory blob resolves directly from its bytes, and a
+        // file-backed blob reads its bytes from net through one IPC request
+        // rather than through a stream reader.
         self.read_as_bytes(PromiseKind::Text, ec)
     }
 
@@ -334,8 +422,10 @@ impl Blob {
         // Step 2: Let reader be the result of getting a reader from stream. If that threw an exception, return a new promise rejected with that exception.
         // Step 3: Let promise be the result of reading all bytes from stream with reader.
         // Step 4: Return the result of transforming promise by a fulfillment handler that returns a new ArrayBuffer whose contents are its first argument.
-        // Note: read_as_bytes runs the read for a memory Blob directly and, for a
-        // file reference, consumes the get-stream chunks as BlobBytes.
+        // Note: This implementation skips the stream and reader steps (steps
+        // 1-3): an all-in-memory blob resolves directly from its bytes, and a
+        // file-backed blob reads its bytes from net through one IPC request
+        // rather than through a stream reader.
         self.read_as_bytes(PromiseKind::ArrayBuffer, ec)
     }
 
@@ -348,8 +438,10 @@ impl Blob {
         // Step 2: Let reader be the result of getting a reader from stream. If that threw an exception, return a new promise rejected with that exception.
         // Step 3: Let promise be the result of reading all bytes from stream with reader.
         // Step 4: Return the result of transforming promise by a fulfillment handler that returns a new Uint8Array wrapping an ArrayBuffer containing its first argument.
-        // Note: read_as_bytes runs the read for a memory Blob directly and, for a
-        // file reference, consumes the get-stream chunks as BlobBytes.
+        // Note: This implementation skips the stream and reader steps (steps
+        // 1-3): an all-in-memory blob resolves directly from its bytes, and a
+        // file-backed blob reads its bytes from net through one IPC request
+        // rather than through a stream reader.
         self.read_as_bytes(PromiseKind::Uint8Array, ec)
     }
 
@@ -361,15 +453,10 @@ impl Blob {
         // Step 1: Let stream be the result of calling get stream on this.
         let stream_object = self.get_stream(ec)?;
         let mut stream =
-            crate::streams::with_readable_stream_ref(&stream_object, ec, |stream, _ec| {
-                stream.clone()
-            })?;
+            with_readable_stream_ref(&stream_object, ec, |stream, _ec| stream.clone())?;
         // Step 2: Let decoder be a new TextDecoderStream in this’s relevant realm.
-        let constructor = crate::webidl::bindings::get_registry_constructor::<
-            Types,
-            crate::encoding::TextDecoderStream,
-        >(ec)
-        .ok_or_else(|| ec.new_type_error("TextDecoderStream is not registered"))?;
+        let constructor = get_registry_constructor::<Types, TextDecoderStream>(ec)
+            .ok_or_else(|| ec.new_type_error("TextDecoderStream is not registered"))?;
         let constructor = Types::object_as_constructor(&constructor)
             .ok_or_else(|| ec.new_type_error("TextDecoderStream is not a constructor"))?;
         let transform = ec.construct(constructor, &[], None)?;
@@ -403,14 +490,14 @@ impl Blob {
             with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
         realm.register_blob_bytes_stream(stream_id, kind, resolvers.clone(), ec);
         let serialized = self.serialized();
-        if let Some(reference) = first_file_reference(&serialized) {
+        if let Some(snapshot_state) = self.first_file_reference() {
             log_tla_event_with_environment(
                 ec,
                 "FileSystem",
                 "BlobGetStream",
                 vec![
-                    reference.entry.to_string(),
-                    reference.version.to_string(),
+                    snapshot_state.entry.to_string(),
+                    snapshot_state.version.to_string(),
                     stream_id.to_string(),
                 ],
             );
@@ -428,11 +515,41 @@ impl Blob {
     }
 }
 
-pub(crate) fn first_file_reference(blob: &SerializedBlob) -> Option<&FileReference> {
-    blob.parts.iter().find_map(|part| match part {
-        SerializedBlobPart::File { reference, .. } => Some(reference),
-        SerializedBlobPart::Bytes(_) => None,
-    })
+/// <https://w3c.github.io/FileAPI/#process-blob-parts>
+pub(crate) fn process_blob_parts(
+    parts: Vec<BlobPart>,
+    options: &BlobPropertyBag,
+) -> Vec<ByteSequencePart> {
+    // Step 1: Let bytes be an empty sequence of bytes.
+    let mut bytes = Vec::new();
+    // Step 2: For each element in parts:
+    for part in parts {
+        match part {
+            // Step 2.1: If element is a USVString, run the following substeps:
+            BlobPart::String(string) => {
+                // Step 2.1.1: Let s be element.
+                let string = if options.endings == EndingType::Native {
+                    // Step 2.1.2: If the endings member of options is "native",
+                    // set s to the result of converting line endings to native of element.
+                    convert_line_endings_to_native(&string)
+                } else {
+                    string
+                };
+                // Step 2.1.3: Append the result of UTF-8 encoding s to bytes.
+                bytes.push(ByteSequencePart::Bytes(string.into_bytes()));
+            }
+            // Step 2.2: If element is a BufferSource, get a copy of the bytes held by the buffer source, and append those bytes to bytes.
+            BlobPart::Bytes(data) => {
+                bytes.push(ByteSequencePart::Bytes(data));
+            }
+            // Step 2.3: If element is a Blob, append the bytes it represents to bytes.
+            BlobPart::Blob(mut blob) => {
+                bytes.extend(take(&mut blob.data.byte_sequence));
+            }
+        }
+    }
+    // Step 3: Return bytes.
+    bytes
 }
 
 /// <https://w3c.github.io/FileAPI/#blob-get-stream>
@@ -443,8 +560,8 @@ pub(crate) fn start_get_stream(
 ) -> Completion<Result<(), FileSystemError>, Types> {
     // Step 3: Run the following steps in parallel:
     // Note: This sends the request that starts step 3 in the network process
-    // (net/src/filesystem/manager.rs::get_stream), then requests the first
-    // chunk (step 3.1.1).
+    // (net/src/filesystem/manager.rs::get_stream); net reads the whole blob
+    // and sends the resulting bytes back as one queued task.
     let info = match file_system_realm_info(ec)? {
         Ok(info) => info,
         Err(error) => return Ok(Err(error)),
@@ -458,22 +575,6 @@ pub(crate) fn start_get_stream(
         blob: blob.clone(),
     };
     send_file_system_request(ec, get_request)?;
-    let should_pull =
-        with_file_system_realm(
-            ec,
-            |realm, ec| Ok(realm.stream_mark_awaiting(stream_id, ec)),
-        )?;
-    if should_pull {
-        send_file_system_request(
-            ec,
-            FileSystemRequest::PullStream {
-                content_process: info.content_process,
-                env: info.env,
-                storage_key: info.storage_key,
-                stream_id,
-            },
-        )?;
-    }
     Ok(Ok(()))
 }
 
@@ -498,20 +599,6 @@ pub(crate) fn bytes_to_js_value(
             Ok(Types::value_from_object(view))
         }
     }
-}
-
-fn normalize_media_type(mut media_type: String) -> String {
-    if media_type.is_empty() {
-        return media_type;
-    }
-    if media_type
-        .chars()
-        .any(|ch| !(('\u{0020}'..='\u{007e}').contains(&ch)))
-    {
-        return String::new();
-    }
-    media_type.make_ascii_lowercase();
-    media_type
 }
 
 /// <https://w3c.github.io/FileAPI/#convert-line-endings-to-native>
@@ -558,9 +645,8 @@ pub(crate) fn blob_from_js_value(
 ) -> Option<Blob> {
     let object = Types::value_as_object(value)?;
     ec.with_object_any(&object).and_then(|data| {
-        data.downcast_ref::<Blob>().cloned().or_else(|| {
-            data.downcast_ref::<crate::fileapi::File>()
-                .map(|file| file.blob.clone())
-        })
+        data.downcast_ref::<Blob>()
+            .cloned()
+            .or_else(|| data.downcast_ref::<File>().map(|file| file.blob.clone()))
     })
 }

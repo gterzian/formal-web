@@ -36,7 +36,11 @@ Uses Servo's [`ipc-channel`](https://crates.io/crates/ipc-channel) crate for:
   transferred natively by ipc-channel.
 - **Shared memory**: `IpcSharedMemory` regions carried as `HashMap<usize, IpcSharedMemory>`
   alongside each message, enabling zero-copy bulk data transport for paint scenes
-  and video frames.
+  and video frames.  IPC-only byte payloads (file system stream chunks, sync
+  read/write replies, writable-stream byte chunks) use `ipc::SharedBytes`, which
+  serializes through `IpcSharedMemory` instead of copying into the postcard
+  payload; `SerializedBlobPart::Bytes` stays inline because a `SerializedBlob`
+  can be persisted in a `SerializedRecord`.
 - **Routing**: `RouterProxy` / `ROUTER` to bridge ipc-channel receivers to crossbeam
   channels on both parent and child sides.
 

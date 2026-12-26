@@ -1,21 +1,24 @@
 # content/src/fileapi — File API
 
-Implements <https://w3c.github.io/FileAPI/>.  A `Blob` is a list of parts:
-memory byte ranges live in content, while `FileReference` parts name a
-signed version of a file entry whose bytes stay in net.  `slice()` splits the
-part list without reading bytes, so slicing a `File` from `getFile()` keeps
-the reference and its snapshot version.  Reading a reference in net fails
-with `NotReadableError` when the entry is gone or its version changed.
+Implements <https://w3c.github.io/FileAPI/>.  A `BlobData` holds the Blob's
+`type` and its associated byte sequence; a file-backed byte-sequence part
+carries the `FileReference` snapshot state of the entry version it names,
+whose bytes stay in net.  `slice()` splits the byte sequence without reading
+bytes, so slicing a `File` from `getFile()` keeps the reference and its
+snapshot version.  Reading a reference in net fails with `NotReadableError`
+when the entry is gone or its version changed.
 
 `Blob.stream()` creates a byte `ReadableStream`; memory-only blobs enqueue
 their bytes locally, while referenced blobs register the stream id in
-`filesystem/realm.rs` and net delivers chunks as `FileSystemTask::StreamChunk`
-tasks, one bounded chunk per pull.  Net holds a shared lock on each file entry
-the stream reads until the stream ends, errors, is cancelled, or its
-environment is released.  `text()`/`arrayBuffer()`/`bytes()` and
-`FileReader` go through the same get stream path and collect its chunks;
-`FileReaderSync` uses the synchronous request channel because its caller is
-blocked on a dedicated worker thread.  Blob and File serialization carries
+`filesystem/realm.rs` and net reads the whole byte sequence in one go and
+delivers it as one `FileSystemTask::StreamChunk` task.  Net holds a shared
+lock on each file entry it reads for the duration of the read.  `text()`/
+`arrayBuffer()`/`bytes()` read a memory blob directly and a referenced blob
+through one get stream request; `FileReader` queues each event as a file reading task for both a memory blob
+and a referenced blob (the net task delivers the bytes, then the event tasks
+fire).  `FileReaderSync` uses the
+synchronous request channel because its caller is blocked on a dedicated
+worker thread.  Blob and File serialization carries
 memory parts as bytes and referenced parts as signed references; Indexed
 Database's put copies each referenced range through net's file system manager
 so the stored value survives later changes to the file.

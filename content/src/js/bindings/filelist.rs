@@ -4,7 +4,7 @@
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
-use crate::fileapi::FileList;
+use crate::fileapi::{File, FileList};
 use crate::js::Types;
 use crate::webidl::bindings::{
     AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface, create_interface_instance,
@@ -78,7 +78,7 @@ fn item_method(
         let Some(file) = list.item(index, ec)? else {
             return Ok(ec.value_null());
         };
-        let object = create_interface_instance::<Types, crate::fileapi::File>(file, ec)?;
+        let object = create_interface_instance::<Types, File>(file, ec)?;
         Ok(Types::value_from_object(object))
     })
 }

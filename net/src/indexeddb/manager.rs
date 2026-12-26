@@ -4,16 +4,19 @@
 //! <https://w3c.github.io/IndexedDB/#constructs>
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem::replace;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
-use crate::filesystem::FileSystemCopyHandle;
+use crate::filesystem::{CopyCompletion, FileSystemCopyHandle};
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use ipc_messages::content::{Command, EventLoopId};
+use ipc_messages::filesystem::FileSystemError;
 use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbError, IdbName, IdbOperation, IdbReplyTarget, IdbSource, IdbStateId,
     IdbTask, IdbTransactionDurability, IdbTransactionMode, IndexedDbRequest,
 };
+use ipc_messages::safe_passing_of_structured_data::{PrimitiveValue, SerializedRecord};
 use rusqlite::Connection;
 use uuid::Uuid;
 use verification::TLATracer;
@@ -262,11 +265,12 @@ impl IndexedDbHandle {
         root: PathBuf,
         tracer: TLATracer,
         file_system: Option<FileSystemCopyHandle>,
+        copy_completions: Receiver<CopyCompletion>,
     ) -> Self {
         let (sender, receiver) = unbounded::<ManagerCommand>();
         let join = std::thread::Builder::new()
             .name(String::from("idb-manager"))
-            .spawn(move || run_manager(root, tracer, receiver, file_system));
+            .spawn(move || run_manager(root, tracer, receiver, file_system, copy_completions));
         match join {
             Ok(join) => Self {
                 sender: Some(sender),
@@ -346,11 +350,18 @@ fn run_manager(
     tracer: TLATracer,
     receiver: Receiver<ManagerCommand>,
     file_system: Option<FileSystemCopyHandle>,
+    copy_completions: Receiver<CopyCompletion>,
 ) {
     let (completion_sender, completion_receiver) = unbounded::<JobCompletion>();
     let mut manager = IndexedDbManager::new(root, tracer, completion_sender, file_system);
     loop {
         select! {
+            recv(copy_completions) -> completion => {
+                match completion {
+                    Ok((copy_id, result)) => manager.handle_copy_completion(copy_id, result),
+                    Err(_) => break,
+                }
+            }
             recv(receiver) -> command => {
                 match command {
                     Ok(ManagerCommand::Request { request, sequence }) => {
@@ -416,6 +427,15 @@ pub(crate) struct IndexedDbManager {
 
     /// The file system queue, for copying file references on put.
     file_system: Option<FileSystemCopyHandle>,
+
+    /// Copy requests in flight, by copy id, and the request each belongs to.
+    pending_copies: HashMap<u64, IdbStateId>,
+
+    /// Requests whose operation waits for a file-reference copy.
+    pending_copy_requests: HashSet<IdbStateId>,
+
+    /// Next copy id sent to the file system queue.
+    next_copy_id: u64,
 }
 
 impl IndexedDbManager {
@@ -439,11 +459,42 @@ impl IndexedDbManager {
             tracer,
             pool,
             file_system,
+            pending_copies: HashMap::new(),
+            pending_copy_requests: HashSet::new(),
+            next_copy_id: 0,
         }
     }
 
     fn set_tracer(&mut self, tracer: TLATracer) {
         self.tracer = tracer;
+    }
+
+    fn handle_copy_completion(
+        &mut self,
+        copy_id: u64,
+        result: Result<SerializedRecord, FileSystemError>,
+    ) {
+        let Some(request_id) = self.pending_copies.remove(&copy_id) else {
+            return;
+        };
+        self.pending_copy_requests.remove(&request_id);
+        if let Some(operation) = self.pending_operations.get_mut(&request_id) {
+            match result {
+                Ok(copied) => match operation {
+                    IdbOperation::Add { value, .. }
+                    | IdbOperation::Put { value, .. }
+                    | IdbOperation::UpdateCursorRecord { value, .. } => *value = copied,
+                    _ => {}
+                },
+                Err(error) => {
+                    *operation = IdbOperation::Fail {
+                        error: IdbError::new(&error.name, &error.message),
+                    };
+                }
+            }
+        }
+        self.drive();
+        self.assert_parallel_state_invariants();
     }
 
     fn register_content_process(&mut self, content_process: Uuid) {
@@ -954,43 +1005,48 @@ impl IndexedDbManager {
         let request_id = IdbStateId::new(reply.factory, request);
         let transaction_id = IdbStateId::new(reply.factory, transaction);
         let mut barrier_handled = false;
-        if let Some(tx) = self.transactions.get(&transaction_id) {
-            let needs_copy = match &operation {
-                IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
-                    value.contains_file_reference()
-                }
-                IdbOperation::UpdateCursorRecord { value, .. } => value.contains_file_reference(),
-                _ => false,
+        let needs_copy = match &operation {
+            IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
+                value.contains_file_reference()
+            }
+            IdbOperation::UpdateCursorRecord { value, .. } => value.contains_file_reference(),
+            _ => false,
+        };
+        if needs_copy
+            && let Some(file_system) = self.file_system.clone()
+            && let Some(tx) = self.transactions.get(&transaction_id)
+        {
+            let storage_key = tx.database_key.0.clone();
+            let content_process = tx.content_process;
+            let record = match &mut operation {
+                IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => replace(
+                    value,
+                    SerializedRecord::Primitive(PrimitiveValue::Undefined),
+                ),
+                IdbOperation::UpdateCursorRecord { value, .. } => replace(
+                    value,
+                    SerializedRecord::Primitive(PrimitiveValue::Undefined),
+                ),
+                _ => unreachable!("checked needs_copy"),
             };
-            if needs_copy && let Some(file_system) = self.file_system.clone() {
-                let storage_key = tx.database_key.0.clone();
-                let content_process = tx.content_process;
-                let value = match &operation {
-                    IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
-                        value.clone()
-                    }
-                    IdbOperation::UpdateCursorRecord { value, .. } => value.clone(),
-                    _ => unreachable!("checked needs_copy"),
-                };
-                barrier_handled = true;
-                match file_system.copy_record_for_storage(
-                    sequence,
-                    content_process,
-                    storage_key,
-                    &value,
-                ) {
-                    Ok(copied) => match &mut operation {
-                        IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
-                            *value = copied
-                        }
-                        IdbOperation::UpdateCursorRecord { value, .. } => *value = copied,
-                        _ => {}
-                    },
-                    Err(error) => {
-                        operation = IdbOperation::Fail {
-                            error: IdbError::new(&error.name, &error.message),
-                        };
-                    }
+            let copy_id = self.next_copy_id;
+            self.next_copy_id += 1;
+            barrier_handled = true;
+            match file_system.copy_record_for_storage(
+                sequence,
+                content_process,
+                storage_key,
+                copy_id,
+                record,
+            ) {
+                Ok(()) => {
+                    self.pending_copies.insert(copy_id, request_id);
+                    self.pending_copy_requests.insert(request_id);
+                }
+                Err(error) => {
+                    operation = IdbOperation::Fail {
+                        error: IdbError::new(&error.name, &error.message),
+                    };
                 }
             }
         }
@@ -2458,6 +2514,7 @@ impl IndexedDbManager {
                     TransactionWork::Request(request) => {
                         // Step 5.1 of <https://w3c.github.io/IndexedDB/#asynchronously-execute-a-request>: Wait until request is the first item in transaction’s request list that is not processed.
                         if tx.pending_requests.front().copied() == Some(request)
+                            && !self.pending_copy_requests.contains(&request)
                             && self.can_dispatch_request(tx, &same_database)
                         {
                             self.dispatch_execute_request(id, request);
@@ -3285,6 +3342,7 @@ impl IndexedDbManager {
         for request in owned_requests {
             self.requests.remove(&request);
             self.pending_operations.remove(&request);
+            self.pending_copy_requests.remove(&request);
         }
         self.transactions.remove(&id);
     }

@@ -270,6 +270,11 @@ where
 
     let mut def = InterfaceDefinition::<Ty>::new();
     I::define_members_in_realm(&mut def, secure_context);
+    // Step 1.1 of <https://webidl.spec.whatwg.org/#define-the-attributes>: If attr is not exposed in realm, then continue.
+    // Step 1.1 of <https://webidl.spec.whatwg.org/#define-the-operations>: If op is not exposed in realm, then continue.
+    // Step 1.1 of <https://webidl.spec.whatwg.org/#define-the-constants>: If const is not exposed in realm, then continue.
+    // Note: The three member lists are filtered here, before the define
+    // algorithms iterate them.
     def.attributes
         .retain(|attribute| member_exposed(attribute.exposed, exposure));
     def.operations

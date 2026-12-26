@@ -6,6 +6,7 @@ use backend::{Backend, FetchReply, NetworkBackend, NetworkPartitionKey};
 use ipc_messages::content::{
     Command as ContentCommand, DocumentFetchId, FetchRequest, FetchResponse,
 };
+use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request, Response, ResponseRecipient};
 use std::collections::HashMap;
 use std::env;
@@ -90,11 +91,14 @@ pub fn run_net_process_with_server(
     let mut net_backend = Backend::new();
     let storage_root = storage_dir_from_args().unwrap_or_else(indexeddb::default_storage_root);
     let mut file_system = filesystem::FileSystemHandle::spawn(storage_root.clone());
-    let file_system_copy = file_system.copy_handle();
+    let (copy_completion_sender, copy_completion_receiver) =
+        crossbeam_channel::unbounded::<filesystem::CopyCompletion>();
+    let file_system_copy = file_system.copy_handle(copy_completion_sender);
     let mut indexed_db = indexeddb::IndexedDbHandle::spawn(
         storage_root,
         TLATracer::new("IndexedDB", "formal-web:net", None),
         file_system_copy,
+        copy_completion_receiver,
     );
 
     let mut sequence: u64 = 0;
@@ -206,7 +210,7 @@ pub fn run_net_process_with_server(
                             Request::IndexedDb(indexeddb_request) => {
                                 if matches!(
                                     &indexeddb_request,
-                                    ipc_messages::indexeddb::IndexedDbRequest::ExecuteRequest { .. }
+                                    IndexedDbRequest::ExecuteRequest { .. }
                                 ) {
                                     file_system.begin_barrier(sequence);
                                 }

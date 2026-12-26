@@ -1,3 +1,4 @@
+use ipc_messages::filesystem::FileSystemRequest;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -456,7 +457,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
                         Vec::new(),
                     );
                     if let Err(send_error) = sender.send(NetworkRequest::FileSystem(
-                        ipc_messages::filesystem::FileSystemRequest::ReleaseEnvironment {
+                        FileSystemRequest::ReleaseEnvironment {
                             content_process,
                             env,
                         },

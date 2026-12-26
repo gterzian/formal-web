@@ -3,9 +3,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use ipc::SharedBytes;
+use ipc_messages::content::EventLoopId;
 use ipc_messages::filesystem::{FileSystemRequest, FileSystemSyncReply};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
+use uuid::Uuid;
 
 use crate::filesystem::realm::{error_value, file_system_realm_info, send_file_system_request};
 use crate::js::Types;
@@ -88,7 +91,7 @@ impl FileSystemSyncAccessHandle {
         log_tla_event_with_environment(ec, "FileSystem", "ResumeWorker", Vec::new());
         match reply {
             FileSystemSyncReply::Read(Ok(bytes)) => {
-                buffer.write_bytes(0, &bytes, ec)?;
+                buffer.write_bytes(0, bytes.as_slice(), ec)?;
                 Ok(bytes.len() as u64)
             }
             FileSystemSyncReply::Read(Err(error)) => Err(error_value(&error, ec)),
@@ -141,7 +144,7 @@ impl FileSystemSyncAccessHandle {
                 content_process,
                 env,
                 access_id: self.access_id,
-                data: bytes,
+                data: SharedBytes::from_vec(bytes),
                 at,
             }
         })?;
@@ -266,14 +269,14 @@ impl FileSystemSyncAccessHandle {
         }
     }
 
+    // Note: The synchronous IPC reply channel is used only for methods the
+    // specification defines as synchronous (the sync access handle operations
+    // and FileReaderSync's read methods), whose dedicated worker thread pauses
+    // until the reply arrives. Synchronous IPC is disallowed everywhere else.
     fn send_sync(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-        build: impl FnOnce(
-            ipc::IpcSender<FileSystemSyncReply>,
-            uuid::Uuid,
-            ipc_messages::content::EventLoopId,
-        ) -> FileSystemRequest,
+        build: impl FnOnce(ipc::IpcSender<FileSystemSyncReply>, Uuid, EventLoopId) -> FileSystemRequest,
     ) -> Completion<FileSystemSyncReply, Types> {
         let info = match file_system_realm_info(ec)? {
             Ok(info) => info,

@@ -2,6 +2,7 @@
 //!
 //! <https://fs.spec.whatwg.org/>
 
+use crate::filesystem::handle::directory_iterator_value;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::filesystem::FileSystemWritableFileStream as WritableMarker;
@@ -27,8 +28,8 @@ fn with_handle<T>(
     f: impl FnOnce(&FileSystemHandle, &mut dyn ExecutionContext<Types>) -> Completion<T, Types>,
 ) -> Completion<T, Types> {
     let handle = match handle_from_js_value(this, ec) {
-        Some(DirectoryOrFile::File(handle)) => handle.handle,
-        Some(DirectoryOrFile::Directory(handle)) => handle.handle,
+        Some(DirectoryOrFile::File(handle)) => handle.handle.clone(),
+        Some(DirectoryOrFile::Directory(handle)) => handle.handle.clone(),
         None => return Err(ec.new_type_error("receiver is not a FileSystemHandle")),
     };
     f(&handle, ec)
@@ -527,7 +528,7 @@ fn directory_iterator_binding(
     kind: f64,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    let iterator = crate::filesystem::handle::directory_iterator_value(this, kind, ec)?;
+    let iterator = directory_iterator_value(this, kind, ec)?;
     Ok(Types::value_from_object(iterator))
 }
 

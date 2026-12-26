@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use super::event_loop::{EventLoopTaskSources, Task};
 use crate::dom::event::EventTarget;
+use crate::fileapi::Blob;
 use crate::filesystem::realm::FileSystemRealm;
 use crate::html::document_providers::{DocumentProviders, PaintDirty};
 use crate::html::images_processing_model::{
@@ -45,6 +46,7 @@ use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::storage::StorageManager;
 use crate::webidl::Callback;
+use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::encoding_error_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -294,12 +296,12 @@ pub struct GlobalScope {
     /// The id of this global object's responsible event loop (its relevant
     /// agent's event loop), set by the content process at document creation.
     #[ignore_trace]
-    event_loop_id: Rc<Cell<Option<ipc_messages::content::EventLoopId>>>,
+    event_loop_id: Rc<Cell<Option<EventLoopId>>>,
 
     /// The environment id net uses to own this realm's file system state and
     /// the File System model's `Environments` element.
     #[ignore_trace]
-    file_system_environment_id: Rc<Cell<Option<ipc_messages::content::EventLoopId>>>,
+    file_system_environment_id: Rc<Cell<Option<EventLoopId>>>,
 
     /// The id of the worker this global scope belongs to, when the global
     /// object is a worker global scope.  The timer machinery uses it to
@@ -358,7 +360,7 @@ pub struct GlobalScope {
 
     /// <https://w3c.github.io/FileAPI/#BlobURLStore>
     #[ignore_trace]
-    blob_url_store: Rc<RefCell<HashMap<String, crate::fileapi::Blob>>>,
+    blob_url_store: Rc<RefCell<HashMap<String, Blob>>>,
 
     /// The channel to the worker inbox of the event loop that owns the
     /// workers this realm spawns — that loop runs this realm (the window
@@ -658,22 +660,19 @@ impl GlobalScope {
         self.source_navigable_id.get()
     }
 
-    pub(crate) fn set_event_loop_id(&self, event_loop_id: ipc_messages::content::EventLoopId) {
+    pub(crate) fn set_event_loop_id(&self, event_loop_id: EventLoopId) {
         self.event_loop_id.set(Some(event_loop_id));
     }
 
-    pub(crate) fn event_loop_id(&self) -> Option<ipc_messages::content::EventLoopId> {
+    pub(crate) fn event_loop_id(&self) -> Option<EventLoopId> {
         self.event_loop_id.get()
     }
 
-    pub(crate) fn set_file_system_environment_id(
-        &self,
-        environment_id: ipc_messages::content::EventLoopId,
-    ) {
+    pub(crate) fn set_file_system_environment_id(&self, environment_id: EventLoopId) {
         self.file_system_environment_id.set(Some(environment_id));
     }
 
-    pub(crate) fn file_system_environment_id(&self) -> Option<ipc_messages::content::EventLoopId> {
+    pub(crate) fn file_system_environment_id(&self) -> Option<EventLoopId> {
         self.file_system_environment_id.get()
     }
 
@@ -797,12 +796,12 @@ impl GlobalScope {
         realm
     }
 
-    pub(crate) fn blob_url_store(&self) -> Rc<RefCell<HashMap<String, crate::fileapi::Blob>>> {
+    pub(crate) fn blob_url_store(&self) -> Rc<RefCell<HashMap<String, Blob>>> {
         Rc::clone(&self.blob_url_store)
     }
 
     /// <https://w3c.github.io/FileAPI/#add-an-entry>
-    pub(crate) fn add_blob_url(&self, blob: crate::fileapi::Blob) -> String {
+    pub(crate) fn add_blob_url(&self, blob: Blob) -> String {
         let origin = self
             .origin()
             .map(|origin| origin.serialization())
@@ -825,10 +824,7 @@ impl GlobalScope {
         if let Some(object) = self.storage_manager_object.get(ec) {
             return Ok(object);
         }
-        let object = crate::webidl::bindings::create_interface_instance::<Types, StorageManager>(
-            StorageManager::new(),
-            ec,
-        )?;
+        let object = create_interface_instance::<Types, StorageManager>(StorageManager::new(), ec)?;
         self.storage_manager_object.set(Some(object.clone()), ec);
         Ok(object)
     }

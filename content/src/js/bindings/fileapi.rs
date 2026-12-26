@@ -4,19 +4,21 @@
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
-use crate::fileapi::blob::{Blob, BlobInputPart, blob_from_js_value};
-use crate::fileapi::file::File;
+use crate::fileapi::blob::{Blob, BlobPart, BlobPropertyBag, EndingType, blob_from_js_value};
+use crate::fileapi::file::{File, FilePropertyBag};
 use crate::fileapi::filereader::{
     FileReader, FileReaderOperation, FileReaderSync, reader_blob_from_value,
 };
+use crate::infra::CodeUnit;
 use crate::js::Types;
 use crate::js::bindings::html::global_event_handlers::{get_event_handler, set_event_handler};
 use crate::webidl::bindings::{
     AttributeDef, ConstantDef, InterfaceDefinition, OperationDef, WebIdlInterface,
+    create_interface_instance,
 };
 use crate::webidl::buffer_source::convert_js_to_buffer_source;
 use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
-use crate::webidl::{convert_js_to_dom_string, convert_js_to_usv_string};
+use crate::webidl::{convert_js_to_dom_string, convert_js_to_sequence, convert_js_to_usv_string};
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsMethod =
@@ -53,50 +55,51 @@ fn is_buffer_source(value: &JsValue) -> bool {
 fn convert_blob_part(
     value: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<BlobInputPart, Types> {
+) -> Completion<BlobPart, Types> {
     if let Some(blob) = blob_from_js_value(&value, ec) {
-        return Ok(BlobInputPart::Blob(blob.serialized()));
+        return Ok(BlobPart::Blob(blob));
     }
     if is_buffer_source(&value) {
         let source = convert_js_to_buffer_source(&value, ec)?;
         let bytes = source.get_a_copy_of_the_buffer_source(ec)?;
-        return Ok(BlobInputPart::Bytes(bytes));
+        return Ok(BlobPart::Bytes(bytes));
     }
     let string = convert_js_to_usv_string(value, ec)?.to_rust_string();
-    Ok(BlobInputPart::String(string))
+    Ok(BlobPart::String(string))
 }
 
 fn convert_blob_parts(
     value: Option<&JsValue>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<Vec<BlobInputPart>, Types> {
+) -> Completion<Vec<BlobPart>, Types> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
     if Types::value_is_undefined(value) {
         return Ok(Vec::new());
     }
-    crate::webidl::convert_js_to_sequence(value.clone(), ec, convert_blob_part)
+    convert_js_to_sequence(value.clone(), ec, convert_blob_part)
 }
 
 // DOMString uses the code units directly; preserve them for Blob type.
-fn code_units_to_string(units: Vec<crate::infra::CodeUnit>) -> String {
+fn code_units_to_string(units: Vec<CodeUnit>) -> String {
     String::from_utf16_lossy(&units)
 }
 
 fn options_endings(
     dictionary: &DictionaryAccess<Types>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<String, Types> {
+) -> Completion<EndingType, Types> {
     match dictionary.get_member("endings", ec)? {
         Some(value) if !Types::value_is_undefined(&value) => {
             let endings = convert_js_to_usv_string(value, ec)?.to_rust_string();
-            if endings != "transparent" && endings != "native" {
-                return Err(ec.new_type_error("invalid EndingType"));
+            match endings.as_str() {
+                "transparent" => Ok(EndingType::Transparent),
+                "native" => Ok(EndingType::Native),
+                _ => Err(ec.new_type_error("invalid EndingType")),
             }
-            Ok(endings)
         }
-        _ => Ok(String::from("transparent")),
+        _ => Ok(EndingType::Transparent),
     }
 }
 
@@ -110,7 +113,7 @@ fn options_dictionary(
     }
 }
 
-fn media_type_from_options(
+fn type_from_options(
     dictionary: &DictionaryAccess<Types>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<String, Types> {
@@ -135,12 +138,16 @@ impl WebIdlInterface<Types> for Blob {
         args: &[JsValue],
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Self, Types> {
-        let parts = convert_blob_parts(args.first(), ec)?;
+        let parts = if args.is_empty() {
+            None
+        } else {
+            Some(convert_blob_parts(args.first(), ec)?)
+        };
         let dictionary = options_dictionary(args.get(1), ec)?;
         // Web IDL dictionary conversion reads members in lexicographical order.
         let endings = options_endings(&dictionary, ec)?;
-        let media_type = media_type_from_options(&dictionary, ec)?;
-        Ok(Blob::from_parts(parts, media_type, &endings))
+        let type_ = type_from_options(&dictionary, ec)?;
+        Ok(Blob::constructor(parts, BlobPropertyBag { type_, endings }))
     }
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
@@ -187,13 +194,15 @@ impl WebIdlInterface<Types> for File {
             }
             _ => None,
         };
-        let media_type = media_type_from_options(&dictionary, ec)?;
-        Ok(File::from_parts(
+        let type_ = type_from_options(&dictionary, ec)?;
+        Ok(File::constructor(
             parts,
             name,
-            media_type,
-            &endings,
-            last_modified,
+            FilePropertyBag {
+                type_,
+                endings,
+                last_modified,
+            },
         ))
     }
 
@@ -288,7 +297,7 @@ fn get_type(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let blob = blob_from_receiver(this, ec)?;
-    Ok(ec.value_from_string(ec.js_string_from_str(&blob.media_type())))
+    Ok(ec.value_from_string(ec.js_string_from_str(&blob.type_())))
 }
 
 fn slice_method(
@@ -316,7 +325,7 @@ fn slice_method(
         _ => None,
     };
     let sliced = blob.slice(start, end, content_type);
-    let object = crate::webidl::bindings::create_interface_instance::<Types, Blob>(sliced, ec)?;
+    let object = create_interface_instance::<Types, Blob>(sliced, ec)?;
     Ok(Types::value_from_object(object))
 }
 
@@ -495,7 +504,7 @@ fn read_as_array_buffer(
 ) -> Completion<JsValue, Types> {
     let blob = read_blob_argument(args, ec)?;
     with_file_reader(this, ec, |reader, ec| {
-        reader.initiate_read(blob, FileReaderOperation::ArrayBuffer, ec)?;
+        reader.read_operation(blob, FileReaderOperation::ArrayBuffer, ec)?;
         Ok(ec.value_undefined())
     })
 }
@@ -507,7 +516,7 @@ fn read_as_binary_string(
 ) -> Completion<JsValue, Types> {
     let blob = read_blob_argument(args, ec)?;
     with_file_reader(this, ec, |reader, ec| {
-        reader.initiate_read(blob, FileReaderOperation::BinaryString, ec)?;
+        reader.read_operation(blob, FileReaderOperation::BinaryString, ec)?;
         Ok(ec.value_undefined())
     })
 }
@@ -525,7 +534,7 @@ fn read_as_text(
         _ => None,
     };
     with_file_reader(this, ec, |reader, ec| {
-        reader.initiate_read(blob, FileReaderOperation::Text(encoding), ec)?;
+        reader.read_operation(blob, FileReaderOperation::Text(encoding), ec)?;
         Ok(ec.value_undefined())
     })
 }
@@ -537,7 +546,7 @@ fn read_as_data_url(
 ) -> Completion<JsValue, Types> {
     let blob = read_blob_argument(args, ec)?;
     with_file_reader(this, ec, |reader, ec| {
-        reader.initiate_read(blob, FileReaderOperation::DataUrl, ec)?;
+        reader.read_operation(blob, FileReaderOperation::DataUrl, ec)?;
         Ok(ec.value_undefined())
     })
 }

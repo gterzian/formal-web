@@ -1,3 +1,4 @@
+use crate::js::Types;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 mod readablebytestreamcontroller;
@@ -66,13 +67,13 @@ pub(crate) use writablestream::{
     construct_writable_stream, create_writable_stream_with_prototype, with_writable_stream_ref,
 };
 
-type NativeJsValue = <crate::js::Types as JsTypes>::JsValue;
+type NativeJsValue = <Types as JsTypes>::JsValue;
 
 pub(crate) fn enqueue_chunk_into_readable_stream(
     stream: &ReadableStream,
     chunk: NativeJsValue,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<(), crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
     let Some(controller) = stream.controller_slot(ec) else {
         return Ok(());
     };
@@ -85,8 +86,8 @@ pub(crate) fn enqueue_chunk_into_readable_stream(
 
 pub(crate) fn close_readable_stream_from_native(
     stream: &ReadableStream,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<(), crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
     let Some(controller) = stream.controller_slot(ec) else {
         return Ok(());
     };
@@ -100,8 +101,8 @@ pub(crate) fn close_readable_stream_from_native(
 pub(crate) fn error_readable_stream_from_native(
     stream: &ReadableStream,
     error: NativeJsValue,
-    ec: &mut dyn ExecutionContext<crate::js::Types>,
-) -> Completion<(), crate::js::Types> {
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
     let Some(controller) = stream.controller_slot(ec) else {
         return Ok(());
     };

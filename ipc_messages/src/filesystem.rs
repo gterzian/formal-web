@@ -7,8 +7,9 @@
 //! process.  Signed locators and file references cross the boundary so content
 //! can hold a handle or a File without keeping the entry itself.
 
+use crate::content::EventLoopId;
 use crate::content::{Command, DocumentId};
-use ipc::IpcSender;
+use ipc::{IpcSender, SharedBytes};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -81,13 +82,16 @@ pub struct FileReference {
     pub signature: Vec<u8>,
 }
 
-/// One part of a Blob: bytes held by content, or a range of a file reference
-/// whose bytes stay in net.
+/// One part of a Blob's byte sequence: bytes held by content, or a range of a
+/// file reference whose bytes stay in net.  The `Bytes` payload stays inline
+/// because a `SerializedBlob` can be part of a `SerializedRecord` that net
+/// persists to SQLite with postcard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SerializedBlobPart {
     Bytes(Vec<u8>),
     File {
-        reference: FileReference,
+        /// <https://w3c.github.io/FileAPI/#snapshot-state>
+        snapshot_state: FileReference,
         offset: u64,
         length: u64,
     },
@@ -96,8 +100,9 @@ pub enum SerializedBlobPart {
 /// <https://w3c.github.io/FileAPI/#dfn-Blob>
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SerializedBlob {
-    pub media_type: String,
-    pub parts: Vec<SerializedBlobPart>,
+    /// <https://w3c.github.io/FileAPI/#dfn-type>
+    pub type_: String,
+    pub byte_sequence: Vec<SerializedBlobPart>,
 }
 
 /// <https://webidl.spec.whatwg.org/#idl-DOMException>
@@ -119,7 +124,7 @@ impl FileSystemError {
 /// <https://fs.spec.whatwg.org/#typedefdef-filesystemwritechunktype>
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FileSystemWriteData {
-    Bytes(Vec<u8>),
+    Bytes(SharedBytes),
     Blob(SerializedBlob),
     Text(String),
 }
@@ -157,7 +162,7 @@ pub enum FileSystemTaskValue {
         name: String,
         last_modified: i64,
         size: u64,
-        media_type: String,
+        type_: String,
     },
     WritableStream {
         stream_id: u64,
@@ -166,7 +171,7 @@ pub enum FileSystemTaskValue {
         access_id: u64,
     },
     Resolve(Option<Vec<String>>),
-    Bytes(Vec<u8>),
+    Bytes(SharedBytes),
     IterationEntry {
         name: String,
         locator: SignedLocator,
@@ -182,19 +187,17 @@ pub enum FileSystemTask {
         result: Result<FileSystemTaskValue, FileSystemError>,
     },
 
-    /// One chunk of a Blob's byte stream.  `done` means the last chunk was
-    /// delivered and the stream is closed.
+    /// The byte sequence read for a Blob stream or FileReader read.
     StreamChunk {
         stream_id: u64,
-        result: Result<Vec<u8>, FileSystemError>,
-        done: bool,
+        result: Result<SharedBytes, FileSystemError>,
     },
 }
 
 /// The result handed to a paused worker's synchronous call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileSystemSyncReply {
-    Read(Result<Vec<u8>, FileSystemError>),
+    Read(Result<SharedBytes, FileSystemError>),
     Written(Result<u64, FileSystemError>),
     Truncated(Result<(), FileSystemError>),
     Size(Result<u64, FileSystemError>),
@@ -206,189 +209,199 @@ pub enum FileSystemSyncReply {
 /// System Standard and File API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileSystemRequest {
+    /// Carries <https://fs.spec.whatwg.org/#dom-storagemanager-getdirectory> to the file system queue.
     GetDirectory {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle> step 5 to the file system queue.
     GetFileHandle {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
         name: String,
         create: bool,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getdirectoryhandle> step 5 to the file system queue.
     GetDirectoryHandle {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
         name: String,
         create: bool,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-removeentry> step 4 to the file system queue.
     RemoveEntry {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
         name: String,
         recursive: bool,
     },
+    /// Carries <https://fs.spec.whatwg.org/#locator-resolve> step 2 to the file system queue.
     ResolveEntry {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         root: SignedLocator,
         child: SignedLocator,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemhandle-issameentry> steps 3.1-3.2 to the file system queue.
     IsSameEntry {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         first: SignedLocator,
         second: SignedLocator,
     },
+    /// Carries <https://fs.spec.whatwg.org/#ref-for-dfn-get-the-next-iteration-result> step 2 to the file system queue.
     IterateEntry {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
         iterator_id: u64,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-getfile> step 4 to the file system queue.
     GetFile {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable> step 5 to the file system queue.
     CreateWritable {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
         keep_existing_data: bool,
     },
+    /// Carries <https://fs.spec.whatwg.org/#write-a-chunk> steps 3.1-3.2 to the file system queue.
     WriteChunk {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         stream_id: u64,
         chunk: FileSystemWriteChunk,
     },
+    /// Carries <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 4 to the file system queue.
     CloseWritable {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         stream_id: u64,
     },
+    /// Carries <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 5 to the file system queue.
     AbortWritable {
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         stream_id: u64,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle> step 6 to the file system queue.
     CreateSyncAccessHandle {
         reply: FileSystemReplyTarget,
         call: u64,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-read-buffer-filesystemreadwriteoptions-options> steps 3-11 to the file system queue.
     SyncAccessRead {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         access_id: u64,
         size: u64,
         at: Option<u64>,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-write-buffer-filesystemreadwriteoptions-options> steps 2-15 to the file system queue.
     SyncAccessWrite {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         access_id: u64,
-        data: Vec<u8>,
+        data: SharedBytes,
         at: Option<u64>,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-truncate> steps 2-7 to the file system queue.
     SyncAccessTruncate {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         access_id: u64,
         new_size: u64,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-getsize> step 2 to the file system queue.
     SyncAccessGetSize {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         access_id: u64,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-flush> step 2 to the file system queue.
     SyncAccessFlush {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         access_id: u64,
     },
+    /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-close> step 5 to the file system queue.
     SyncAccessClose {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         access_id: u64,
     },
+    /// Carries the four synchronous read methods of
+    /// <https://w3c.github.io/FileAPI/#dfn-FileReaderSync> to net.
     ReadBlobSync {
-        reply: ipc::IpcSender<Result<Vec<u8>, FileSystemError>>,
+        reply: ipc::IpcSender<Result<SharedBytes, FileSystemError>>,
         content_process: Uuid,
         storage_key: String,
         blob: SerializedBlob,
     },
+    /// Starts step 3 of <https://w3c.github.io/FileAPI/#blob-get-stream> in net.
     GetStream {
         reply: FileSystemReplyTarget,
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
         storage_key: String,
         stream_id: u64,
         blob: SerializedBlob,
     },
-    PullStream {
-        content_process: Uuid,
-        env: crate::content::EventLoopId,
-        storage_key: String,
-        stream_id: u64,
-    },
-    CancelStream {
-        content_process: Uuid,
-        env: crate::content::EventLoopId,
-        storage_key: String,
-        stream_id: u64,
-    },
+    /// Releases the locks and access handles of one content environment.
     ReleaseEnvironment {
         content_process: Uuid,
-        env: crate::content::EventLoopId,
+        env: EventLoopId,
     },
-    ReleaseContentProcess {
-        content_process: Uuid,
-    },
+    /// Releases all locks and access handles of an exited content process.
+    ReleaseContentProcess { content_process: Uuid },
 }

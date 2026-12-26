@@ -2,13 +2,16 @@
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
-use crate::fetch::response::{Response, blob_from_response_body};
-use crate::fileapi::blob::{BlobInputPart, blob_from_js_value};
+use crate::fetch::response::{Response, ResponseBodyInit};
+use crate::fileapi::Blob;
+use crate::fileapi::blob::blob_from_js_value;
 use crate::js::Types;
-use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
+use crate::webidl::bindings::{
+    AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface, create_interface_instance,
+};
 use crate::webidl::buffer_source::convert_js_to_buffer_source;
-use crate::webidl::convert_js_to_usv_string;
 use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
+use crate::webidl::{convert_js_to_usv_string, resolved_promise};
 
 type JsValue = <Types as JsTypes>::JsValue;
 
@@ -48,23 +51,20 @@ impl WebIdlInterface<Types> for Response {
             }
             _ => DictionaryAccess::Empty,
         };
-        let mut media_type = String::new();
+        let mut content_type = None;
         if let Some(value) = dictionary.get_member("headers", ec)?
             && let Some(object) = Types::value_as_object(&value)
         {
             let key = ec.property_key_from_str("Content-Type");
             if ec.has_property(object.clone(), key.clone())? {
                 let value = ExecutionContext::get(ec, object, key)?;
-                media_type = convert_js_to_usv_string(value, ec)?.to_rust_string();
+                content_type = Some(convert_js_to_usv_string(value, ec)?.to_rust_string());
             }
         }
-        let part = if body.is_undefined() || body.is_null() {
-            Some(BlobInputPart::Bytes(Vec::new()))
+        let body = if body.is_undefined() || body.is_null() {
+            None
         } else if let Some(blob) = blob_from_js_value(&body, ec) {
-            if media_type.is_empty() {
-                media_type = blob.media_type();
-            }
-            Some(BlobInputPart::Blob(blob.serialized()))
+            Some(ResponseBodyInit::Blob(blob))
         } else if let Some(object) = Types::value_as_object(&body)
             && (Types::object_as_array_buffer(&object).is_some()
                 || Types::object_as_shared_array_buffer(&object).is_some()
@@ -72,16 +72,15 @@ impl WebIdlInterface<Types> for Response {
                 || Types::object_as_data_view(&object).is_some())
         {
             let source = convert_js_to_buffer_source(&body, ec)?;
-            Some(BlobInputPart::Bytes(
+            Some(ResponseBodyInit::BufferSource(
                 source.get_a_copy_of_the_buffer_source(ec)?,
             ))
         } else {
-            Some(BlobInputPart::String(
+            Some(ResponseBodyInit::String(
                 convert_js_to_usv_string(body, ec)?.to_rust_string(),
             ))
         };
-        let blob = blob_from_response_body(part.into_iter().collect(), media_type);
-        Ok(Response::from_blob(blob))
+        Ok(Response::constructor(body, content_type))
     }
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
@@ -184,15 +183,8 @@ fn blob_method(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     with_response(this, ec, |response, ec| {
-        let promise = crate::webidl::resolved_promise(
-            <Types as JsTypes>::value_from_object(
-                crate::webidl::bindings::create_interface_instance::<Types, crate::fileapi::Blob>(
-                    response.blob(),
-                    ec,
-                )?,
-            ),
-            ec,
-        )?;
+        let object = create_interface_instance::<Types, Blob>(response.blob(), ec)?;
+        let promise = resolved_promise(Types::value_from_object(object), ec)?;
         Ok(Types::value_from_object(promise))
     })
 }

@@ -1,3 +1,4 @@
+use crate::filesystem::writable::{abort_algorithm, close_algorithm, write_a_chunk};
 use js_engine::gc::GcCell;
 use js_engine::gc::gc_cell_new;
 use js_engine::gc_struct;
@@ -88,9 +89,7 @@ impl WriteAlgorithm {
                     }
                 }
             }
-            Self::FileSystemWritable { stream_id } => {
-                crate::filesystem::writable::write_a_chunk(*stream_id, chunk, ec)
-            }
+            Self::FileSystemWritable { stream_id } => write_a_chunk(*stream_id, chunk, ec),
         }
     }
 }
@@ -118,9 +117,7 @@ impl CloseAlgorithm {
                     Err(error_value) => rejected_promise(error_value, ec),
                 }
             }
-            Self::FileSystemWritable { stream_id } => {
-                crate::filesystem::writable::close_algorithm(*stream_id, ec)
-            }
+            Self::FileSystemWritable { stream_id } => close_algorithm(*stream_id, ec),
         }
     }
 }
@@ -152,9 +149,7 @@ impl AbortAlgorithm {
                     Err(error_value) => rejected_promise(error_value, ec),
                 }
             }
-            Self::FileSystemWritable { stream_id } => {
-                crate::filesystem::writable::abort_algorithm(*stream_id, reason, ec)
-            }
+            Self::FileSystemWritable { stream_id } => abort_algorithm(*stream_id, reason, ec),
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::webidl::bindings::create_interface_instance_with_prototype;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -825,10 +826,11 @@ fn create_writable_stream_object_with_prototype(
     let mut stream = WritableStream::new(ec);
     stream.initialize_writable_stream(ec);
     let stream_object: JsObject = match prototype {
-        Some(prototype) => crate::webidl::bindings::create_interface_instance_with_prototype::<
-            Types,
-            WritableStream,
-        >(prototype, stream.clone(), ec)?,
+        Some(prototype) => create_interface_instance_with_prototype::<Types, WritableStream>(
+            prototype,
+            stream.clone(),
+            ec,
+        )?,
         None => create_interface_instance::<Types, WritableStream>(stream.clone(), ec)?,
     };
     Ok((stream, stream_object))

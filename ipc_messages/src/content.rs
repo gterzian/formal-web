@@ -1,3 +1,4 @@
+use crate::filesystem::FileSystemTask;
 use crate::filesystem::SerializedBlob;
 use crate::graphics::DecodedImage;
 use crate::media::{VideoEmbedData, VideoPaintId};
@@ -1735,7 +1736,7 @@ pub enum Command {
     /// network process.
     FileSystemTask {
         document_id: DocumentId,
-        task: crate::filesystem::FileSystemTask,
+        task: FileSystemTask,
     },
     Shutdown,
 }

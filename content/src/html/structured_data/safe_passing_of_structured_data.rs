@@ -16,6 +16,10 @@
 // structured serialize/deserialize flows.)
 #![allow(dead_code)]
 
+use crate::fileapi::{Blob, File};
+use crate::filesystem::handle::locator_from_js_value;
+use crate::filesystem::realm::make_handle_object;
+use crate::webidl::bindings::create_interface_instance;
 use std::collections::HashMap;
 
 use ipc_messages::safe_passing_of_structured_data::{
@@ -449,7 +453,7 @@ fn structured_serialize_internal_walk(
     // Note: Blob, File and FileSystemHandle are the registered serializable platform objects.
     if let Some(blob) = ec
         .with_object_any(&object)
-        .and_then(|data| data.downcast_ref::<crate::fileapi::Blob>().cloned())
+        .and_then(|data| data.downcast_ref::<Blob>().cloned())
     {
         return Ok(memoize(
             memory,
@@ -460,7 +464,7 @@ fn structured_serialize_internal_walk(
     }
     if let Some(file) = ec
         .with_object_any(&object)
-        .and_then(|data| data.downcast_ref::<crate::fileapi::File>().cloned())
+        .and_then(|data| data.downcast_ref::<File>().cloned())
     {
         return Ok(memoize(
             memory,
@@ -473,7 +477,7 @@ fn structured_serialize_internal_walk(
             ec,
         ));
     }
-    if let Some(locator) = crate::filesystem::handle::locator_from_js_value(value, ec) {
+    if let Some(locator) = locator_from_js_value(value, ec) {
         return Ok(memoize(
             memory,
             &object,
@@ -1368,11 +1372,8 @@ fn structured_deserialize_walk(
             return Err(crate::webidl::data_clone_error_value(ec));
         }
         SerializedRecord::Blob(serialized_blob) => {
-            let blob = crate::fileapi::Blob::from_serialized(serialized_blob.clone());
-            let object = crate::webidl::bindings::create_interface_instance::<
-                Types,
-                crate::fileapi::Blob,
-            >(blob, ec)?;
+            let blob = Blob::from_serialized(serialized_blob.clone());
+            let object = create_interface_instance::<Types, Blob>(blob, ec)?;
             value = Types::value_from_object(object);
         }
         SerializedRecord::File {
@@ -1380,19 +1381,12 @@ fn structured_deserialize_walk(
             name,
             last_modified,
         } => {
-            let file = crate::fileapi::file::File::from_serialized(
-                blob.clone(),
-                name.clone(),
-                *last_modified,
-            );
-            let object = crate::webidl::bindings::create_interface_instance::<
-                Types,
-                crate::fileapi::File,
-            >(file, ec)?;
+            let file = File::from_serialized(blob.clone(), name.clone(), *last_modified);
+            let object = create_interface_instance::<Types, File>(file, ec)?;
             value = Types::value_from_object(object);
         }
         SerializedRecord::FileSystemHandle(locator) => {
-            value = crate::filesystem::realm::make_handle_object(locator.clone(), ec)?;
+            value = make_handle_object(locator.clone(), ec)?;
         }
         // Back references resolve at step 2 (the memory map); a reference to
         // an index not yet built is a malformed record.

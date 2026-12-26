@@ -1,3 +1,4 @@
+use crate::js::build_context::build_worker_realm;
 use log::{debug, error};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
@@ -288,12 +289,8 @@ impl EnvironmentSettingsObject {
         let document = Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())));
         let origin = Origin::from_url(&creation_url);
         let secure_context = is_secure_context(&origin, &creation_url);
-        let mut engine = crate::js::build_context::build_worker_realm(
-            Rc::clone(&document),
-            name,
-            worker_type,
-            secure_context,
-        )?;
+        let mut engine =
+            build_worker_realm(Rc::clone(&document), name, worker_type, secure_context)?;
 
         // Connect the new realm's GlobalScope to the content process through
         // the EC trait's realm_global_object + with_object_any.

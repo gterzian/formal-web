@@ -1,11 +1,14 @@
 //! <https://fs.spec.whatwg.org/#api-filesystemwritablefilestream>
 
+use ipc::SharedBytes;
 use ipc_messages::filesystem::{
     FileSystemRequest, FileSystemWriteChunk, FileSystemWriteData, SerializedBlob,
+    SerializedBlobPart,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
+use crate::fileapi::{Blob, File};
 use crate::filesystem::realm::{
     PromiseKind, file_system_realm_info, send_file_system_request, start_file_system_call,
 };
@@ -14,7 +17,7 @@ use crate::js::platform_objects::{
     log_tla_event_with_environment, tla_trace_enabled, tla_value_token,
 };
 use crate::streams::{
-    AbortAlgorithm, CloseAlgorithm, WritableStartAlgorithm, WriteAlgorithm,
+    AbortAlgorithm, CloseAlgorithm, WritableStartAlgorithm, WritableStream, WriteAlgorithm,
     create_writable_stream_with_prototype, with_writable_stream_default_writer_ref,
     writable_stream_default_writer_release,
 };
@@ -82,10 +85,10 @@ pub(crate) fn serialized_blob_from_value(
     let object = Types::value_as_object(value)?;
     let blob = ec
         .with_object_any(&object)
-        .and_then(|data| data.downcast_ref::<crate::fileapi::Blob>().cloned())
+        .and_then(|data| data.downcast_ref::<Blob>().cloned())
         .or_else(|| {
             ec.with_object_any(&object)
-                .and_then(|data| data.downcast_ref::<crate::fileapi::File>().cloned())
+                .and_then(|data| data.downcast_ref::<File>().cloned())
                 .map(|file| file.blob.clone())
         })?;
     Some(blob.serialized())
@@ -103,7 +106,7 @@ fn convert_data(
     {
         let source = convert_js_to_buffer_source(&value, ec)?;
         let bytes = source.get_a_copy_of_the_buffer_source(ec)?;
-        return Ok(FileSystemWriteData::Bytes(bytes));
+        return Ok(FileSystemWriteData::Bytes(SharedBytes::from_vec(bytes)));
     }
     let string = convert_js_to_usv_string(value, ec)?;
     Ok(FileSystemWriteData::Text(string.to_rust_string()))
@@ -158,7 +161,7 @@ pub(crate) fn convert_write_chunk(
         let source = convert_js_to_buffer_source(&chunk, ec)?;
         let bytes = source.get_a_copy_of_the_buffer_source(ec)?;
         return Ok(FileSystemWriteChunk::Write {
-            data: FileSystemWriteData::Bytes(bytes),
+            data: FileSystemWriteData::Bytes(SharedBytes::from_vec(bytes)),
             position: None,
         });
     }
@@ -278,47 +281,45 @@ pub(crate) fn write_a_chunk(
             FileSystemWriteChunk::Write {
                 data: FileSystemWriteData::Blob(blob),
                 ..
-            } if blob.parts.len() == 1
-                && matches!(
-                    blob.parts[0],
-                    ipc_messages::filesystem::SerializedBlobPart::File { .. }
-                ) =>
+            } if blob.byte_sequence.len() == 1
+                && matches!(blob.byte_sequence[0], SerializedBlobPart::File { .. }) =>
             {
-                if let ipc_messages::filesystem::SerializedBlobPart::File { reference, .. } =
-                    &blob.parts[0]
-                {
+                if let SerializedBlobPart::File { snapshot_state, .. } = &blob.byte_sequence[0] {
                     log_tla_event_with_environment(
                         ec,
                         "FileSystem",
                         "WriteAChunkWithFile",
                         vec![
                             stream_id.to_string(),
-                            reference.entry.to_string(),
-                            reference.version.to_string(),
+                            snapshot_state.entry.to_string(),
+                            snapshot_state.version.to_string(),
                         ],
                     );
                 }
             }
             FileSystemWriteChunk::Write { data, .. } => {
                 let token = match data {
-                    FileSystemWriteData::Bytes(bytes) => tla_value_token(bytes),
+                    FileSystemWriteData::Bytes(bytes) => tla_value_token(bytes.as_slice()),
                     FileSystemWriteData::Text(text) => tla_value_token(text.as_bytes()),
                     FileSystemWriteData::Blob(blob) => {
                         let mut bytes = Vec::new();
-                        for part in &blob.parts {
+                        for part in &blob.byte_sequence {
                             match part {
-                                ipc_messages::filesystem::SerializedBlobPart::Bytes(data) => {
+                                SerializedBlobPart::Bytes(data) => {
                                     bytes.extend_from_slice(data);
                                 }
-                                ipc_messages::filesystem::SerializedBlobPart::File {
-                                    reference,
+                                SerializedBlobPart::File {
+                                    snapshot_state,
                                     offset,
                                     length,
                                 } => {
                                     bytes.extend_from_slice(
                                         format!(
                                             "{}:{}:{}:{}",
-                                            reference.entry, reference.version, offset, length
+                                            snapshot_state.entry,
+                                            snapshot_state.version,
+                                            offset,
+                                            length
                                         )
                                         .as_bytes(),
                                     );
@@ -403,7 +404,7 @@ pub(crate) fn abort_algorithm(
 }
 
 fn write_through_writer(
-    stream: &crate::streams::WritableStream,
+    stream: &WritableStream,
     chunk: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
@@ -417,7 +418,7 @@ fn write_through_writer(
 
 /// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-write>
 pub(crate) fn write_method(
-    stream: &crate::streams::WritableStream,
+    stream: &WritableStream,
     data: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
@@ -430,7 +431,7 @@ pub(crate) fn write_method(
 
 /// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-seek>
 pub(crate) fn seek_method(
-    stream: &crate::streams::WritableStream,
+    stream: &WritableStream,
     position: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
@@ -449,7 +450,7 @@ pub(crate) fn seek_method(
 
 /// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-truncate>
 pub(crate) fn truncate_method(
-    stream: &crate::streams::WritableStream,
+    stream: &WritableStream,
     size: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
@@ -469,17 +470,11 @@ pub(crate) fn truncate_method(
 pub(crate) fn with_stream_ref<T>(
     object: &JsObject,
     ec: &mut dyn ExecutionContext<Types>,
-    f: impl FnOnce(
-        &crate::streams::WritableStream,
-        &mut dyn ExecutionContext<Types>,
-    ) -> Completion<T, Types>,
+    f: impl FnOnce(&WritableStream, &mut dyn ExecutionContext<Types>) -> Completion<T, Types>,
 ) -> Completion<T, Types> {
     let stream = ec
         .with_object_any(object)
-        .and_then(|data| {
-            data.downcast_ref::<crate::streams::WritableStream>()
-                .cloned()
-        })
+        .and_then(|data| data.downcast_ref::<WritableStream>().cloned())
         .ok_or_else(|| ec.new_type_error("receiver is not a FileSystemWritableFileStream"))?;
     f(&stream, ec)
 }

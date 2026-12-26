@@ -1,17 +1,19 @@
 //! Tasks queued by the File System and File API parallel steps.
 
-use ipc_messages::filesystem::{FileSystemTask, FileSystemTaskValue};
+use ipc_messages::filesystem::{FileSystemError, FileSystemTask, FileSystemTaskValue};
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
+use crate::fileapi::blob::bytes_to_js_value;
+use crate::fileapi::create_file_from_reference;
 use crate::filesystem::realm::{
-    PendingOperation, PromiseKind, StreamChunkDelivery, error_value, make_handle_object,
-    request_stream_pull, with_file_system_realm,
+    PendingOperation, PromiseKind, StreamDelivery, error_value, make_handle_object,
+    with_file_system_realm,
 };
 use crate::filesystem::sync_access_handle::FileSystemSyncAccessHandle;
 use crate::filesystem::writable::create_from_stream_id;
 use crate::js::Types;
 use crate::streams::{
-    close_readable_stream_from_native, enqueue_chunk_into_readable_stream,
+    ReadableStream, close_readable_stream_from_native, enqueue_chunk_into_readable_stream,
     error_readable_stream_from_native,
 };
 use crate::webidl::bindings::create_interface_instance;
@@ -26,17 +28,15 @@ pub(crate) fn handle_file_system_task(
 ) -> Completion<(), Types> {
     match task {
         FileSystemTask::Settle { call, result } => handle_settle(call, result, ec),
-        FileSystemTask::StreamChunk {
-            stream_id,
-            result,
-            done,
-        } => handle_stream_chunk(stream_id, result, done, ec),
+        FileSystemTask::StreamChunk { stream_id, result } => {
+            handle_stream_chunk(stream_id, result.map(|bytes| bytes.into_vec()), ec)
+        }
     }
 }
 
 fn handle_settle(
     call: u64,
-    result: Result<FileSystemTaskValue, ipc_messages::filesystem::FileSystemError>,
+    result: Result<FileSystemTaskValue, FileSystemError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     let pending = with_file_system_realm(ec, |realm, ec| Ok(realm.take_pending(call, ec)))?;
@@ -110,15 +110,8 @@ fn task_value_to_js(
             name,
             last_modified,
             size,
-            media_type,
-        } => crate::fileapi::create_file_from_reference(
-            reference,
-            name,
-            last_modified,
-            size,
-            media_type,
-            ec,
-        ),
+            type_,
+        } => create_file_from_reference(reference, name, last_modified, size, type_, ec),
         FileSystemTaskValue::WritableStream { stream_id } => create_from_stream_id(stream_id, ec),
         FileSystemTaskValue::SyncAccessHandle { access_id } => {
             let handle = FileSystemSyncAccessHandle::new(access_id);
@@ -137,116 +130,59 @@ fn task_value_to_js(
                 Ok(Types::value_from_object(array))
             }
         },
-        FileSystemTaskValue::Bytes(bytes) => {
-            crate::fileapi::blob::bytes_to_js_value(&bytes, kind, ec)
-        }
+        FileSystemTaskValue::Bytes(bytes) => bytes_to_js_value(bytes.as_slice(), kind, ec),
     }
 }
 
 fn handle_stream_chunk(
     stream_id: u64,
-    result: Result<Vec<u8>, ipc_messages::filesystem::FileSystemError>,
-    done: bool,
+    result: Result<Vec<u8>, FileSystemError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     let delivery = with_file_system_realm(ec, |realm, ec| {
-        realm.take_stream_chunk(stream_id, result, done, ec)
+        Ok(realm.take_stream_chunk(stream_id, result, ec))
     })?;
     let Some(delivery) = delivery else {
         return Ok(());
     };
     match delivery {
-        StreamChunkDelivery::Readable {
-            stream,
-            result,
-            done,
-        } => deliver_readable_stream_chunk(&stream, result, done, ec)?,
-        StreamChunkDelivery::BlobBytes {
+        StreamDelivery::Readable { stream, result } => {
+            deliver_readable_stream_chunk(&stream, result, ec)?;
+        }
+        StreamDelivery::BlobBytes {
             kind,
             resolvers,
-            bytes,
             result,
-            done,
-        } => match result {
-            Err(error) => {
-                let reason = error_value(&error, ec);
-                let undefined = ec.value_undefined();
-                ec.call(&resolvers.reject, &undefined, &[reason])?;
-            }
-            Ok(_) => {
-                if done {
-                    let value = crate::fileapi::blob::bytes_to_js_value(&bytes, kind, ec)?;
-                    let undefined = ec.value_undefined();
+        } => {
+            let undefined = ec.value_undefined();
+            match result {
+                Err(error) => {
+                    let reason = error_value(&error, ec);
+                    ec.call(&resolvers.reject, &undefined, &[reason])?;
+                }
+                Ok(bytes) => {
+                    let value = bytes_to_js_value(&bytes, kind, ec)?;
                     ec.call(&resolvers.resolve, &undefined, &[value])?;
-                } else if let Err(error) = request_stream_pull(stream_id, ec) {
-                    let undefined = ec.value_undefined();
-                    ec.call(&resolvers.reject, &undefined, &[error])?;
                 }
             }
-        },
-        StreamChunkDelivery::FileReader {
+        }
+        StreamDelivery::FileReader {
             reader,
             generation,
             operation,
-            media_type,
-            bytes,
+            type_,
             result,
-            done,
-        } => match result {
-            Err(error) => {
-                let reason = error_value(&error, ec);
-                crate::fileapi::filereader::queue_file_reader_task(
-                    ec,
-                    crate::fileapi::filereader::FileReaderTask::Error {
-                        reader,
-                        generation,
-                        error: reason,
-                    },
-                )?;
-            }
-            Ok(chunk) => {
-                if !chunk.is_empty() {
-                    crate::fileapi::filereader::queue_file_reader_task(
-                        ec,
-                        crate::fileapi::filereader::FileReaderTask::Progress {
-                            reader: reader.clone(),
-                            generation,
-                            bytes: chunk,
-                        },
-                    )?;
-                }
-                if done {
-                    crate::fileapi::filereader::queue_file_reader_task(
-                        ec,
-                        crate::fileapi::filereader::FileReaderTask::Complete {
-                            reader,
-                            generation,
-                            bytes,
-                            media_type,
-                            operation,
-                        },
-                    )?;
-                } else if let Err(error) = request_stream_pull(stream_id, ec) {
-                    crate::fileapi::filereader::queue_file_reader_task(
-                        ec,
-                        crate::fileapi::filereader::FileReaderTask::Error {
-                            reader,
-                            generation,
-                            error,
-                        },
-                    )?;
-                }
-            }
-        },
+        } => {
+            reader.handle_read_operation_result(generation, operation, type_, result, ec)?;
+        }
     }
     Ok(())
 }
 
 /// <https://w3c.github.io/FileAPI/#blob-get-stream>
 fn deliver_readable_stream_chunk(
-    stream: &crate::streams::ReadableStream,
-    result: Result<Vec<u8>, ipc_messages::filesystem::FileSystemError>,
-    done: bool,
+    stream: &ReadableStream,
+    result: Result<Vec<u8>, FileSystemError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     match result {
@@ -263,10 +199,9 @@ fn deliver_readable_stream_chunk(
                 enqueue_chunk_into_readable_stream(stream, Types::value_from_object(view), ec)?;
             }
             // Note: The spec's reading loop closes the stream after the last
-            // chunk; a done chunk carries no bytes and closes stream here.
-            if done {
-                close_readable_stream_from_native(stream, ec)?;
-            }
+            // chunk; net delivers the whole byte sequence in one task and the
+            // stream closes here.
+            close_readable_stream_from_native(stream, ec)?;
         }
     }
     Ok(())

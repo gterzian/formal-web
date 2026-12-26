@@ -3,4 +3,6 @@
 
 mod manager;
 
-pub(crate) use manager::{BlobFetchRequest, FileSystemCopyHandle, FileSystemHandle};
+pub(crate) use manager::{
+    BlobFetchRequest, CopyCompletion, FileSystemCopyHandle, FileSystemHandle,
+};
