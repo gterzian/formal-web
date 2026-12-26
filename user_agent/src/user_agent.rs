@@ -18,6 +18,7 @@ use ipc_messages::content::{
     LoadedDocumentResponse, NavigableId, NavigateRequest, NavigationFetchId, NavigationId,
     UserNavigationInvolvement, UserScript, WebviewId, WorkerId, WorkerOwner, iframe_target_name,
 };
+use ipc_messages::filesystem::FileSystemRequest;
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::Request as NetworkRequest;
@@ -3815,6 +3816,17 @@ impl UserAgentWorker {
             )) {
                 error!("failed to send IndexedDB force-close for exited content process: {error}");
             }
+        }
+        if let Err(error) = self
+            .net_connection
+            .sender()
+            .send(NetworkRequest::FileSystem(
+                FileSystemRequest::ReleaseContentProcess {
+                    content_process: entry.event_loop.network_process_token,
+                },
+            ))
+        {
+            error!("failed to send file system release for exited content process: {error}");
         }
         Some(entry)
     }

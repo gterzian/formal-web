@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use ipc_messages::content::EventLoopId;
 use ipc_messages::filesystem::{
-    FileSystemError, FileSystemReplyTarget, FileSystemRequest, SignedLocator,
+    FileSystemError, FileSystemReplyTarget, FileSystemRequest, SerializedBlob, SignedLocator,
 };
 use ipc_messages::network::Request as NetworkRequest;
 use js_engine::gc::{GcCell, gc_cell_new};
@@ -21,6 +21,7 @@ use crate::js::platform_objects::with_global_scope;
 use crate::storage::obtain_a_storage_key;
 use crate::streams::ReadableStream;
 use crate::webidl::dom_exception::dom_exception_named_value;
+use crate::webidl::promise::{rejected_promise, resolved_promise};
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -38,6 +39,60 @@ pub enum PromiseKind {
 }
 
 #[gc_struct]
+pub(crate) enum StreamConsumer {
+    Readable(ReadableStream),
+    BlobBytes {
+        #[ignore_trace]
+        kind: PromiseKind,
+        resolvers: PromiseResolvers<Types>,
+    },
+    FileReader {
+        reader: crate::fileapi::FileReader,
+        #[ignore_trace]
+        generation: u64,
+        #[ignore_trace]
+        operation: crate::fileapi::filereader::FileReaderOperation,
+        #[ignore_trace]
+        media_type: String,
+    },
+}
+
+enum StreamChunkConsumer {
+    Readable(ReadableStream),
+    BlobBytes(PromiseKind, PromiseResolvers<Types>),
+    FileReader(
+        crate::fileapi::FileReader,
+        u64,
+        crate::fileapi::filereader::FileReaderOperation,
+        String,
+    ),
+}
+
+pub(crate) enum StreamChunkDelivery {
+    Readable {
+        stream: ReadableStream,
+        result: Result<Vec<u8>, FileSystemError>,
+        done: bool,
+    },
+    BlobBytes {
+        kind: PromiseKind,
+        resolvers: PromiseResolvers<Types>,
+        bytes: Vec<u8>,
+        result: Result<Vec<u8>, FileSystemError>,
+        done: bool,
+    },
+    FileReader {
+        reader: crate::fileapi::FileReader,
+        generation: u64,
+        operation: crate::fileapi::filereader::FileReaderOperation,
+        media_type: String,
+        bytes: Vec<u8>,
+        result: Result<Vec<u8>, FileSystemError>,
+        done: bool,
+    },
+}
+
+#[gc_struct]
 pub(crate) enum FileSystemScriptObject {
     PendingPromise {
         id: u64,
@@ -49,17 +104,11 @@ pub(crate) enum FileSystemScriptObject {
     },
     Stream {
         id: u64,
-        stream: ReadableStream,
-    },
-    FileReaderRead {
-        call: u64,
-        reader: crate::fileapi::FileReader,
         #[ignore_trace]
-        generation: u64,
+        awaiting: Rc<Cell<bool>>,
+        consumer: StreamConsumer,
         #[ignore_trace]
-        operation: crate::fileapi::filereader::FileReaderOperation,
-        #[ignore_trace]
-        media_type: String,
+        bytes: Rc<RefCell<Vec<u8>>>,
     },
 }
 
@@ -68,12 +117,6 @@ pub(crate) enum PendingOperation {
         kind: PromiseKind,
         resolvers: PromiseResolvers<Types>,
         past_results: Option<Rc<RefCell<Vec<String>>>>,
-    },
-    FileReader {
-        reader: crate::fileapi::FileReader,
-        generation: u64,
-        operation: crate::fileapi::filereader::FileReaderOperation,
-        media_type: String,
     },
 }
 
@@ -115,24 +158,6 @@ impl FileSystemRealm {
             });
     }
 
-    pub(crate) fn register_iteration_promise(
-        &self,
-        id: u64,
-        kind: PromiseKind,
-        resolvers: PromiseResolvers<Types>,
-        past_results: Rc<RefCell<Vec<String>>>,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) {
-        self.objects
-            .borrow_mut(ec)
-            .push(FileSystemScriptObject::PendingPromise {
-                id,
-                kind,
-                resolvers,
-                past_results: Some(past_results),
-            });
-    }
-
     pub(crate) fn take_promise(
         &self,
         id: u64,
@@ -159,46 +184,181 @@ impl FileSystemRealm {
         stream: ReadableStream,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
-        self.objects
-            .borrow_mut(ec)
-            .push(FileSystemScriptObject::Stream { id, stream });
+        self.register_stream_consumer(id, StreamConsumer::Readable(stream), ec);
     }
 
-    pub(crate) fn find_stream(
+    pub(crate) fn register_stream_consumer(
         &self,
         id: u64,
+        consumer: StreamConsumer,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<ReadableStream> {
+    ) {
         self.objects
-            .get(ec)
-            .into_iter()
-            .find_map(|entry| match entry {
-                FileSystemScriptObject::Stream {
-                    id: entry_id,
-                    stream,
-                } if entry_id == id => Some(stream),
-                _ => None,
-            })
+            .borrow_mut(ec)
+            .push(FileSystemScriptObject::Stream {
+                id,
+                awaiting: Rc::new(Cell::new(false)),
+                consumer,
+                bytes: Rc::new(RefCell::new(Vec::new())),
+            });
     }
 
-    pub(crate) fn register_file_reader_read(
+    pub(crate) fn register_blob_bytes_stream(
         &self,
-        call: u64,
+        id: u64,
+        kind: PromiseKind,
+        resolvers: PromiseResolvers<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.register_stream_consumer(id, StreamConsumer::BlobBytes { kind, resolvers }, ec);
+    }
+
+    pub(crate) fn register_file_reader_stream(
+        &self,
+        id: u64,
         reader: crate::fileapi::FileReader,
         generation: u64,
         operation: crate::fileapi::filereader::FileReaderOperation,
         media_type: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
-        self.objects
-            .borrow_mut(ec)
-            .push(FileSystemScriptObject::FileReaderRead {
-                call,
+        self.register_stream_consumer(
+            id,
+            StreamConsumer::FileReader {
                 reader,
                 generation,
                 operation,
                 media_type,
-            });
+            },
+            ec,
+        );
+    }
+
+    pub(crate) fn stream_mark_awaiting(
+        &self,
+        id: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> bool {
+        let objects = self.objects.get(ec);
+        let Some(index) = objects.iter().position(|entry| {
+            matches!(entry, FileSystemScriptObject::Stream { id: entry_id, .. } if *entry_id == id)
+        }) else {
+            return false;
+        };
+        let awaiting = match &objects[index] {
+            FileSystemScriptObject::Stream { awaiting, .. } => awaiting.clone(),
+            _ => return false,
+        };
+        if awaiting.get() {
+            return false;
+        }
+        awaiting.set(true);
+        true
+    }
+
+    pub(crate) fn stream_begin_pull(&self, id: u64, ec: &mut dyn ExecutionContext<Types>) -> bool {
+        self.stream_mark_awaiting(id, ec)
+    }
+
+    pub(crate) fn remove_stream(&self, id: u64, ec: &mut dyn ExecutionContext<Types>) -> bool {
+        let objects = self.objects.borrow(ec);
+        let Some(position) = objects.iter().position(|entry| {
+            matches!(entry, FileSystemScriptObject::Stream { id: entry_id, .. } if *entry_id == id)
+        }) else {
+            return false;
+        };
+        drop(objects);
+        self.objects.remove(position, ec);
+        true
+    }
+
+    pub(crate) fn take_stream_chunk(
+        &self,
+        stream_id: u64,
+        result: Result<Vec<u8>, FileSystemError>,
+        done: bool,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Option<StreamChunkDelivery>, Types> {
+        let objects = self.objects.get(ec);
+        let Some(position) = objects.iter().position(
+            |entry| matches!(entry, FileSystemScriptObject::Stream { id, .. } if *id == stream_id),
+        ) else {
+            return Ok(None);
+        };
+        let (awaiting, bytes, consumer_kind) = match &objects[position] {
+            FileSystemScriptObject::Stream {
+                awaiting,
+                consumer,
+                bytes,
+                ..
+            } => {
+                let kind = match consumer {
+                    StreamConsumer::Readable(stream) => {
+                        StreamChunkConsumer::Readable(stream.clone())
+                    }
+                    StreamConsumer::BlobBytes { kind, resolvers } => {
+                        StreamChunkConsumer::BlobBytes(*kind, resolvers.clone())
+                    }
+                    StreamConsumer::FileReader {
+                        reader,
+                        generation,
+                        operation,
+                        media_type,
+                    } => StreamChunkConsumer::FileReader(
+                        reader.clone(),
+                        *generation,
+                        operation.clone(),
+                        media_type.clone(),
+                    ),
+                };
+                (awaiting.clone(), bytes.clone(), kind)
+            }
+            _ => return Ok(None),
+        };
+        let failure = result.is_err();
+        let remove = done || failure;
+        if let Ok(chunk) = &result
+            && !chunk.is_empty()
+            && !matches!(consumer_kind, StreamChunkConsumer::Readable(_))
+        {
+            bytes.borrow_mut().extend_from_slice(chunk);
+        }
+        if remove {
+            self.objects.remove(position, ec);
+        } else {
+            awaiting.set(false);
+        }
+        let bytes_snapshot = if done {
+            bytes.borrow().clone()
+        } else {
+            Vec::new()
+        };
+        let delivery = match consumer_kind {
+            StreamChunkConsumer::Readable(stream) => StreamChunkDelivery::Readable {
+                stream,
+                result,
+                done,
+            },
+            StreamChunkConsumer::BlobBytes(kind, resolvers) => StreamChunkDelivery::BlobBytes {
+                kind,
+                resolvers,
+                bytes: bytes_snapshot,
+                result,
+                done,
+            },
+            StreamChunkConsumer::FileReader(reader, generation, operation, media_type) => {
+                StreamChunkDelivery::FileReader {
+                    reader,
+                    generation,
+                    operation,
+                    media_type,
+                    bytes: bytes_snapshot,
+                    result,
+                    done,
+                }
+            }
+        };
+        Ok(Some(delivery))
     }
 
     pub(crate) fn take_pending(
@@ -210,10 +370,7 @@ impl FileSystemRealm {
             let objects = self.objects.borrow(ec);
             objects.iter().position(|entry| match entry {
                 FileSystemScriptObject::PendingPromise { id, .. } => *id == call,
-                FileSystemScriptObject::FileReaderRead {
-                    call: entry_call, ..
-                } => *entry_call == call,
-                _ => false,
+                FileSystemScriptObject::Stream { .. } => false,
             })?
         };
         let removed = self.objects.remove(position, ec);
@@ -227,18 +384,6 @@ impl FileSystemRealm {
                 kind,
                 resolvers,
                 past_results,
-            }),
-            FileSystemScriptObject::FileReaderRead {
-                reader,
-                generation,
-                operation,
-                media_type,
-                ..
-            } => Some(PendingOperation::FileReader {
-                reader,
-                generation,
-                operation,
-                media_type,
             }),
             _ => None,
         }
@@ -297,6 +442,15 @@ pub(crate) fn trace_file_system_event(
         event,
         full_args,
     );
+}
+
+/// Whether the realm has a File System trace sender, so content can skip
+/// building trace tokens when tracing is off.
+pub(crate) fn file_system_trace_enabled(ec: &mut dyn ExecutionContext<Types>) -> bool {
+    with_global_scope(ec, |global_scope, _ec| {
+        Ok(global_scope.trace_sender().is_some())
+    })
+    .unwrap_or(false)
 }
 
 /// A trace token for a chunk's bytes; the model only compares chunk values and
@@ -380,6 +534,119 @@ pub(crate) fn send_file_system_request(
         .map_err(|error| dom_exception_named_value("UnknownError", &error.to_string(), ec))
 }
 
+pub(crate) fn request_stream_pull(
+    stream_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let should_pull =
+        with_file_system_realm(ec, |realm, ec| Ok(realm.stream_begin_pull(stream_id, ec)))?;
+    if !should_pull {
+        return Ok(());
+    }
+    let info = match file_system_realm_info(ec)? {
+        Ok(info) => info,
+        Err(error) => {
+            let reason = error_value(&error, ec);
+            return Err(reason);
+        }
+    };
+    send_file_system_request(
+        ec,
+        FileSystemRequest::PullStream {
+            content_process: info.content_process,
+            env: info.env,
+            storage_key: info.storage_key,
+            stream_id,
+        },
+    )
+}
+
+pub(crate) fn pull_file_system_stream(
+    stream_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    match request_stream_pull(stream_id, ec) {
+        Ok(()) => {
+            let undefined = ec.value_undefined();
+            resolved_promise(undefined, ec)
+        }
+        Err(error) => rejected_promise(error, ec),
+    }
+}
+
+fn resolve_promise_undefined(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsObject, Types> {
+    let (promise_value, resolvers) = ec.new_promise_pending()?;
+    let promise_object = Types::value_as_object(&promise_value)
+        .ok_or_else(|| ec.new_type_error("new_promise_pending did not return an object"))?;
+    let undefined = ec.value_undefined();
+    ec.call(
+        &resolvers.resolve,
+        &undefined,
+        std::slice::from_ref(&undefined),
+    )?;
+    Ok(promise_object)
+}
+
+pub(crate) fn cancel_file_system_stream(
+    stream_id: u64,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
+    let info = match file_system_realm_info(ec)? {
+        Ok(info) => info,
+        Err(_) => return resolve_promise_undefined(ec),
+    };
+    if let Err(error) = send_file_system_request(
+        ec,
+        FileSystemRequest::CancelStream {
+            content_process: info.content_process,
+            env: info.env,
+            storage_key: info.storage_key,
+            stream_id,
+        },
+    ) {
+        log::error!("failed to cancel file system stream {stream_id}: {error:?}");
+    }
+    resolve_promise_undefined(ec)
+}
+
+pub(crate) fn start_get_stream(
+    stream_id: u64,
+    blob: &SerializedBlob,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Result<(), FileSystemError>, Types> {
+    let info = match file_system_realm_info(ec)? {
+        Ok(info) => info,
+        Err(error) => return Ok(Err(error)),
+    };
+    let get_request = FileSystemRequest::GetStream {
+        reply: info.reply.clone(),
+        content_process: info.content_process,
+        env: info.env,
+        storage_key: info.storage_key.clone(),
+        stream_id,
+        blob: blob.clone(),
+    };
+    send_file_system_request(ec, get_request)?;
+    let should_pull =
+        with_file_system_realm(
+            ec,
+            |realm, ec| Ok(realm.stream_mark_awaiting(stream_id, ec)),
+        )?;
+    if should_pull {
+        send_file_system_request(
+            ec,
+            FileSystemRequest::PullStream {
+                content_process: info.content_process,
+                env: info.env,
+                storage_key: info.storage_key,
+                stream_id,
+            },
+        )?;
+    }
+    Ok(Ok(()))
+}
+
 pub(crate) fn with_file_system_realm<R>(
     ec: &mut dyn ExecutionContext<Types>,
     f: impl FnOnce(&FileSystemRealm, &mut dyn ExecutionContext<Types>) -> Completion<R, Types>,
@@ -458,7 +725,7 @@ pub(crate) fn start_file_system_call(
 pub(crate) fn start_iteration_call(
     ec: &mut dyn ExecutionContext<Types>,
     kind: PromiseKind,
-    past_results: Rc<RefCell<Vec<String>>>,
+    iterator_id: u64,
     locator: SignedLocator,
 ) -> Completion<JsObject, Types> {
     let (promise_value, resolvers) = ec.new_promise_pending()?;
@@ -466,7 +733,7 @@ pub(crate) fn start_iteration_call(
         .ok_or_else(|| ec.new_type_error("new_promise_pending did not return an object"))?;
     let (call, realm) =
         with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
-    realm.register_iteration_promise(call, kind, resolvers.clone(), past_results.clone(), ec);
+    realm.register_promise(call, kind, resolvers.clone(), ec);
     match file_system_realm_info(ec)? {
         Err(error) => {
             drop(realm.take_promise(call, ec));
@@ -482,7 +749,7 @@ pub(crate) fn start_iteration_call(
                 env: info.env,
                 storage_key: info.storage_key,
                 locator,
-                past_results: past_results.borrow().clone(),
+                iterator_id,
             };
             if let Err(error) = send_file_system_request(ec, request) {
                 drop(realm.take_promise(call, ec));

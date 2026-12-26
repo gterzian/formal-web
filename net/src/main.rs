@@ -97,11 +97,13 @@ pub fn run_net_process_with_server(
         file_system_copy,
     );
 
+    let mut sequence: u64 = 0;
     let loop_result: Result<(), String> = loop {
         crossbeam_channel::select! {
             recv(request_receiver) -> incoming => {
                 match incoming {
                     Ok(incoming) => {
+                        sequence += 1;
                         let request = incoming.payload;
                         match request {
                             Request::SetTraceSender(sender) => {
@@ -168,10 +170,16 @@ pub fn run_net_process_with_server(
                                 }
                             }
                             Request::IndexedDb(indexeddb_request) => {
-                                indexed_db.handle_request(indexeddb_request);
+                                if matches!(
+                                    &indexeddb_request,
+                                    ipc_messages::indexeddb::IndexedDbRequest::ExecuteRequest { .. }
+                                ) {
+                                    file_system.begin_barrier(sequence);
+                                }
+                                indexed_db.handle_request(indexeddb_request, sequence);
                             }
                             Request::FileSystem(request) => {
-                                file_system.handle_request(request);
+                                file_system.handle_request(request, sequence);
                             }
                             Request::RegisterContentProcess { content_process } => {
                                 indexed_db.register_content_process(content_process);

@@ -1435,6 +1435,9 @@ pub struct WorkerRequest {
     /// steps before the request is sent.
     /// <https://html.spec.whatwg.org/#dedicated-workers-and-the-worker-interface>
     pub script_url: String,
+    /// The script bytes when the URL is a blob URL resolved in the owner
+    /// realm's blob URL store, so the worker agent does not fetch it again.
+    pub script_body: Option<Vec<u8>>,
     /// <https://html.spec.whatwg.org/#dom-workeroptions-name>
     pub name: String,
     /// The worker type: "classic" or "module".

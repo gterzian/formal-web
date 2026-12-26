@@ -840,6 +840,27 @@ impl ContentProcess {
     ) -> Result<(), String> {
         let queue = settings.realm_execution_context.realm_job_queue();
         providers.set_job_queue(queue);
+        let blob_url = with_global_scope(
+            &mut settings.realm_execution_context,
+            |global_scope, _ec| {
+                let store = global_scope.blob_url_store();
+                let content_process = global_scope.network_process_token();
+                let storage_key = crate::storage::obtain_a_storage_key(global_scope);
+                Ok(content_process
+                    .zip(storage_key)
+                    .map(
+                        |(content_process, storage_key)| crate::fetch::BlobUrlContext {
+                            store,
+                            content_process,
+                            storage_key,
+                        },
+                    ))
+            },
+        )
+        .map_err(|error| format!("failed to read blob URL context: {}", error.display()))?;
+        if let Some(blob_url) = blob_url {
+            providers.set_blob_url_context(blob_url);
+        }
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
@@ -1013,6 +1034,15 @@ impl ContentProcess {
             "request remote fetch handler={} method={} url={}",
             handler_id, request.method, request.url,
         ));
+        let document_id = match &pending {
+            PendingNetworkHandler::Asset { document_id, .. }
+            | PendingNetworkHandler::Image { document_id, .. }
+            | PendingNetworkHandler::DeferredScript { document_id, .. } => Some(*document_id),
+        };
+        let blob_url = document_id
+            .and_then(|document_id| self.documents.get(&document_id))
+            .and_then(|document| document.providers.as_ref())
+            .and_then(|providers| providers.blob_url_context());
         let context = FetchContext {
             event_loop_id: self.event_loop_id,
             navigable_id,
@@ -1021,6 +1051,7 @@ impl ContentProcess {
             network_extension_sender: &self.network_extension_sender,
             embedder_schemes: self.embedder_schemes.as_ref(),
             local_state: &self.local_state,
+            blob_url,
         };
         fetch(
             &context,

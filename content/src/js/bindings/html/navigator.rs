@@ -29,12 +29,18 @@ impl WebIdlInterface<Types> for Navigator {
     const NAME: &'static str = "Navigator";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
+        Self::define_members_in_realm(def, true);
+    }
+
+    fn define_members_in_realm(def: &mut InterfaceDefinition<Types>, secure_context: bool) {
         define_getter(def, "userAgent", get_user_agent);
         define_getter(def, "platform", get_platform);
         define_getter(def, "language", get_language);
         define_getter(def, "onLine", get_on_line);
         define_getter(def, "hardwareConcurrency", get_hardware_concurrency);
-        define_getter(def, "storage", get_storage);
+        if secure_context {
+            define_getter(def, "storage", get_storage);
+        }
     }
 }
 

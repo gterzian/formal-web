@@ -136,6 +136,13 @@ WriteAChunkWithBufferSourceTrace ==
     /\ Base!WriteAChunkWithBufferSource(EventArg(1), EventArg(2), EventArg(3))
     /\ Advance
 
+WriteCopyChunkTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "WriteCopyChunk"
+    /\ Len(CurrentArgs) = 3
+    /\ Base!WriteCopyChunk(EventArg(1), EventArg(2), EventArg(3))
+    /\ Advance
+
 WriteAChunkWithFileTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "WriteAChunkWithFile"
@@ -330,6 +337,7 @@ Next ==
     \/ FileSystemFileHandleCreateWritableTrace
     \/ WriteAChunkWithBufferSourceTrace
     \/ WriteAChunkWithFileTrace
+    \/ WriteCopyChunkTrace
     \/ CloseAlgorithmTrace
     \/ WriteAChunkRejectedInScriptTrace
     \/ WritableStreamAbortTrace

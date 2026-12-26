@@ -1134,6 +1134,11 @@ fn render_file_system_trace_module(module_name: &str, trace_events: &[TraceEvent
                 state.promise_calls += 1;
                 state.write_actions += 1;
             }
+            "WriteCopyChunk" => {
+                if let Some(value) = args.get(2) {
+                    state.values.insert(value.clone());
+                }
+            }
             "CloseAlgorithm" => state.promise_calls += 1,
             "FileSystemFileHandleCreateSyncAccessHandle" => {
                 state.names.insert(arg(1).to_owned());
@@ -1295,6 +1300,11 @@ fn render_file_system_trace_event(event: &TraceEvent, state: &FileSystemTraceSta
             mapped_or_zero(&state.writable_ids, 1),
             mapped_or_zero(&state.entry_ids, 2),
             integer(3),
+        ],
+        "WriteCopyChunk" => vec![
+            environment(),
+            mapped_or_zero(&state.writable_ids, 1),
+            text(2),
         ],
         "CloseAlgorithm" | "WriteAChunkRejectedInScript" | "WritableStreamAbort" => {
             vec![environment(), mapped_or_zero(&state.writable_ids, 1)]

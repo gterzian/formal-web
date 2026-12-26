@@ -4,7 +4,8 @@ use ipc_messages::filesystem::{FileSystemTask, FileSystemTaskValue};
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::filesystem::realm::{
-    PendingOperation, PromiseKind, error_value, make_handle_object, with_file_system_realm,
+    PendingOperation, PromiseKind, StreamChunkDelivery, error_value, make_handle_object,
+    request_stream_pull, with_file_system_realm,
 };
 use crate::filesystem::sync_access_handle::FileSystemSyncAccessHandle;
 use crate::filesystem::writable::create_from_stream_id;
@@ -65,30 +66,6 @@ fn handle_settle(
                 }
             }
             Ok(())
-        }
-        PendingOperation::FileReader {
-            reader,
-            generation,
-            operation,
-            media_type,
-        } => {
-            let bytes_result = match result {
-                Err(error) => Err(error),
-                Ok(FileSystemTaskValue::Bytes(bytes)) => Ok(bytes),
-                Ok(FileSystemTaskValue::Undefined) => Ok(Vec::new()),
-                Ok(_) => Err(ipc_messages::filesystem::FileSystemError::new(
-                    "UnknownError",
-                    "unexpected file reader result",
-                )),
-            };
-            crate::fileapi::filereader::handle_file_reader_read_result(
-                reader,
-                generation,
-                operation,
-                media_type,
-                bytes_result,
-                ec,
-            )
         }
     }
 }
@@ -172,24 +149,113 @@ fn handle_stream_chunk(
     done: bool,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let stream = with_file_system_realm(ec, |realm, ec| Ok(realm.find_stream(stream_id, ec)))?;
-    let Some(stream) = stream else {
+    let delivery = with_file_system_realm(ec, |realm, ec| {
+        realm.take_stream_chunk(stream_id, result, done, ec)
+    })?;
+    let Some(delivery) = delivery else {
         return Ok(());
     };
-    match result {
-        Err(error) => {
-            let reason = error_value(&error, ec);
-            error_readable_stream_from_native(&stream, reason, ec)?;
-        }
-        Ok(bytes) => {
-            if !bytes.is_empty() {
-                let view = create_uint8_array_from_bytes(&bytes, ec)?;
-                enqueue_chunk_into_readable_stream(&stream, Types::value_from_object(view), ec)?;
+    match delivery {
+        StreamChunkDelivery::Readable {
+            stream,
+            result,
+            done,
+        } => match result {
+            Err(error) => {
+                let reason = error_value(&error, ec);
+                error_readable_stream_from_native(&stream, reason, ec)?;
             }
-            if done {
-                close_readable_stream_from_native(&stream, ec)?;
+            Ok(bytes) => {
+                if !bytes.is_empty() {
+                    let view = create_uint8_array_from_bytes(&bytes, ec)?;
+                    enqueue_chunk_into_readable_stream(
+                        &stream,
+                        Types::value_from_object(view),
+                        ec,
+                    )?;
+                }
+                if done {
+                    close_readable_stream_from_native(&stream, ec)?;
+                }
             }
-        }
+        },
+        StreamChunkDelivery::BlobBytes {
+            kind,
+            resolvers,
+            bytes,
+            result,
+            done,
+        } => match result {
+            Err(error) => {
+                let reason = error_value(&error, ec);
+                let undefined = ec.value_undefined();
+                ec.call(&resolvers.reject, &undefined, &[reason])?;
+            }
+            Ok(_) => {
+                if done {
+                    let value = crate::fileapi::blob::bytes_to_js_value(&bytes, kind, ec)?;
+                    let undefined = ec.value_undefined();
+                    ec.call(&resolvers.resolve, &undefined, &[value])?;
+                } else if let Err(error) = request_stream_pull(stream_id, ec) {
+                    let undefined = ec.value_undefined();
+                    ec.call(&resolvers.reject, &undefined, &[error])?;
+                }
+            }
+        },
+        StreamChunkDelivery::FileReader {
+            reader,
+            generation,
+            operation,
+            media_type,
+            bytes,
+            result,
+            done,
+        } => match result {
+            Err(error) => {
+                let reason = error_value(&error, ec);
+                crate::fileapi::filereader::queue_file_reader_task(
+                    ec,
+                    crate::fileapi::filereader::FileReaderTask::Error {
+                        reader,
+                        generation,
+                        error: reason,
+                    },
+                )?;
+            }
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    crate::fileapi::filereader::queue_file_reader_task(
+                        ec,
+                        crate::fileapi::filereader::FileReaderTask::Progress {
+                            reader: reader.clone(),
+                            generation,
+                            bytes: chunk,
+                        },
+                    )?;
+                }
+                if done {
+                    crate::fileapi::filereader::queue_file_reader_task(
+                        ec,
+                        crate::fileapi::filereader::FileReaderTask::Complete {
+                            reader,
+                            generation,
+                            bytes,
+                            media_type,
+                            operation,
+                        },
+                    )?;
+                } else if let Err(error) = request_stream_pull(stream_id, ec) {
+                    crate::fileapi::filereader::queue_file_reader_task(
+                        ec,
+                        crate::fileapi::filereader::FileReaderTask::Error {
+                            reader,
+                            generation,
+                            error,
+                        },
+                    )?;
+                }
+            }
+        },
     }
     Ok(())
 }

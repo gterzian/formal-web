@@ -8,8 +8,8 @@ use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 
 use crate::filesystem::realm::{
-    error_value, file_system_realm_info, file_system_value_token, send_file_system_request,
-    trace_file_system_event,
+    error_value, file_system_realm_info, file_system_trace_enabled, file_system_value_token,
+    send_file_system_request, trace_file_system_event,
 };
 use crate::js::Types;
 use crate::webidl::buffer_source::AllowSharedBufferSource;
@@ -120,11 +120,13 @@ impl FileSystemSyncAccessHandle {
         // Step 15: Set this’s file position cursor to writePosition + bufferSize.
         // Step 16: Return bufferSize.
         let bytes = buffer.get_a_copy_of_the_buffer_source(ec)?;
-        trace_file_system_event(
-            ec,
-            "FileSystemSyncAccessHandleWrite",
-            vec![self.access_id.to_string(), file_system_value_token(&bytes)],
-        );
+        if file_system_trace_enabled(ec) {
+            trace_file_system_event(
+                ec,
+                "FileSystemSyncAccessHandleWrite",
+                vec![self.access_id.to_string(), file_system_value_token(&bytes)],
+            );
+        }
         let reply = self.send_sync(ec, |reply, content_process, env| {
             FileSystemRequest::SyncAccessWrite {
                 reply,

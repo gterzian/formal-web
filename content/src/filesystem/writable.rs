@@ -7,8 +7,8 @@ use js_engine::gc_struct;
 use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::filesystem::realm::{
-    PromiseKind, file_system_realm_info, file_system_value_token, send_file_system_request,
-    start_file_system_call, trace_file_system_event,
+    PromiseKind, file_system_realm_info, file_system_trace_enabled, file_system_value_token,
+    send_file_system_request, start_file_system_call, trace_file_system_event,
 };
 use crate::js::Types;
 use crate::streams::{
@@ -252,67 +252,69 @@ pub(crate) fn write_a_chunk(
             return rejected_promise(error, ec);
         }
     };
-    match &converted {
-        FileSystemWriteChunk::Write {
-            data: FileSystemWriteData::Blob(blob),
-            ..
-        } if blob.parts.len() == 1
-            && matches!(
-                blob.parts[0],
-                ipc_messages::filesystem::SerializedBlobPart::File { .. }
-            ) =>
-        {
-            if let ipc_messages::filesystem::SerializedBlobPart::File { reference, .. } =
-                &blob.parts[0]
+    if file_system_trace_enabled(ec) {
+        match &converted {
+            FileSystemWriteChunk::Write {
+                data: FileSystemWriteData::Blob(blob),
+                ..
+            } if blob.parts.len() == 1
+                && matches!(
+                    blob.parts[0],
+                    ipc_messages::filesystem::SerializedBlobPart::File { .. }
+                ) =>
             {
-                trace_file_system_event(
-                    ec,
-                    "WriteAChunkWithFile",
-                    vec![
-                        stream_id.to_string(),
-                        reference.entry.to_string(),
-                        reference.version.to_string(),
-                    ],
-                );
+                if let ipc_messages::filesystem::SerializedBlobPart::File { reference, .. } =
+                    &blob.parts[0]
+                {
+                    trace_file_system_event(
+                        ec,
+                        "WriteAChunkWithFile",
+                        vec![
+                            stream_id.to_string(),
+                            reference.entry.to_string(),
+                            reference.version.to_string(),
+                        ],
+                    );
+                }
             }
-        }
-        FileSystemWriteChunk::Write { data, .. } => {
-            let token = match data {
-                FileSystemWriteData::Bytes(bytes) => file_system_value_token(bytes),
-                FileSystemWriteData::Text(text) => file_system_value_token(text.as_bytes()),
-                FileSystemWriteData::Blob(blob) => {
-                    let mut bytes = Vec::new();
-                    for part in &blob.parts {
-                        match part {
-                            ipc_messages::filesystem::SerializedBlobPart::Bytes(data) => {
-                                bytes.extend_from_slice(data);
-                            }
-                            ipc_messages::filesystem::SerializedBlobPart::File {
-                                reference,
-                                offset,
-                                length,
-                            } => {
-                                bytes.extend_from_slice(
-                                    format!(
-                                        "{}:{}:{}:{}",
-                                        reference.entry, reference.version, offset, length
-                                    )
-                                    .as_bytes(),
-                                );
+            FileSystemWriteChunk::Write { data, .. } => {
+                let token = match data {
+                    FileSystemWriteData::Bytes(bytes) => file_system_value_token(bytes),
+                    FileSystemWriteData::Text(text) => file_system_value_token(text.as_bytes()),
+                    FileSystemWriteData::Blob(blob) => {
+                        let mut bytes = Vec::new();
+                        for part in &blob.parts {
+                            match part {
+                                ipc_messages::filesystem::SerializedBlobPart::Bytes(data) => {
+                                    bytes.extend_from_slice(data);
+                                }
+                                ipc_messages::filesystem::SerializedBlobPart::File {
+                                    reference,
+                                    offset,
+                                    length,
+                                } => {
+                                    bytes.extend_from_slice(
+                                        format!(
+                                            "{}:{}:{}:{}",
+                                            reference.entry, reference.version, offset, length
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
                             }
                         }
+                        file_system_value_token(&bytes)
                     }
-                    file_system_value_token(&bytes)
-                }
-            };
-            trace_file_system_event(
-                ec,
-                "WriteAChunkWithBufferSource",
-                vec![stream_id.to_string(), token],
-            );
-        }
-        FileSystemWriteChunk::Seek { .. } | FileSystemWriteChunk::Truncate { .. } => {
-            // Note: The model leaves out seek and truncate.
+                };
+                trace_file_system_event(
+                    ec,
+                    "WriteAChunkWithBufferSource",
+                    vec![stream_id.to_string(), token],
+                );
+            }
+            FileSystemWriteChunk::Seek { .. } | FileSystemWriteChunk::Truncate { .. } => {
+                // Note: The model leaves out seek and truncate.
+            }
         }
     }
     // Step 2: Let p be a new promise.

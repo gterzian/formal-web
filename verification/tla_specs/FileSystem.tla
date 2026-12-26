@@ -167,7 +167,9 @@ NewEntry(name) ==
 \*   seek   the stream's [[seekOffset]]
 \* https://fs.spec.whatwg.org/#filesystemwritablefilestream
 NoSwap == [open |-> FALSE, env |-> CHOOSE e \in Environments : TRUE,
-           entry |-> 0, data |-> <<>>, seek |-> 0]
+           entry |-> 0, data |-> <<>>, seek |-> 0,
+           copyActive |-> FALSE, copyEntry |-> 0, copyVersion |-> 0,
+           copyPos |-> 0]
 
 \* Parallel state of a sync access handle: the entry its [[file]] stands for.
 \* https://fs.spec.whatwg.org/#api-filesystemsyncaccesshandle
@@ -637,7 +639,9 @@ CreateWritableSteps ==
             \* they are copied here, while the lock is held.
             /\ writables' = [writables EXCEPT ![w] =
                   [open |-> TRUE, env |-> m.env, entry |-> e, seek |-> 0,
-                   data |-> IF m.flag THEN entries[e].data ELSE <<>>]]
+                   data |-> IF m.flag THEN entries[e].data ELSE <<>>,
+                   copyActive |-> FALSE, copyEntry |-> 0, copyVersion |-> 0,
+                   copyPos |-> 0]]
             /\ QueueAStorageTask([Result("got_writable", error) EXCEPT !.id = w])
        ELSE /\ QueueAStorageTask(Result("settled", error))
             /\ UNCHANGED << entries, writables >>
@@ -650,7 +654,7 @@ OwnsSwap(m) == writables[m.id].open /\ writables[m.id].env = m.env
 \* Delete the swap file and release the shared lock. Guarded by OwnsSwap or by an
 \* open swap, so each stream id releases once.
 DropSwap(w) ==
-    /\ writables' = [writables EXCEPT ![w].open = FALSE]
+    /\ writables' = [writables EXCEPT ![w].open = FALSE, ![w].copyActive = FALSE]
     /\ entries' = [entries EXCEPT ![writables[w].entry] = Release(@)]
 
 \* https://fs.spec.whatwg.org/#write-a-chunk, steps 3.1 and 3.2.
@@ -666,22 +670,37 @@ WriteAChunkSteps ==
                     \/ /\ entries[m.entry].present
                        /\ entries[m.entry].version = m.version
         \* Steps 3.2.3.6 and 3.2.3.7: dataBytes from a BufferSource or a Blob.
-        bytes == IF m.flag THEN entries[m.entry].data ELSE m.data
+        bytes == IF m.flag THEN history[m.entry][m.version] ELSE m.data
         \* Steps 3.2.3.9 to 3.2.3.13.
         result == Splice(writables[w].data, writables[w].seek, bytes)
         \* Step 3.2.3.7.1 rejects p with the read's exception. Step 3.2.3.14 is
         \* "QuotaExceededError", which in the model means the file length bound.
         error == IF ~readable THEN "NotReadableError"
+                 ELSE IF m.flag /\ ~CanTake(m.entry, "shared")
+                      THEN "NotReadableError"
                  ELSE IF Len(result) > MaxLength
                       THEN "QuotaExceededError" ELSE "none"
+        emptyCopy == m.flag /\ error = "none" /\ Len(bytes) = 0
     IN
     /\ OwnsSwap(m)
     /\ IF error = "none"
-       \* Step 3.2.3.13: set [[buffer]].
-       \* Step 3.2.3.15: advance [[seekOffset]].
-       THEN /\ writables' = [writables EXCEPT ![w].data = result,
-                                  ![w].seek = @ + Len(bytes)]
-            /\ UNCHANGED entries
+       THEN IF m.flag
+            \* A file reference copy runs beside the queue in chunk steps while the
+            \* stream holds its shared lock. The write copy reserves a shared lock on
+            \* the source entry too until the last chunk is copied.
+            THEN /\ writables' = [writables EXCEPT
+                     ![w].data = IF emptyCopy THEN result ELSE @,
+                     ![w].seek = IF emptyCopy THEN @ + Len(bytes) ELSE @,
+                     ![w].copyActive = ~emptyCopy,
+                     ![w].copyEntry = IF emptyCopy THEN 0 ELSE m.entry,
+                     ![w].copyVersion = IF emptyCopy THEN 0 ELSE m.version,
+                     ![w].copyPos = 0]
+                 /\ entries' = IF emptyCopy
+                                THEN entries
+                                ELSE [entries EXCEPT ![m.entry] = Take(@, "shared")]
+            ELSE /\ writables' = [writables EXCEPT ![w].data = result,
+                                                    ![w].seek = @ + Len(bytes)]
+                 /\ UNCHANGED entries
        \* Discrepancy: the standard only rejects p. A rejected write errors the stream
        \* without running closeAlgorithm, and runs abortAlgorithm only if abort() is
        \* already waiting. We release here.
@@ -690,13 +709,42 @@ WriteAChunkSteps ==
             THEN DropSwap(w)
             ELSE UNCHANGED << entries, writables >>
     \* History for CopiesAreExact.
-    /\ copies' = IF m.flag /\ readable
+    /\ copies' = IF m.flag /\ readable /\ error # "none"
+                 THEN copies \cup {<<m.entry, m.version, bytes>>}
+                 ELSE IF emptyCopy
                  THEN copies \cup {<<m.entry, m.version, bytes>>}
                  ELSE copies
     \* Steps 3.2.3.14 and 3.2.3.16: reject or resolve p.
     /\ QueueAStorageTask(Result("sink_done", error))
     /\ UNCHANGED << QueueUnchanged, locators, accessHandles, reads, syncReply,
                     history >>
+
+\* One chunk of an off-queue file reference copy. The source is the version the
+\* writable stream's File refers to, and the stream keeps its shared lock on the
+\* source entry until the last chunk.
+WriteCopyChunk(env, w, value) ==
+    LET e == writables[w].copyEntry
+        source == history[e][writables[w].copyVersion]
+        pos == writables[w].copyPos
+        next == pos + 1
+    IN
+    /\ writables[w].open /\ writables[w].copyActive
+    /\ writables[w].env = env
+    /\ pos < Len(source)
+    /\ value = source[pos + 1]
+    /\ writables' = [writables EXCEPT
+          ![w].data = Splice(@, writables[w].seek + pos, <<value>>),
+          ![w].copyPos = next,
+          ![w].copyActive = next < Len(source)]
+    /\ entries' = IF next = Len(source)
+                  THEN [entries EXCEPT ![e] = Release(@)]
+                  ELSE entries
+    /\ copies' = IF next = Len(source)
+                 THEN copies \cup {<<e, writables[w].copyVersion, source>>}
+                 ELSE copies
+    /\ UNCHANGED << locators, accessHandles, reads, releasedEnvironments,
+                    scriptObjects, syncReply, fileSystemQueue, taskQueues,
+                    syncCount, history >>
 
 \* closeAlgorithm, steps 4.2.1 to 4.2.2.4.2 of
 \* https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream
@@ -716,7 +764,8 @@ CloseAlgorithmSteps(fails) ==
     /\ IF ~fails
        \* Step 4.2.2.3: set the entry's binary data to [[buffer]].
        \* Step 4.2.2.4.1: "Release the lock on" [[file]].
-       THEN /\ writables' = [writables EXCEPT ![w].open = FALSE]
+       THEN /\ writables' = [writables EXCEPT ![w].open = FALSE,
+                                                    ![w].copyActive = FALSE]
             /\ entries' = [entries EXCEPT ![e] = Release(
                   [@ EXCEPT !.data = writables[w].data, !.version = @ + 1])]
             /\ history' = [history EXCEPT ![e] = Append(@, writables[w].data)]
@@ -893,6 +942,8 @@ Settle(call, ok) ==
 \* queue for both task sources.
 RunTask(env) ==
     /\ CanRun(env) /\ taskQueues[env] # <<>>
+    /\ ~(Head(taskQueues[env]).type = "sink_done"
+         /\ writables[Head(taskQueues[env]).id].copyActive)
     /\ LET t == Head(taskQueues[env])
            ok == t.error = "none"
        IN
@@ -991,9 +1042,12 @@ Unload(env) ==
 \* locks, drops its swap files and stops its readers. The File System Standard has
 \* no steps for this.
 ReleaseEnvironment(env) ==
-    LET Held(e) ==
-          {w \in WritableIds : writables[w].open /\ writables[w].env = env
-                               /\ writables[w].entry = e}
+    LET HeldCount(e) ==
+          Cardinality({w \in WritableIds : writables[w].open /\ writables[w].env = env
+                                           /\ writables[w].entry = e})
+          + Cardinality({w \in WritableIds : writables[w].open /\ writables[w].env = env
+                                           /\ writables[w].copyActive
+                                           /\ writables[w].copyEntry = e})
         Exclusive(e) ==
           \E a \in AccessIds : accessHandles[a].open /\ accessHandles[a].env = env
                                /\ accessHandles[a].entry = e
@@ -1002,12 +1056,13 @@ ReleaseEnvironment(env) ==
     /\ releasedEnvironments' = releasedEnvironments \cup {env}
     /\ entries' = [e \in EntryIds |->
           IF Exclusive(e) THEN Release(entries[e])
-          ELSE IF Held(e) = {} THEN entries[e]
-          ELSE [entries[e] EXCEPT !.count = @ - Cardinality(Held(e)),
-                  !.lock = IF entries[e].count = Cardinality(Held(e))
+          ELSE IF HeldCount(e) = 0 THEN entries[e]
+          ELSE [entries[e] EXCEPT !.count = @ - HeldCount(e),
+                  !.lock = IF entries[e].count = HeldCount(e)
                            THEN "open" ELSE @]]
     /\ writables' = [w \in WritableIds |->
-          IF writables[w].env = env THEN [writables[w] EXCEPT !.open = FALSE]
+          IF writables[w].env = env
+          THEN [writables[w] EXCEPT !.open = FALSE, !.copyActive = FALSE]
           ELSE writables[w]]
     /\ accessHandles' = [a \in AccessIds |->
           IF accessHandles[a].env = env THEN [accessHandles[a] EXCEPT !.open = FALSE]
@@ -1092,10 +1147,15 @@ ScriptStep ==
               \/ \E v \in Values : FileSystemSyncAccessHandleWrite(env, a, v)
         \/ \E f \in FileIds, s \in StreamIds : BlobGetStream(env, f, s)
 
+WriteCopyChunkFor(w) ==
+    \E env \in Environments, value \in Values :
+        WriteCopyChunk(env, w, value)
+
 Next ==
     \/ ScriptStep
     \/ ProcessFileSystemQueue
     \/ \E s \in StreamIds : ReadChunk(s)
+    \/ \E w \in WritableIds : WriteCopyChunkFor(w)
     \/ \E env \in Environments :
           \/ RunTask(env) \/ ResumeWorker(env)
           \/ Unload(env) \/ ReleaseEnvironment(env)
@@ -1105,6 +1165,7 @@ Next ==
 Fairness ==
     /\ WF_vars(ProcessFileSystemQueue)
     /\ \A s \in StreamIds : WF_vars(ReadChunk(s))
+    /\ \A w \in WritableIds : WF_vars(WriteCopyChunkFor(w))
     /\ \A env \in Environments :
           /\ WF_vars(RunTask(env))
           /\ WF_vars(ResumeWorker(env))
@@ -1122,9 +1183,11 @@ TypeOK ==
     /\ \A e \in EntryIds :
           /\ entries[e].data \in Data
           /\ entries[e].lock \in {"open", "taken-shared", "taken-exclusive"}
-          /\ entries[e].count \in 0..MaxWritables
+          /\ entries[e].count \in 0..(2 * MaxWritables)
     /\ \A w \in WritableIds :
           /\ writables[w].data \in Data
+          /\ writables[w].copyActive \in BOOLEAN
+          /\ writables[w].copyActive => writables[w].copyEntry \in EntryIds
           /\ fsWritables[w].state \in
                 {"none", "open", "aborting", "errored", "closed"}
     /\ \A s \in StreamIds :
@@ -1133,6 +1196,9 @@ TypeOK ==
 
 \* The holders of an entry's lock.
 SwapsOn(e) == {w \in WritableIds : writables[w].open /\ writables[w].entry = e}
+CopyHoldersOn(e) ==
+    {w \in WritableIds : writables[w].open /\ writables[w].copyActive
+                         /\ writables[w].copyEntry = e}
 AccessesOn(e) == {a \in AccessIds : accessHandles[a].open /\ accessHandles[a].entry = e}
 
 \* A lock state describes exactly who holds the entry, so an exclusive lock
@@ -1140,11 +1206,15 @@ AccessesOn(e) == {a \in AccessIds : accessHandles[a].open /\ accessHandles[a].en
 LocksMatchHolders ==
     \A e \in EntryIds :
         CASE entries[e].lock = "open" ->
-                SwapsOn(e) = {} /\ AccessesOn(e) = {}
+                SwapsOn(e) = {} /\ CopyHoldersOn(e) = {} /\ AccessesOn(e) = {}
           [] entries[e].lock = "taken-shared" ->
-                /\ AccessesOn(e) = {} /\ SwapsOn(e) # {}
+                /\ AccessesOn(e) = {}
+                /\ SwapsOn(e) \cup CopyHoldersOn(e) # {}
                 /\ entries[e].count = Cardinality(SwapsOn(e))
-          [] OTHER -> SwapsOn(e) = {} /\ Cardinality(AccessesOn(e)) = 1
+                                         + Cardinality(CopyHoldersOn(e))
+          [] OTHER ->
+                /\ SwapsOn(e) = {} /\ CopyHoldersOn(e) = {}
+                /\ Cardinality(AccessesOn(e)) = 1
 
 \* A locked entry stays in its directory.
 LockedEntriesArePresent ==

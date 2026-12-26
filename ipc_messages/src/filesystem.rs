@@ -268,7 +268,7 @@ pub enum FileSystemRequest {
         env: crate::content::EventLoopId,
         storage_key: String,
         locator: SignedLocator,
-        past_results: Vec<String>,
+        iterator_id: u64,
     },
     GetFile {
         reply: FileSystemReplyTarget,
@@ -364,14 +364,6 @@ pub enum FileSystemRequest {
         storage_key: String,
         blob: SerializedBlob,
     },
-    ReadBlob {
-        reply: FileSystemReplyTarget,
-        call: u64,
-        content_process: Uuid,
-        env: crate::content::EventLoopId,
-        storage_key: String,
-        blob: SerializedBlob,
-    },
     GetStream {
         reply: FileSystemReplyTarget,
         content_process: Uuid,
@@ -380,8 +372,23 @@ pub enum FileSystemRequest {
         stream_id: u64,
         blob: SerializedBlob,
     },
+    PullStream {
+        content_process: Uuid,
+        env: crate::content::EventLoopId,
+        storage_key: String,
+        stream_id: u64,
+    },
+    CancelStream {
+        content_process: Uuid,
+        env: crate::content::EventLoopId,
+        storage_key: String,
+        stream_id: u64,
+    },
     ReleaseEnvironment {
         content_process: Uuid,
         env: crate::content::EventLoopId,
+    },
+    ReleaseContentProcess {
+        content_process: Uuid,
     },
 }

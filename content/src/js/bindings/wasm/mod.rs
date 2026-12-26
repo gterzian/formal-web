@@ -21,8 +21,8 @@ use crate::wasm::{
     validate_wasm_module,
 };
 use crate::webidl::bindings::{
-    AttributeDef, InterfaceDefinition, OperationDef, WebIdlNamespace, register_interface_spec,
-    register_namespace_spec,
+    AttributeDef, InterfaceDefinition, OperationDef, WebIdlNamespace,
+    interface::register_interface_spec, register_namespace_spec,
 };
 use crate::webidl::{
     get_a_copy_of_the_buffer_source, is_buffer_source, rejected_promise_from_error,

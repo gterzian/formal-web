@@ -144,6 +144,41 @@ pub struct SerializedRecordGraph<'a> {
     records: Vec<&'a SerializedRecord>,
 }
 
+impl SerializedRecord {
+    /// Whether any part of this record holds a net file reference, so the
+    /// value needs copying on the file system queue before storage.
+    pub fn contains_file_reference(&self) -> bool {
+        match self {
+            SerializedRecord::Blob(blob) => blob
+                .parts
+                .iter()
+                .any(|part| matches!(part, crate::filesystem::SerializedBlobPart::File { .. })),
+            SerializedRecord::File { blob, .. } => blob
+                .parts
+                .iter()
+                .any(|part| matches!(part, crate::filesystem::SerializedBlobPart::File { .. })),
+            SerializedRecord::Map(entries) => entries.iter().any(|(key, value)| {
+                key.contains_file_reference() || value.contains_file_reference()
+            }),
+            SerializedRecord::Set(entries) => entries
+                .iter()
+                .any(SerializedRecord::contains_file_reference),
+            SerializedRecord::Array { properties, .. } | SerializedRecord::Object(properties) => {
+                properties
+                    .iter()
+                    .any(|(_, value)| value.contains_file_reference())
+            }
+            SerializedRecord::Error { cause, .. } => cause
+                .as_ref()
+                .is_some_and(|cause| cause.contains_file_reference()),
+            SerializedRecord::PlatformObject { fields, .. } => fields
+                .values()
+                .any(SerializedRecord::contains_file_reference),
+            _ => false,
+        }
+    }
+}
+
 impl<'a> SerializedRecordGraph<'a> {
     /// Builds the index for `root` in serialization pre-order.
     pub fn new(root: &'a SerializedRecord) -> Self {

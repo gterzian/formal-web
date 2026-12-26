@@ -225,8 +225,12 @@ struct RequestState {
 
 /// Commands the net main loop sends to the IndexedDB manager thread.
 pub(crate) enum ManagerCommand {
-    /// One content-to-net Indexed Database message.
-    Request(IndexedDbRequest),
+    /// One content-to-net Indexed Database message, with the net main loop's
+    /// file system ordering sequence.
+    Request {
+        request: IndexedDbRequest,
+        sequence: u64,
+    },
 
     /// Replace the TLA tracer as configured by the user agent.
     SetTracer(TLATracer),
@@ -278,11 +282,11 @@ impl IndexedDbHandle {
         }
     }
 
-    pub(crate) fn handle_request(&self, request: IndexedDbRequest) {
+    pub(crate) fn handle_request(&self, request: IndexedDbRequest, sequence: u64) {
         let Some(sender) = &self.sender else {
             return;
         };
-        if let Err(error) = sender.send(ManagerCommand::Request(request)) {
+        if let Err(error) = sender.send(ManagerCommand::Request { request, sequence }) {
             log::error!("failed to send IndexedDB request to manager thread: {error}");
         }
     }
@@ -349,7 +353,9 @@ fn run_manager(
         select! {
             recv(receiver) -> command => {
                 match command {
-                    Ok(ManagerCommand::Request(request)) => manager.handle_request(request),
+                    Ok(ManagerCommand::Request { request, sequence }) => {
+                        manager.handle_request(request, sequence)
+                    }
                     Ok(ManagerCommand::SetTracer(tracer)) => manager.set_tracer(tracer),
                     Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
                         manager.register_content_process(content_process)
@@ -514,7 +520,7 @@ impl IndexedDbManager {
     }
 
     /// Routes one content-to-net Indexed Database message into the parallel state.
-    pub(crate) fn handle_request(&mut self, request: IndexedDbRequest) {
+    pub(crate) fn handle_request(&mut self, request: IndexedDbRequest, sequence: u64) {
         match request {
             IndexedDbRequest::ForceCloseDatabaseConnection {
                 factory,
@@ -700,7 +706,14 @@ impl IndexedDbManager {
                 transaction,
                 source,
                 operation,
-            } => self.add_to_parallel_request_list(reply, request, transaction, source, operation),
+            } => self.add_to_parallel_request_list(
+                reply,
+                request,
+                transaction,
+                source,
+                operation,
+                sequence,
+            ),
             IndexedDbRequest::CommitTransaction {
                 reply, transaction, ..
             } => self.begin_commit_a_transaction(reply, transaction),
@@ -936,22 +949,36 @@ impl IndexedDbManager {
         transaction: u64,
         source: IdbSource,
         mut operation: IdbOperation,
+        sequence: u64,
     ) {
         let request_id = IdbStateId::new(reply.factory, request);
         let transaction_id = IdbStateId::new(reply.factory, transaction);
+        let mut barrier_handled = false;
         if let Some(tx) = self.transactions.get(&transaction_id) {
-            let storage_key = tx.database_key.0.clone();
-            let content_process = tx.content_process;
-            let file_system = self.file_system.clone();
-            let value = match &operation {
+            let needs_copy = match &operation {
                 IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
-                    Some(value.clone())
+                    value.contains_file_reference()
                 }
-                IdbOperation::UpdateCursorRecord { value, .. } => Some(value.clone()),
-                _ => None,
+                IdbOperation::UpdateCursorRecord { value, .. } => value.contains_file_reference(),
+                _ => false,
             };
-            if let (Some(file_system), Some(value)) = (file_system, value) {
-                match file_system.copy_record_for_storage(content_process, storage_key, &value) {
+            if needs_copy && let Some(file_system) = self.file_system.clone() {
+                let storage_key = tx.database_key.0.clone();
+                let content_process = tx.content_process;
+                let value = match &operation {
+                    IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
+                        value.clone()
+                    }
+                    IdbOperation::UpdateCursorRecord { value, .. } => value.clone(),
+                    _ => unreachable!("checked needs_copy"),
+                };
+                barrier_handled = true;
+                match file_system.copy_record_for_storage(
+                    sequence,
+                    content_process,
+                    storage_key,
+                    &value,
+                ) {
                     Ok(copied) => match &mut operation {
                         IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
                             *value = copied
@@ -966,6 +993,9 @@ impl IndexedDbManager {
                     }
                 }
             }
+        }
+        if !barrier_handled && let Some(file_system) = self.file_system.clone() {
+            file_system.release_barrier(sequence);
         }
         let label = format!(
             "execute_request {} in {}",

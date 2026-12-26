@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::filesystem::{FileSystemError, FileSystemRequest, SerializedBlob};
+use ipc_messages::filesystem::{FileSystemRequest, SerializedBlob, SerializedBlobPart};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
@@ -13,8 +13,8 @@ use crate::dom::fire_event;
 use crate::fileapi::blob::blob_from_js_value;
 use crate::fileapi::blob::{Blob, bytes_to_js_value};
 use crate::filesystem::realm::{
-    PromiseKind, error_value, file_system_realm_info, send_file_system_request,
-    with_file_system_realm,
+    PromiseKind, error_value, file_system_realm_info, send_file_system_request, start_get_stream,
+    trace_file_system_event, with_file_system_realm,
 };
 use crate::html::event_loop::Task;
 use crate::js::Types;
@@ -184,8 +184,6 @@ pub(crate) enum FileReaderTask {
         reader: FileReader,
         generation: u64,
         bytes: Vec<u8>,
-        media_type: String,
-        operation: FileReaderOperation,
     },
     Complete {
         reader: FileReader,
@@ -205,7 +203,7 @@ pub(crate) enum FileReaderTask {
     },
 }
 
-fn queue_file_reader_task(
+pub(crate) fn queue_file_reader_task(
     ec: &mut dyn ExecutionContext<Types>,
     task: FileReaderTask,
 ) -> Completion<(), Types> {
@@ -248,6 +246,14 @@ pub(crate) fn handle_file_reader_task(
                 queue_file_reader_task(
                     ec,
                     FileReaderTask::Progress {
+                        reader: reader.clone(),
+                        generation,
+                        bytes: bytes.clone(),
+                    },
+                )?;
+                queue_file_reader_task(
+                    ec,
+                    FileReaderTask::Complete {
                         reader,
                         generation,
                         bytes,
@@ -264,29 +270,16 @@ pub(crate) fn handle_file_reader_task(
             reader,
             generation,
             bytes,
-            media_type,
-            operation,
         } => {
             if reader.generation.get() != generation || reader.state.get() != LOADING {
                 return Ok(());
             }
             if !bytes.is_empty() {
+                reader.pending_bytes.borrow_mut().extend_from_slice(&bytes);
                 // Step 10.4.3: If roughly 50ms have passed since these steps were last invoked, queue a task to fire a progress event called progress at fr.
                 fire_event(ec, &reader.event_target, "progress", false, 0.0, None)?;
             }
-            if reader.generation.get() != generation || reader.state.get() != LOADING {
-                return Ok(());
-            }
-            queue_file_reader_task(
-                ec,
-                FileReaderTask::Complete {
-                    reader,
-                    generation,
-                    bytes,
-                    media_type,
-                    operation,
-                },
-            )
+            Ok(())
         }
         FileReaderTask::Complete {
             reader,
@@ -354,56 +347,35 @@ fn read_blob_for_reader(
     blob: SerializedBlob,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let (call, realm) =
+    let (stream_id, realm) =
         with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
     let media_type = blob.media_type.clone();
-    realm.register_file_reader_read(call, reader.clone(), generation, operation, media_type, ec);
-    let info = match file_system_realm_info(ec)? {
-        Ok(info) => info,
-        Err(error) => {
-            let reason = error_value(&error, ec);
-            queue_file_reader_task(
-                ec,
-                FileReaderTask::Error {
-                    reader,
-                    generation,
-                    error: reason,
-                },
-            )?;
-            return Ok(());
-        }
-    };
-    let request = FileSystemRequest::ReadBlob {
-        reply: info.reply,
-        call,
-        content_process: info.content_process,
-        env: info.env,
-        storage_key: info.storage_key,
-        blob,
-    };
-    if let Err(error) = send_file_system_request(ec, request) {
-        queue_file_reader_task(
+    realm.register_file_reader_stream(
+        stream_id,
+        reader.clone(),
+        generation,
+        operation.clone(),
+        media_type,
+        ec,
+    );
+    if let Some(reference) = blob.parts.iter().find_map(|part| match part {
+        SerializedBlobPart::File { reference, .. } => Some(reference),
+        SerializedBlobPart::Bytes(_) => None,
+    }) {
+        trace_file_system_event(
             ec,
-            FileReaderTask::Error {
-                reader,
-                generation,
-                error,
-            },
-        )?;
+            "BlobGetStream",
+            vec![
+                reference.entry.to_string(),
+                reference.version.to_string(),
+                stream_id.to_string(),
+            ],
+        );
     }
-    Ok(())
-}
-
-pub(crate) fn handle_file_reader_read_result(
-    reader: FileReader,
-    generation: u64,
-    operation: FileReaderOperation,
-    media_type: String,
-    result: Result<Vec<u8>, FileSystemError>,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    match result {
+    match start_get_stream(stream_id, &blob, ec)? {
+        Ok(()) => Ok(()),
         Err(error) => {
+            with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
             let reason = error_value(&error, ec);
             queue_file_reader_task(
                 ec,
@@ -414,16 +386,6 @@ pub(crate) fn handle_file_reader_read_result(
                 },
             )
         }
-        Ok(bytes) => queue_file_reader_task(
-            ec,
-            FileReaderTask::Progress {
-                reader,
-                generation,
-                bytes,
-                media_type,
-                operation,
-            },
-        ),
     }
 }
 

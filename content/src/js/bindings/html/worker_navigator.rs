@@ -29,6 +29,10 @@ impl WebIdlInterface<Types> for WorkerNavigator {
     const NAME: &'static str = "WorkerNavigator";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
+        Self::define_members_in_realm(def, true);
+    }
+
+    fn define_members_in_realm(def: &mut InterfaceDefinition<Types>, secure_context: bool) {
         def.add_attribute(AttributeDef {
             id: "userAgent",
             getter: get_user_agent,
@@ -81,7 +85,9 @@ impl WebIdlInterface<Types> for WorkerNavigator {
             legacy_lenient_setter: false,
             exposed: None,
         });
-        define_getter(def, "storage", get_storage);
+        if secure_context {
+            define_getter(def, "storage", get_storage);
+        }
         def.add_attribute(AttributeDef {
             id: "hardwareConcurrency",
             getter: get_hardware_concurrency,

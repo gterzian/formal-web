@@ -102,6 +102,22 @@ pub(crate) struct WorkerRealmWiring {
     pub graphics_sender: Option<IpcSender<ipc_messages::graphics::GraphicsCommand>>,
 }
 
+fn is_secure_context(origin: &Origin, url: &Url) -> bool {
+    match origin {
+        Origin::Tuple { scheme, host, .. } => match scheme.as_str() {
+            "https" | "wss" | "file" => true,
+            "http" => {
+                host == "localhost"
+                    || host == "127.0.0.1"
+                    || host == "[::1]"
+                    || host.ends_with(".localhost")
+            }
+            _ => false,
+        },
+        Origin::Opaque(_) => matches!(url.scheme(), "file"),
+    }
+}
+
 /// <https://html.spec.whatwg.org/#environment-settings-object>
 pub struct EnvironmentSettingsObject {
     /// <https://html.spec.whatwg.org/#realm-execution-context>
@@ -137,10 +153,16 @@ impl EnvironmentSettingsObject {
         active_sandboxing_flag_set: SandboxingFlagSet,
         wiring: Option<RealmWiring>,
     ) -> Result<Self, String> {
+        // <https://html.spec.whatwg.org/#concept-settings-object-origin>
+        // The settings-object origin, not the creation URL's origin: an
+        // about:blank document inherits its creator's origin, and a URL that
+        // matches about:blank has an opaque origin of its own.
+        let origin = creator_origin.unwrap_or_else(|| Origin::from_url(&creation_url));
+        let secure_context = is_secure_context(&origin, &creation_url);
         // Build the engine (fresh or child realm).
         let mut engine = match parent {
-            Some(parent) => build_realm(parent, Rc::clone(&document))?,
-            None => build_context(Rc::clone(&document))?,
+            Some(parent) => build_realm(parent, Rc::clone(&document), secure_context)?,
+            None => build_context(Rc::clone(&document), secure_context)?,
         };
 
         // Connect the new realm's GlobalScope to the content process through
@@ -160,11 +182,6 @@ impl EnvironmentSettingsObject {
             })?;
         }
 
-        // <https://html.spec.whatwg.org/#concept-settings-object-origin>
-        // The settings-object origin, not the creation URL's origin: an
-        // about:blank document inherits its creator's origin, and a URL that
-        // matches about:blank has an opaque origin of its own.
-        let origin = creator_origin.unwrap_or_else(|| Origin::from_url(&creation_url));
         with_global_scope(&mut engine, |global_scope, _ec| {
             global_scope.set_origin(origin.clone());
             global_scope.set_active_sandboxing_flag_set(active_sandboxing_flag_set);
@@ -269,8 +286,14 @@ impl EnvironmentSettingsObject {
         // same document, as for window realms (the `document` global
         // property is not installed for workers).
         let document = Rc::new(RefCell::new(BaseDocument::new(DocumentConfig::default())));
-        let mut engine =
-            crate::js::build_context::build_worker_realm(Rc::clone(&document), name, worker_type)?;
+        let origin = Origin::from_url(&creation_url);
+        let secure_context = is_secure_context(&origin, &creation_url);
+        let mut engine = crate::js::build_context::build_worker_realm(
+            Rc::clone(&document),
+            name,
+            worker_type,
+            secure_context,
+        )?;
 
         // Connect the new realm's GlobalScope to the content process through
         // the EC trait's realm_global_object + with_object_any.
@@ -334,7 +357,6 @@ impl EnvironmentSettingsObject {
                     .unwrap_or_else(|_| "unknown error".to_string())
             })?;
 
-        let origin = Origin::from_url(&creation_url);
         with_global_scope(&mut engine, |global_scope, _ec| {
             global_scope.set_origin(origin.clone());
             global_scope.set_active_sandboxing_flag_set(SandboxingFlagSet::default());

@@ -424,7 +424,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // through the net process.  The onComplete steps (12.1-12.15) run when
     // the fetch completes (for a data: URL, inline below; for a net fetch,
     // when the reply arrives on the worker's net channel).
-    state.start_script_fetch(request.script_url)?;
+    state.start_script_fetch(request.script_url, request.script_body)?;
 
     // Step 12.18: "Event loop: Run the responsible event loop specified by
     // inside settings until it is destroyed."
@@ -534,7 +534,11 @@ impl DedicatedWorkerAgentState {
     /// the agent's thread and drops the owner end of its channel).  Runs as
     /// the thread's last act, also on failure or panic.
     /// <https://html.spec.whatwg.org/#fetch-a-classic-worker-script>
-    fn start_script_fetch(&mut self, script_url: String) -> Result<(), String> {
+    fn start_script_fetch(
+        &mut self,
+        script_url: String,
+        script_body: Option<Vec<u8>>,
+    ) -> Result<(), String> {
         // Note: Partial implementation of fetch a classic worker script (the
         // fetch run-a-worker step 12's "classic" branch performs): only the
         // URL is resolved and the fetch dispatched — a data: URL decodes
@@ -543,6 +547,15 @@ impl DedicatedWorkerAgentState {
         // and the algorithm's response steps are not modeled; the
         // implemented response handling runs in
         // complete_worker_script_fetch once the script response arrives.
+        if let Some(body) = script_body {
+            let response = ContentFetchResponse {
+                final_url: script_url,
+                status: 200,
+                content_type: String::from("text/javascript"),
+                body,
+            };
+            return self.complete_worker_script_fetch(response);
+        }
         let resolved_url = Url::parse(&script_url)
             .map_err(|error| format!("invalid worker script URL: {error}"))?;
         if resolved_url.scheme() == "data" {

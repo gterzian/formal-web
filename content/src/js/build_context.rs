@@ -11,8 +11,11 @@ use crate::js::Engine;
 ///
 /// Returns a type implementing both [`js_engine::JsEngine<crate::js::Types>`] and
 /// [`js_engine::ExecutionContext<crate::js::Types>`].
-pub(crate) fn build_context(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, String> {
-    build_context_inner(document)
+pub(crate) fn build_context(
+    document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
+) -> Result<Engine, String> {
+    build_context_inner(document, secure_context)
 }
 
 /// Create a new realm associated with an existing engine.
@@ -21,8 +24,9 @@ pub(crate) fn build_context(document: Rc<RefCell<BaseDocument>>) -> Result<Engin
 pub(crate) fn build_realm(
     engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
 ) -> Result<Engine, String> {
-    build_realm_inner(engine, document)
+    build_realm_inner(engine, document, secure_context)
 }
 
 /// Build a fresh JavaScript engine for a dedicated worker agent's realm,
@@ -34,6 +38,7 @@ pub(crate) fn build_worker_realm(
     document: Rc<RefCell<BaseDocument>>,
     name: String,
     worker_type: crate::html::WorkerType,
+    secure_context: bool,
 ) -> Result<Engine, String> {
     // The Boa backend builds the realm's global object through its host hooks
     // and needs a factory that constructs the DedicatedWorkerGlobalScope
@@ -62,11 +67,14 @@ pub(crate) fn build_worker_realm(
     // registration, and the worker global scope's prototype wiring
     // (see `setup_worker_realm`).  On Boa the global object was already
     // built by the realm-creation host hooks from the factory above.
-    setup_worker_realm(&mut engine, document, name, worker_type)?;
+    setup_worker_realm(&mut engine, document, name, worker_type, secure_context)?;
     Ok(engine)
 }
 
-fn build_context_inner(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, String> {
+fn build_context_inner(
+    document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
+) -> Result<Engine, String> {
     // The Boa backend builds the realm's global object through its host hooks
     // and needs a factory that constructs the Window platform object once the
     // execution context exists. V8 creates the Window in `setup_realm` and
@@ -88,7 +96,7 @@ fn build_context_inner(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, St
     };
     #[cfg(not(boa_backend))]
     let mut engine = js_engine::create_engine()?;
-    setup_realm(&mut engine, document)?;
+    setup_realm(&mut engine, document, secure_context)?;
     Ok(engine)
 }
 
@@ -96,9 +104,10 @@ fn build_context_inner(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, St
 fn build_realm_inner(
     engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
 ) -> Result<Engine, String> {
     let mut child = engine.new_child_realm();
-    setup_realm(&mut child, document)?;
+    setup_realm(&mut child, document, secure_context)?;
     Ok(child)
 }
 
@@ -106,16 +115,21 @@ fn build_realm_inner(
 fn build_realm_inner(
     _engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
 ) -> Result<Engine, String> {
     // Boa: create a new realm within the existing context.
     // Currently falls back to a full build since Boa's multi-realm support
     // rebuilds the whole context.
-    build_context_inner(document)
+    build_context_inner(document, secure_context)
 }
 
 /// Shared setup for engines using the generic interface-registration path.
 /// Initializes the global object, Window, Document, prototypes, etc.
-fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Result<(), String> {
+fn setup_realm(
+    engine: &mut Engine,
+    _document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
+) -> Result<(), String> {
     #[cfg(not(boa_backend))]
     let document = _document;
     use crate::compression::{CompressionStream, DecompressionStream};
@@ -154,8 +168,9 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     use crate::url::{Url, UrlSearchParams};
     use crate::url_pattern::UrlPattern;
     use crate::webidl::bindings::{
-        get_registry_constructor, get_registry_prototype, initialize_registry,
-        register_interface_spec, wire_registry_constructor_prototype, wire_registry_prototype,
+        RealmExposure, get_registry_constructor, get_registry_prototype, initialize_registry,
+        register_interface_spec_in_realm_with_secure_context, wire_registry_constructor_prototype,
+        wire_registry_prototype,
     };
     use js_engine::ExecutionContext as _;
 
@@ -200,7 +215,12 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     // Step 5: Register all interface specs.
     macro_rules! reg {
         ($ty:ty) => {
-            register_interface_spec::<crate::js::Types, $ty, _>(engine).map_err(|error| {
+            register_interface_spec_in_realm_with_secure_context::<crate::js::Types, $ty, _>(
+                engine,
+                RealmExposure::Window,
+                secure_context,
+            )
+            .map_err(|error| {
                 format!(
                     "failed to register {}: {:?}",
                     stringify!($ty),
@@ -663,6 +683,7 @@ fn setup_worker_realm(
     _document: Rc<RefCell<BaseDocument>>,
     _name: String,
     _worker_type: crate::html::WorkerType,
+    secure_context: bool,
 ) -> Result<(), String> {
     use crate::compression::{CompressionStream, DecompressionStream};
     use crate::dom::{
@@ -763,9 +784,14 @@ fn setup_worker_realm(
     // UI events) are not registered.
     macro_rules! reg {
         ($ty:ty) => {
-            crate::webidl::bindings::register_interface_spec_in_realm::<crate::js::Types, $ty, _>(
+            crate::webidl::bindings::register_interface_spec_in_realm_with_secure_context::<
+                crate::js::Types,
+                $ty,
+                _,
+            >(
                 engine,
                 crate::webidl::bindings::RealmExposure::DedicatedWorker,
+                secure_context,
             )
             .map_err(|error| {
                 format!(

@@ -797,6 +797,10 @@ impl GlobalScope {
         realm
     }
 
+    pub(crate) fn blob_url_store(&self) -> Rc<RefCell<HashMap<String, crate::fileapi::Blob>>> {
+        Rc::clone(&self.blob_url_store)
+    }
+
     /// <https://w3c.github.io/FileAPI/#add-an-entry>
     pub(crate) fn add_blob_url(&self, blob: crate::fileapi::Blob) -> String {
         let origin = self

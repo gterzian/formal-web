@@ -2,13 +2,12 @@
 
 use std::rc::Rc;
 
-use ipc_messages::filesystem::{FileSystemRequest, SerializedBlob, SerializedBlobPart};
+use ipc_messages::filesystem::{SerializedBlob, SerializedBlobPart};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::filesystem::realm::{
-    PromiseKind, file_system_realm_info, send_file_system_request, start_file_system_call,
-    trace_file_system_event, with_file_system_realm,
+    PromiseKind, error_value, start_get_stream, trace_file_system_event, with_file_system_realm,
 };
 use crate::js::Types;
 use crate::streams::{
@@ -197,18 +196,14 @@ impl Blob {
     ) -> Completion<JsObject, Types> {
         // Step 1: Let stream be a new ReadableStream created in blob’s relevant Realm.
         // Step 2: Set up stream with byte reading support.
-        let (stream, stream_object) = create_readable_byte_stream(
-            StartAlgorithm::ReturnUndefined,
-            PullAlgorithm::ReturnUndefined,
-            CancelAlgorithm::ReturnUndefined,
-            ec,
-        )?;
-        // Step 3: Run the following steps in parallel:
-        // Step 3.1: While not all bytes of blob have been read:
-        // Step 3.1.1: Let bytes be the byte sequence that results from reading a chunk from blob, or failure if a chunk cannot be read.
-        // Step 3.1.2: Queue a global task on the file reading task source.
         // Step 4: Return stream.
         if let Some(bytes) = self.memory_bytes() {
+            let (stream, stream_object) = create_readable_byte_stream(
+                StartAlgorithm::ReturnUndefined,
+                PullAlgorithm::ReturnUndefined,
+                CancelAlgorithm::ReturnUndefined,
+                ec,
+            )?;
             if !bytes.is_empty() {
                 let view = create_uint8_array_from_bytes(&bytes, ec)?;
                 enqueue_chunk_into_readable_stream(&stream, Types::value_from_object(view), ec)?;
@@ -218,41 +213,26 @@ impl Blob {
         }
         let (stream_id, realm) =
             with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
-        realm.register_stream(stream_id, stream.clone(), ec);
-        let info = match file_system_realm_info(ec)? {
-            Ok(info) => info,
-            Err(error) => {
-                let reason = crate::filesystem::realm::error_value(&error, ec);
-                crate::streams::error_readable_stream_from_native(&stream, reason, ec)?;
-                return Ok(stream_object);
-            }
-        };
-        if let Some(reference) = self.data.parts.iter().find_map(|part| match part {
-            SerializedBlobPart::File { reference, .. } => Some(reference),
-            SerializedBlobPart::Bytes(_) => None,
-        }) {
-            trace_file_system_event(
-                ec,
-                "BlobGetStream",
-                vec![
-                    reference.entry.to_string(),
-                    reference.version.to_string(),
-                    stream_id.to_string(),
-                ],
-            );
-        }
-        if let Err(error) = send_file_system_request(
+        let (stream, stream_object) = create_readable_byte_stream(
+            StartAlgorithm::ReturnUndefined,
+            PullAlgorithm::FileSystemBlob { stream_id },
+            CancelAlgorithm::FileSystemBlob { stream_id },
             ec,
-            FileSystemRequest::GetStream {
-                reply: info.reply,
-                content_process: info.content_process,
-                env: info.env,
-                storage_key: info.storage_key,
-                stream_id,
-                blob: self.serialized(),
-            },
-        ) {
-            crate::streams::error_readable_stream_from_native(&stream, error, ec)?;
+        )?;
+        realm.register_stream(stream_id, stream.clone(), ec);
+        // Step 3: Run the following steps in parallel:
+        // Step 3.1: While not all bytes of blob have been read:
+        // Step 3.1.1: Let bytes be the byte sequence that results from reading a chunk from blob, or failure if a chunk cannot be read.
+        // Step 3.1.2: Queue a global task on the file reading task source.
+        let serialized = self.serialized();
+        trace_blob_get_stream(ec, &serialized, stream_id);
+        match start_get_stream(stream_id, &serialized, ec)? {
+            Ok(()) => {}
+            Err(error) => {
+                with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
+                let reason = error_value(&error, ec);
+                crate::streams::error_readable_stream_from_native(&stream, reason, ec)?;
+            }
         }
         Ok(stream_object)
     }
@@ -333,15 +313,45 @@ impl Blob {
             ec.call(&resolvers.resolve, &undefined, &[value])?;
             return Ok(promise_object);
         }
-        let blob = self.serialized();
-        start_file_system_call(ec, kind, |info, call| FileSystemRequest::ReadBlob {
-            reply: info.reply.clone(),
-            call,
-            content_process: info.content_process,
-            env: info.env,
-            storage_key: info.storage_key.clone(),
-            blob,
-        })
+        let (promise_value, resolvers) = ec.new_promise_pending()?;
+        let promise_object = Types::value_as_object(&promise_value)
+            .ok_or_else(|| ec.new_type_error("new_promise_pending did not return an object"))?;
+        let (stream_id, realm) =
+            with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
+        realm.register_blob_bytes_stream(stream_id, kind, resolvers.clone(), ec);
+        let serialized = self.serialized();
+        trace_blob_get_stream(ec, &serialized, stream_id);
+        match start_get_stream(stream_id, &serialized, ec)? {
+            Ok(()) => {}
+            Err(error) => {
+                with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
+                let reason = error_value(&error, ec);
+                let undefined = ec.value_undefined();
+                ec.call(&resolvers.reject, &undefined, &[reason])?;
+            }
+        }
+        Ok(promise_object)
+    }
+}
+
+fn trace_blob_get_stream(
+    ec: &mut dyn ExecutionContext<Types>,
+    blob: &SerializedBlob,
+    stream_id: u64,
+) {
+    if let Some(reference) = blob.parts.iter().find_map(|part| match part {
+        SerializedBlobPart::File { reference, .. } => Some(reference),
+        SerializedBlobPart::Bytes(_) => None,
+    }) {
+        trace_file_system_event(
+            ec,
+            "BlobGetStream",
+            vec![
+                reference.entry.to_string(),
+                reference.version.to_string(),
+                stream_id.to_string(),
+            ],
+        );
     }
 }
 

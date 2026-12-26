@@ -67,6 +67,19 @@ pub(crate) trait WebIdlInterface<T: JsTypes + JsTypesWithRealm>: 'static {
         Self::is_global()
     }
 
+    /// Whether the interface carries the `[SecureContext]` extended attribute.
+    fn secure_context() -> bool {
+        false
+    }
+
+    /// Defines the interface's members for a realm's secure-context state.
+    fn define_members_in_realm(def: &mut InterfaceDefinition<T>, _secure_context: bool)
+    where
+        Self: Sized,
+    {
+        Self::define_members(def);
+    }
+
     /// The legacy factory function's identifier and length, for an interface
     /// declared with the `[LegacyFactoryFunction]` extended attribute.
     /// <https://webidl.spec.whatwg.org/#legacy-factory-functions>
@@ -222,6 +235,23 @@ where
     I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
     E: JsEngine<Ty> + ExecutionContext<Ty>,
 {
+    register_interface_spec_in_realm_with_secure_context::<Ty, I, E>(engine, exposure, true)
+}
+
+/// <https://webidl.spec.whatwg.org/#create-an-interface-object>
+pub(crate) fn register_interface_spec_in_realm_with_secure_context<Ty, I, E>(
+    engine: &mut E,
+    exposure: RealmExposure,
+    secure_context: bool,
+) -> Completion<(), Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    I: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+    E: JsEngine<Ty> + ExecutionContext<Ty>,
+{
+    if I::secure_context() && !secure_context {
+        return Ok(());
+    }
     // <https://webidl.spec.whatwg.org/#create-an-interface-object>
 
     let realm = engine.current_realm();
@@ -239,7 +269,7 @@ where
     let proto = engine.create_object_with_any(intrinsics.object_prototype.clone(), Box::new(()));
 
     let mut def = InterfaceDefinition::<Ty>::new();
-    I::define_members(&mut def);
+    I::define_members_in_realm(&mut def, secure_context);
     def.attributes
         .retain(|attribute| member_exposed(attribute.exposed, exposure));
     def.operations

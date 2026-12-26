@@ -98,6 +98,10 @@ fn operation(
 }
 
 impl WebIdlInterface<Types> for FileSystemHandle {
+    fn secure_context() -> bool {
+        true
+    }
+
     const NAME: &'static str = "FileSystemHandle";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {
@@ -108,6 +112,10 @@ impl WebIdlInterface<Types> for FileSystemHandle {
 }
 
 impl WebIdlInterface<Types> for FileSystemFileHandle {
+    fn secure_context() -> bool {
+        true
+    }
+
     const NAME: &'static str = "FileSystemFileHandle";
 
     fn parent_name() -> Option<&'static str> {
@@ -129,6 +137,10 @@ impl WebIdlInterface<Types> for FileSystemFileHandle {
 }
 
 impl WebIdlInterface<Types> for FileSystemDirectoryHandle {
+    fn secure_context() -> bool {
+        true
+    }
+
     const NAME: &'static str = "FileSystemDirectoryHandle";
 
     fn parent_name() -> Option<&'static str> {
@@ -151,6 +163,10 @@ impl WebIdlInterface<Types> for FileSystemDirectoryHandle {
 }
 
 impl WebIdlInterface<Types> for WritableMarker {
+    fn secure_context() -> bool {
+        true
+    }
+
     const NAME: &'static str = "FileSystemWritableFileStream";
 
     fn parent_name() -> Option<&'static str> {
@@ -165,6 +181,10 @@ impl WebIdlInterface<Types> for WritableMarker {
 }
 
 impl WebIdlInterface<Types> for FileSystemSyncAccessHandle {
+    fn secure_context() -> bool {
+        true
+    }
+
     const NAME: &'static str = "FileSystemSyncAccessHandle";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {

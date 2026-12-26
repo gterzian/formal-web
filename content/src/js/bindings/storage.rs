@@ -11,6 +11,10 @@ use crate::webidl::bindings::{InterfaceDefinition, OperationDef, WebIdlInterface
 type JsValue = <Types as JsTypes>::JsValue;
 
 impl WebIdlInterface<Types> for StorageManager {
+    fn secure_context() -> bool {
+        true
+    }
+
     const NAME: &'static str = "StorageManager";
 
     fn define_members(def: &mut InterfaceDefinition<Types>) {

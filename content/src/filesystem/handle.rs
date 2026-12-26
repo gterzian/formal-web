@@ -3,7 +3,9 @@
 use ipc_messages::filesystem::{FileSystemRequest, SignedLocator};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
-use crate::filesystem::realm::{PromiseKind, start_file_system_call, trace_file_system_event};
+use crate::filesystem::realm::{
+    PromiseKind, start_file_system_call, trace_file_system_event, with_file_system_realm,
+};
 use crate::js::Types;
 
 type JsObject = <Types as JsTypes>::JsObject;
@@ -274,12 +276,12 @@ impl FileSystemDirectoryHandle {
 
     pub(crate) fn next_iteration_entry(
         &self,
-        past_results: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        iterator_id: u64,
         kind: PromiseKind,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
         let locator = self.handle.locator.clone();
-        crate::filesystem::realm::start_iteration_call(ec, kind, past_results, locator)
+        crate::filesystem::realm::start_iteration_call(ec, kind, iterator_id, locator)
     }
 }
 
@@ -288,7 +290,7 @@ pub(crate) struct DirectoryIteratorState {
     #[ignore_trace]
     kind: PromiseKind,
     #[ignore_trace]
-    past_results: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    iterator_id: u64,
 }
 
 impl crate::webidl::AsyncValueIterable for FileSystemDirectoryHandle {
@@ -297,7 +299,7 @@ impl crate::webidl::AsyncValueIterable for FileSystemDirectoryHandle {
     fn create_async_iterator_state(
         &self,
         args: &[<Types as JsTypes>::JsValue],
-        _ec: &mut dyn ExecutionContext<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Self::State, Types> {
         let kind = args
             .first()
@@ -308,10 +310,8 @@ impl crate::webidl::AsyncValueIterable for FileSystemDirectoryHandle {
                 _ => PromiseKind::IterationEntries,
             })
             .unwrap_or(PromiseKind::IterationEntries);
-        Ok(DirectoryIteratorState {
-            kind,
-            past_results: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-        })
+        let iterator_id = with_file_system_realm(ec, |realm, _ec| Ok(realm.allocate_id()))?;
+        Ok(DirectoryIteratorState { kind, iterator_id })
     }
 
     fn get_next_iteration_result(
@@ -319,7 +319,7 @@ impl crate::webidl::AsyncValueIterable for FileSystemDirectoryHandle {
         state: &Self::State,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
-        self.next_iteration_entry(state.past_results.clone(), state.kind, ec)
+        self.next_iteration_entry(state.iterator_id, state.kind, ec)
     }
 }
 

@@ -10,25 +10,28 @@ the sender does not own is rejected.
 `realm.rs` keeps per-realm pendings keyed by a call id: promise resolvers,
 running Blob byte streams, and FileReader reads.  A `Command::FileSystemTask`
 queues one `Task::RunFileSystem` or `Task::RunFileReader`; net never settles a
-promise except through that task.  `FileSystemWritableFileStream` is a
-`WritableStream` platform object with this interface's prototype and native
-streams sink algorithms (`WriteAlgorithm::FileSystemWritable` and friends);
-its `write`/`seek`/`truncate` methods go through a writer as the standard
-requires, and all stream state lives in the Streams implementation.
+promise except through that task.  File-backed stream entries are removed when
+the stream closes, errors or is cancelled.  A pull request asks net for the
+next bounded chunk, so content reads file bytes with backpressure.
+
+`FileSystemWritableFileStream` is a `WritableStream` platform object with this
+interface's prototype and native streams sink algorithms
+(`WriteAlgorithm::FileSystemWritable` and friends); its `write`/`seek`/
+`truncate` methods go through a writer as the standard requires, and all
+stream state lives in the Streams implementation.  Trace tokens for written
+bytes are computed only when a trace sender is installed.
 
 Each realm gets a file system environment id distinct from its event loop id,
 so destroying one document releases only that document's locks.  Locks are
 released when the writable stream closes, aborts or fails, when an access
 handle closes, and on document destroy or worker exit: content sends
-`ReleaseEnvironment` with that environment id.  Net's per-request assertions
-name the `FileSystem.tla` invariants (`LocksMatchHolders`,
-`LockedEntriesArePresent`, `ContentsChangeUnderALock`).
+`ReleaseEnvironment` with that environment id; the user agent sends
+`ReleaseContentProcess` to net when a content process exits.  Net's
+per-request assertions name the `FileSystem.tla` invariants
+(`LocksMatchHolders`, `LockedEntriesArePresent`,
+`ContentsChangeUnderALock`).
 
 ## Remaining work
 
-- A content process crash does not send `ReleaseEnvironment`; net releases
-  the environment only when it learns of it, so locks held by a crashed
-  process remain until the net process exits.  Net has no channel-close
-  signal for one content process's commands.
 - Directory iteration order is sorted by name rather than filesystem order;
   the standard leaves the order implementation-defined.
