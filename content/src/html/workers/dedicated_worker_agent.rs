@@ -8,7 +8,7 @@ use ipc::IpcSender;
 use ipc_messages::content::{
     Command, DocumentFetchId, DocumentId, Event as ContentEvent, EventLoopId,
     FetchRequest as ContentFetchRequest, FetchResponse as ContentFetchResponse, PortId,
-    PortTaskKind, WorkerId, WorkerOwner, WorkerRequest,
+    PortTaskKind, WorkerId, WorkerOwner, WorkerRequest, WorkerScriptBlob,
 };
 use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
@@ -424,7 +424,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // through the net process.  The onComplete steps (12.1-12.15) run when
     // the fetch completes (for a data: URL, inline below; for a net fetch,
     // when the reply arrives on the worker's net channel).
-    state.start_script_fetch(request.script_url, request.script_body)?;
+    state.start_script_fetch(request.script_url, request.script_body, request.script_blob)?;
 
     // Step 12.18: "Event loop: Run the responsible event loop specified by
     // inside settings until it is destroyed."
@@ -538,6 +538,7 @@ impl DedicatedWorkerAgentState {
         &mut self,
         script_url: String,
         script_body: Option<Vec<u8>>,
+        script_blob: Option<WorkerScriptBlob>,
     ) -> Result<(), String> {
         // Note: Partial implementation of fetch a classic worker script (the
         // fetch run-a-worker step 12's "classic" branch performs): only the
@@ -555,6 +556,28 @@ impl DedicatedWorkerAgentState {
                 body,
             };
             return self.complete_worker_script_fetch(response);
+        }
+        if let Some(blob) = script_blob {
+            let handler_id = DocumentFetchId::new();
+            let network_request = NetworkRequest::BlobFetch {
+                request_id: uuid::Uuid::new_v4(),
+                content_process: blob.content_process,
+                storage_key: blob.storage_key,
+                blob: blob.blob,
+                final_url: script_url,
+                content_type: String::from("text/javascript"),
+                reply_to: ResponseRecipient::ContentProcess {
+                    content_command_sender: self.net_command_sender.clone(),
+                    handler_id,
+                },
+            };
+            self.network_extension_sender
+                .send(network_request)
+                .map_err(|error| {
+                    format!("failed to send worker blob script fetch request to net: {error}")
+                })?;
+            self.pending_script_fetch = Some(handler_id);
+            return Ok(());
         }
         let resolved_url = Url::parse(&script_url)
             .map_err(|error| format!("invalid worker script URL: {error}"))?;

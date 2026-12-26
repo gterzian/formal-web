@@ -1,3 +1,4 @@
+use crate::filesystem::SerializedBlob;
 use crate::graphics::DecodedImage;
 use crate::media::{VideoEmbedData, VideoPaintId};
 use crate::origin::Origin;
@@ -1435,9 +1436,14 @@ pub struct WorkerRequest {
     /// steps before the request is sent.
     /// <https://html.spec.whatwg.org/#dedicated-workers-and-the-worker-interface>
     pub script_url: String,
-    /// The script bytes when the URL is a blob URL resolved in the owner
-    /// realm's blob URL store, so the worker agent does not fetch it again.
+    /// The script bytes when the URL is a blob URL whose blob is held in
+    /// memory, resolved in the owner realm's blob URL store.
     pub script_body: Option<Vec<u8>>,
+    /// A referenced blob when the URL is a blob URL whose blob has file
+    /// references, resolved in the owner realm's blob URL store.  The worker
+    /// agent reads its bytes through the net process without blocking the
+    /// owner event loop.
+    pub script_blob: Option<WorkerScriptBlob>,
     /// <https://html.spec.whatwg.org/#dom-workeroptions-name>
     pub name: String,
     /// The worker type: "classic" or "module".
@@ -1447,6 +1453,15 @@ pub struct WorkerRequest {
     /// worker global scope when a worker creates a nested worker.
     /// <https://html.spec.whatwg.org/#the-worker's-lifetime>
     pub owner: WorkerOwner,
+}
+
+/// A serialized blob a worker script URL names in the owner realm's blob URL
+/// store, with the storage identity needed to read its referenced parts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerScriptBlob {
+    pub content_process: Uuid,
+    pub storage_key: String,
+    pub blob: SerializedBlob,
 }
 
 /// The realm that created a worker (its relevant owner to add).

@@ -37,7 +37,9 @@ copies — both writing a referenced `File` into a writable stream and copying a
 referenced blob for Indexed Database storage — run off the queue in bounded
 chunks while holding shared locks on the source entries.  Indexed Database
 copies are ordered with the content's later file system requests by the net
-main loop's sequence barriers.
+main loop's sequence barriers.  A `blob:` URL fetch's referenced bytes are read
+on a `filesystem-blob-read` worker thread; the net main loop keeps the fetch
+pending and routes the reply the worker sends back on the fetch reply channel.
 
 The user agent sends `ReleaseContentProcess` when a content process exits, so
 net releases the locks and jobs of every environment in that process.

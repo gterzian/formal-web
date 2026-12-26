@@ -20,8 +20,10 @@ so the stored value survives later changes to the file.
 
 `URL.createObjectURL` stores the blob in the realm's blob URL store and
 returns `blob:<origin>/<uuid>`; the content fetch path resolves such URLs
-(memory blobs directly, referenced blobs through a synchronous read), and
-`revokeObjectURL` removes the entry.
+(memory blobs directly, referenced blobs through net's asynchronous blob
+fetch, which content awaits without blocking), and `revokeObjectURL` removes
+the entry.  Worker constructors hand a referenced blob script to the worker
+agent, which reads it through the same net fetch.
 
 ## Remaining work
 

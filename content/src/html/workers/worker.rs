@@ -1,6 +1,6 @@
-use ipc_messages::content::{Event as ContentEvent, WorkerId, WorkerOwner, WorkerRequest};
-use ipc_messages::filesystem::FileSystemRequest;
-use ipc_messages::network::Request as NetworkRequest;
+use ipc_messages::content::{
+    Event as ContentEvent, WorkerId, WorkerOwner, WorkerRequest, WorkerScriptBlob,
+};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use log::error;
@@ -182,16 +182,17 @@ impl Worker {
                     .ok_or_else(|| ec.new_type_error("worker constructor: no owner document"))?,
             ),
         };
-        let script_body = resolve_blob_worker_script(
-            &worker_url,
-            &global_scope,
-            &network_extension_sender,
-            network_process_token,
-        );
+        let (script_body, script_blob) =
+            match resolve_blob_worker_script(&worker_url, &global_scope, network_process_token) {
+                Some(ResolvedWorkerBlobScript::Bytes(bytes)) => (Some(bytes), None),
+                Some(ResolvedWorkerBlobScript::Referenced(blob)) => (None, Some(blob)),
+                None => (None, None),
+            };
         let request = WorkerRequest {
             worker_id,
             script_url: worker_url.to_string(),
             script_body,
+            script_blob,
             name,
             worker_type: worker_type.as_str().to_owned(),
             owner,
@@ -330,12 +331,16 @@ impl Worker {
     }
 }
 
+enum ResolvedWorkerBlobScript {
+    Bytes(Vec<u8>),
+    Referenced(WorkerScriptBlob),
+}
+
 fn resolve_blob_worker_script(
     worker_url: &Url,
     global_scope: &GlobalScope,
-    network_extension_sender: &ipc::IpcSender<NetworkRequest>,
     content_process: Uuid,
-) -> Option<Vec<u8>> {
+) -> Option<ResolvedWorkerBlobScript> {
     if worker_url.scheme() != "blob" {
         return None;
     }
@@ -347,37 +352,12 @@ fn resolve_blob_worker_script(
         .get(lookup_url.as_str())
         .cloned()?;
     if let Some(bytes) = blob.memory_bytes() {
-        return Some(bytes);
+        return Some(ResolvedWorkerBlobScript::Bytes(bytes));
     }
     let storage_key = obtain_a_storage_key(global_scope)?;
-    let (reply, receiver) = match ipc::channel() {
-        Ok(channel) => channel,
-        Err(error) => {
-            error!("worker blob URL reply channel failed: {error}");
-            return None;
-        }
-    };
-    let request = NetworkRequest::FileSystem(FileSystemRequest::ReadBlobSync {
-        reply,
+    Some(ResolvedWorkerBlobScript::Referenced(WorkerScriptBlob {
         content_process,
         storage_key,
         blob: blob.serialized(),
-    });
-    if let Err(error) = network_extension_sender.send(request) {
-        error!("failed to send worker blob URL read: {error}");
-        return None;
-    }
-    match receiver.recv() {
-        Ok(incoming) => match incoming.payload {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                error!("worker blob URL read failed: {}", error.message);
-                None
-            }
-        },
-        Err(error) => {
-            error!("worker blob URL read reply failed: {error}");
-            None
-        }
-    }
+    }))
 }

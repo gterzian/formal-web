@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use ipc_messages::content::{Command, EventLoopId};
+use ipc_messages::content::{Command, EventLoopId, FetchResponse};
 use ipc_messages::filesystem::{
     FileReference, FileSystemError, FileSystemHandleKind, FileSystemReplyTarget, FileSystemRequest,
     FileSystemSyncReply, FileSystemTask, FileSystemTaskValue, FileSystemWriteChunk,
@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use verification::TLATracer;
+
+use crate::backend::FetchReplySender;
 
 const LOCK_OPEN: u8 = 0;
 const LOCK_SHARED: u8 = 1;
@@ -121,6 +123,16 @@ struct PendingFileRequest {
     sequence: u64,
 }
 
+pub(crate) struct BlobFetchRequest {
+    pub(crate) request_id: Uuid,
+    pub(crate) content_process: Uuid,
+    pub(crate) storage_key: String,
+    pub(crate) blob: SerializedBlob,
+    pub(crate) final_url: String,
+    pub(crate) content_type: String,
+    pub(crate) reply: FetchReplySender,
+}
+
 struct CopyJob {
     content_process: Uuid,
     storage_key: String,
@@ -152,6 +164,15 @@ enum WriteSegment {
     },
 }
 
+enum BlobReadSegment {
+    Bytes(Vec<u8>),
+    File {
+        file: fs::File,
+        start: u64,
+        length: u64,
+    },
+}
+
 pub(crate) enum ManagerCommand {
     Request {
         request: FileSystemRequest,
@@ -178,6 +199,12 @@ pub(crate) enum ManagerCommand {
     WriteCopyFinished {
         job_id: u64,
         result: Result<u64, FileSystemError>,
+    },
+    ReadBlobForFetch {
+        request: BlobFetchRequest,
+    },
+    BlobReadFinished {
+        job_id: u64,
     },
     SetTracer(TLATracer),
     Shutdown,
@@ -258,6 +285,15 @@ impl FileSystemHandle {
                 }
             }
         }
+    }
+
+    pub(crate) fn read_blob_for_fetch(&self, request: BlobFetchRequest) -> Result<(), String> {
+        let Some(sender) = &self.sender else {
+            return Err(String::from("the file system is unavailable"));
+        };
+        sender
+            .send(ManagerCommand::ReadBlobForFetch { request })
+            .map_err(|error| format!("failed to send blob fetch to file system manager: {error}"))
     }
 
     pub(crate) fn handle_request(&self, request: FileSystemRequest, sequence: u64) {
@@ -398,6 +434,16 @@ fn run_manager(
                 manager.finish_write_copy(job_id, result);
                 manager.assert_invariants();
             }
+            ManagerCommand::ReadBlobForFetch { request } => {
+                manager.begin_touched();
+                manager.read_blob_for_fetch(request);
+                manager.assert_invariants();
+            }
+            ManagerCommand::BlobReadFinished { job_id } => {
+                manager.begin_touched();
+                manager.finish_blob_read(job_id);
+                manager.assert_invariants();
+            }
             ManagerCommand::SetTracer(tracer) => manager.set_tracer(tracer),
             ManagerCommand::Shutdown => break,
         }
@@ -414,6 +460,11 @@ fn run_manager(
             && let Err(error) = join.join()
         {
             log::error!("file system write copy worker panicked: {error:?}");
+        }
+    }
+    for (_, join) in manager.blob_read_jobs.drain() {
+        if let Err(error) = join.join() {
+            log::error!("file system blob read worker panicked: {error:?}");
         }
     }
 }
@@ -591,6 +642,52 @@ fn read_file_range_in_chunks(
         remaining -= read;
     }
     Ok(output)
+}
+
+fn read_open_file_range(
+    mut file: fs::File,
+    start: u64,
+    length: u64,
+) -> Result<Vec<u8>, FileSystemError> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let length = usize::try_from(length)
+        .map_err(|_| FileSystemError::new("NotReadableError", "the read range is too large"))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
+    let mut data = vec![0u8; length];
+    file.read_exact(&mut data)
+        .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
+    Ok(data)
+}
+
+fn read_blob_segments(segments: Vec<BlobReadSegment>) -> Result<Vec<u8>, FileSystemError> {
+    let mut bytes = Vec::new();
+    for segment in segments {
+        match segment {
+            BlobReadSegment::Bytes(data) => bytes.extend_from_slice(&data),
+            BlobReadSegment::File {
+                file,
+                start,
+                length,
+            } => {
+                let data = read_open_file_range(file, start, length)?;
+                if bytes.len().saturating_add(data.len()) as u64 > MAX_FILE_SIZE {
+                    return Err(FileSystemError::new(
+                        "QuotaExceededError",
+                        "the blob exceeds the file size limit",
+                    ));
+                }
+                bytes.extend_from_slice(&data);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn format_file_system_error(error: &FileSystemError) -> String {
+    format!("{}: {}", error.name, error.message)
 }
 
 fn copy_blob_in_chunks(
@@ -817,12 +914,14 @@ struct FileSystemManager {
     next_access_id: u64,
     next_copy_job_id: u64,
     next_write_job_id: u64,
+    next_blob_read_job_id: u64,
     ensured_storage_keys: HashMap<String, u64>,
     touched_entries: HashSet<u64>,
     pending_barriers: BTreeSet<u64>,
     blocked_requests: Vec<PendingFileRequest>,
     copy_jobs: HashMap<u64, CopyJob>,
     write_copy_jobs: HashMap<u64, WriteCopyJob>,
+    blob_read_jobs: HashMap<u64, JoinHandle<()>>,
     tracer: TLATracer,
 }
 
@@ -855,12 +954,14 @@ impl FileSystemManager {
             next_access_id: 1,
             next_copy_job_id: 1,
             next_write_job_id: 1,
+            next_blob_read_job_id: 1,
             ensured_storage_keys: HashMap::new(),
             touched_entries: HashSet::new(),
             pending_barriers: BTreeSet::new(),
             blocked_requests: Vec::new(),
             copy_jobs: HashMap::new(),
             write_copy_jobs: HashMap::new(),
+            blob_read_jobs: HashMap::new(),
             tracer: TLATracer::new("FileSystem", "formal-web:net", None),
         }
     }
@@ -1474,14 +1575,14 @@ impl FileSystemManager {
         Ok(bytes)
     }
 
-    fn read_reference(
+    fn open_reference_range(
         &self,
         content_process: Uuid,
         storage_key: &str,
         reference: &FileReference,
         offset: u64,
         length: u64,
-    ) -> Result<Vec<u8>, FileSystemError> {
+    ) -> Result<(fs::File, u64, u64), FileSystemError> {
         if !self.storage_key_is_authorized(content_process, storage_key) {
             return Err(FileSystemError::new(
                 "SecurityError",
@@ -1522,7 +1623,7 @@ impl FileSystemManager {
             ));
         }
         let path = self.entry_data_path(entry);
-        let mut file = fs::File::open(&path)
+        let file = fs::File::open(&path)
             .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
         let file_length = file
             .metadata()
@@ -1530,24 +1631,140 @@ impl FileSystemManager {
             .len();
         let start = offset.min(file_length);
         let end = offset.saturating_add(length).min(file_length);
-        if end <= start {
-            return Ok(Vec::new());
-        }
-        let read_length = end - start;
+        let read_length = end.saturating_sub(start);
         if read_length > MAX_FILE_SIZE {
             return Err(FileSystemError::new(
                 "NotReadableError",
                 "the read range is too large",
             ));
         }
-        let read_length = usize::try_from(read_length)
-            .map_err(|_| FileSystemError::new("NotReadableError", "the read range is too large"))?;
-        file.seek(SeekFrom::Start(start))
-            .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-        let mut data = vec![0u8; read_length];
-        file.read_exact(&mut data)
-            .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-        Ok(data)
+        Ok((file, start, read_length))
+    }
+
+    fn read_reference(
+        &self,
+        content_process: Uuid,
+        storage_key: &str,
+        reference: &FileReference,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, FileSystemError> {
+        let (file, start, read_length) =
+            self.open_reference_range(content_process, storage_key, reference, offset, length)?;
+        read_open_file_range(file, start, read_length)
+    }
+
+    fn prepare_blob_read(
+        &self,
+        content_process: Uuid,
+        storage_key: &str,
+        blob: &SerializedBlob,
+    ) -> Result<Vec<BlobReadSegment>, FileSystemError> {
+        let mut segments = Vec::with_capacity(blob.parts.len());
+        for part in &blob.parts {
+            match part {
+                SerializedBlobPart::Bytes(data) => {
+                    segments.push(BlobReadSegment::Bytes(data.clone()));
+                }
+                SerializedBlobPart::File {
+                    reference,
+                    offset,
+                    length,
+                } => {
+                    let (file, start, read_length) = self.open_reference_range(
+                        content_process,
+                        storage_key,
+                        reference,
+                        *offset,
+                        *length,
+                    )?;
+                    segments.push(BlobReadSegment::File {
+                        file,
+                        start,
+                        length: read_length,
+                    });
+                }
+            }
+        }
+        Ok(segments)
+    }
+
+    fn read_blob_for_fetch(&mut self, request: BlobFetchRequest) {
+        let BlobFetchRequest {
+            request_id,
+            content_process,
+            storage_key,
+            blob,
+            final_url,
+            content_type,
+            reply,
+        } = request;
+        let prepared = if !self.storage_key_is_authorized(content_process, &storage_key) {
+            Err(FileSystemError::new(
+                "SecurityError",
+                "the storage key is not authorized",
+            ))
+        } else {
+            match self.ensure_storage_key(&storage_key) {
+                Ok(_) => self.prepare_blob_read(content_process, &storage_key, &blob),
+                Err(error) => Err(error),
+            }
+        };
+        let segments = match prepared {
+            Ok(segments) => segments,
+            Err(error) => {
+                if let Err(send_error) =
+                    reply.send((request_id, Err(format_file_system_error(&error))))
+                {
+                    log::error!("failed to send blob fetch error to net: {send_error}");
+                }
+                return;
+            }
+        };
+        let job_id = self.next_blob_read_job_id;
+        self.next_blob_read_job_id += 1;
+        let command_sender = self.command_sender.clone();
+        let worker_reply = reply.clone();
+        let join = std::thread::Builder::new()
+            .name(String::from("filesystem-blob-read"))
+            .spawn(move || {
+                let result = read_blob_segments(segments)
+                    .map(|body| FetchResponse {
+                        final_url,
+                        status: 200,
+                        content_type,
+                        body,
+                    })
+                    .map_err(|error| format_file_system_error(&error));
+                if let Err(error) = worker_reply.send((request_id, result)) {
+                    log::error!("failed to send blob fetch response to net: {error}");
+                }
+                if let Err(error) = command_sender.send(ManagerCommand::BlobReadFinished { job_id })
+                {
+                    log::error!("failed to report file system blob read completion: {error}");
+                }
+            });
+        match join {
+            Ok(join) => {
+                self.blob_read_jobs.insert(job_id, join);
+            }
+            Err(error) => {
+                let message = format!("failed to spawn blob read worker: {error}");
+                log::error!("{message}");
+                if let Err(send_error) = reply.send((request_id, Err(message))) {
+                    log::error!("failed to send blob fetch error to net: {send_error}");
+                }
+            }
+        }
+    }
+
+    fn finish_blob_read(&mut self, job_id: u64) {
+        let Some(join) = self.blob_read_jobs.remove(&job_id) else {
+            return;
+        };
+        if let Err(error) = join.join() {
+            log::error!("file system blob read worker panicked: {error:?}");
+        }
     }
 
     fn collect_file_entries(

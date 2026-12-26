@@ -19,7 +19,6 @@ use ipc_messages::content::{
     Command, DocumentFetchId, EmbedderSchemeFetchRequested, Event as ContentEvent, EventLoopId,
     FetchRequest as WireFetchRequest, FetchResponse as WireFetchResponse, NavigableId,
 };
-use ipc_messages::filesystem::FileSystemRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
 use log::error;
 use serde::{Deserialize, Serialize};
@@ -303,73 +302,60 @@ fn scheme_fetch(
                     .get(lookup_url.as_str())
                     .cloned()
             });
-            let response = match blob {
+            let blob = match blob {
+                Some(blob) => blob,
                 None => {
                     log::error!("blob URL fetch failed: no entry for {}", url.as_str());
-                    Command::FailDocumentFetch { handler_id }
-                }
-                Some(blob) => {
-                    let media_type = if blob.media_type().is_empty() {
-                        String::from("application/octet-stream")
-                    } else {
-                        blob.media_type()
-                    };
-                    let read_result = if let Some(bytes) = blob.memory_bytes() {
-                        Ok(bytes)
-                    } else if let Some(blob_context) = blob_context {
-                        let (reply, receiver) = match ipc::channel() {
-                            Ok(channel) => channel,
-                            Err(error) => {
-                                log::error!("blob URL sync reply channel failed: {error}");
-                                context
-                                    .content_command_sender
-                                    .send(Command::FailDocumentFetch { handler_id })
-                                    .map_err(|send_error| {
-                                        format!("failed to deliver blob URL failure: {send_error}")
-                                    })?;
-                                return Ok(());
-                            }
-                        };
-                        let request = NetworkRequest::FileSystem(FileSystemRequest::ReadBlobSync {
-                            reply,
-                            content_process: blob_context.content_process,
-                            storage_key: blob_context.storage_key.clone(),
-                            blob: blob.serialized(),
+                    return context
+                        .content_command_sender
+                        .send(Command::FailDocumentFetch { handler_id })
+                        .map_err(|error| {
+                            format!("failed to deliver a blob URL response: {error}")
                         });
-                        if let Err(error) = context.network_extension_sender.send(request) {
-                            Err(format!("failed to send blob URL read: {error}"))
-                        } else {
-                            match receiver.recv() {
-                                Ok(incoming) => incoming
-                                    .payload
-                                    .map_err(|error| format!("{}: {}", error.name, error.message)),
-                                Err(error) => Err(format!("blob URL read reply failed: {error}")),
-                            }
-                        }
-                    } else {
-                        Err(String::from("blob URL store has no file system context"))
-                    };
-                    match read_result {
-                        Ok(bytes) => Command::CompleteDocumentFetch {
-                            handler_id,
-                            response: WireFetchResponse {
-                                final_url: url.to_string(),
-                                status: 200,
-                                content_type: media_type,
-                                body: bytes,
-                            },
-                        },
-                        Err(error) => {
-                            log::error!("blob URL read failed: {error}");
-                            Command::FailDocumentFetch { handler_id }
-                        }
-                    }
                 }
             };
+            let media_type = if blob.media_type().is_empty() {
+                String::from("application/octet-stream")
+            } else {
+                blob.media_type()
+            };
+            if let Some(bytes) = blob.memory_bytes() {
+                return context
+                    .content_command_sender
+                    .send(Command::CompleteDocumentFetch {
+                        handler_id,
+                        response: WireFetchResponse {
+                            final_url: url.to_string(),
+                            status: 200,
+                            content_type: media_type,
+                            body: bytes,
+                        },
+                    })
+                    .map_err(|error| format!("failed to deliver a blob URL response: {error}"));
+            }
+            let Some(blob_context) = blob_context else {
+                log::error!("blob URL fetch failed: blob URL store has no file system context");
+                return context
+                    .content_command_sender
+                    .send(Command::FailDocumentFetch { handler_id })
+                    .map_err(|error| format!("failed to deliver a blob URL response: {error}"));
+            };
+            let request = NetworkRequest::BlobFetch {
+                request_id: Uuid::new_v4(),
+                content_process: blob_context.content_process,
+                storage_key: blob_context.storage_key.clone(),
+                blob: blob.serialized(),
+                final_url: url.to_string(),
+                content_type: media_type,
+                reply_to: ResponseRecipient::ContentProcess {
+                    content_command_sender: context.content_command_sender.clone(),
+                    handler_id,
+                },
+            };
             context
-                .content_command_sender
-                .send(response)
-                .map_err(|error| format!("failed to deliver a blob URL response: {error}"))
+                .network_extension_sender
+                .send(request)
+                .map_err(|error| format!("failed to send blob URL read: {error}"))
         }
         "data" => {
             // Step 3.16: Let dataURLStruct be the result of running the data: URL processor on request’s current URL.

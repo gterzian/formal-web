@@ -169,6 +169,40 @@ pub fn run_net_process_with_server(
                                     break Ok(());
                                 }
                             }
+                            Request::BlobFetch {
+                                request_id,
+                                content_process,
+                                storage_key,
+                                blob,
+                                final_url,
+                                content_type,
+                                reply_to,
+                            } => {
+                                log::debug!(
+                                    "[net] blob fetch request_id={request_id} url={final_url}"
+                                );
+                                pending.insert(request_id, reply_to);
+                                let request = filesystem::BlobFetchRequest {
+                                    request_id,
+                                    content_process,
+                                    storage_key,
+                                    blob,
+                                    final_url,
+                                    content_type,
+                                    reply: reply_sender.clone(),
+                                };
+                                if let Err(error) = file_system.read_blob_for_fetch(request)
+                                    && let Some(reply_to) = pending.remove(&request_id)
+                                    && let Err(route_error) = route_response(
+                                        request_id,
+                                        reply_to,
+                                        Err(error),
+                                        &ua_sender,
+                                    )
+                                {
+                                    log::error!("{route_error}");
+                                }
+                            }
                             Request::IndexedDb(indexeddb_request) => {
                                 if matches!(
                                     &indexeddb_request,

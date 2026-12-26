@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Referenced blob URL image fetch and worker reads</title>
+<link rel="help" href="https://w3c.github.io/FileAPI/#url">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+'use strict';
+
+async function write_bytes_file(root, name, bytes) {
+  const handle = await root.getFileHandle(name, {create: true});
+  const writable = await handle.createWritable();
+  await writable.write(bytes);
+  await writable.close();
+  return handle;
+}
+
+async function write_text_file(root, name, contents) {
+  const handle = await root.getFileHandle(name, {create: true});
+  const writable = await handle.createWritable();
+  await writable.write(contents);
+  await writable.close();
+  return handle;
+}
+
+promise_test(async () => {
+  const root = await navigator.storage.getDirectory();
+  // A 1x1 PNG held in a file entry, so the blob URL resolves to a File
+  // reference whose bytes are read by the net process.
+  const png = new Uint8Array([
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1,
+    0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84,
+    120, 218, 99, 100, 248, 207, 240, 31, 0, 5, 254, 2, 254, 95, 199, 210, 217,
+    0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+  ]);
+  const handle = await write_bytes_file(root, 'referenced-blob-image.png', png);
+  const file = await handle.getFile();
+  const url = URL.createObjectURL(file);
+  try {
+    const image = document.createElement('img');
+    const loaded = new Promise((resolve, reject) => {
+      image.onload = () => resolve([image.naturalWidth, image.naturalHeight]);
+      image.onerror = () => reject(new Error('image failed to load'));
+    });
+    image.src = url;
+    document.documentElement.appendChild(image);
+    assert_array_equals(await loaded, [1, 1]);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}, 'A referenced blob URL is read for an image fetch');
+
+promise_test(async () => {
+  const root = await navigator.storage.getDirectory();
+  const workerHandle = await write_text_file(
+    root,
+    'referenced-blob-worker.js',
+    "postMessage('worker-loaded');",
+  );
+  const workerFile = await workerHandle.getFile();
+  const workerUrl = URL.createObjectURL(workerFile);
+  const worker = new Worker(workerUrl);
+  try {
+    const message = await new Promise((resolve, reject) => {
+      worker.onmessage = (event) => resolve(event.data);
+      worker.onerror = reject;
+    });
+    assert_equals(message, 'worker-loaded');
+  } finally {
+    worker.terminate();
+    URL.revokeObjectURL(workerUrl);
+  }
+}, 'A referenced blob URL is read as a worker script');
+</script>

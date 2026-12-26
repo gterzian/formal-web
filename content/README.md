@@ -171,6 +171,12 @@ adding work to the loop:
   `RenderingOpportunity` TLA+ trace validation fail intermittently
   (`verification/verify-specs.sh`, roughly one run in five).  The pipeline
   itself is documented in `user_agent/README.md` ("Rendering pipeline").
+- **Never block the content event loop waiting for a net reply.**  Send the
+  request and handle its reply on the content command channel; a `blob:` URL
+  fetch whose blob has referenced bytes keeps the read pending in net and
+  completes through `CompleteDocumentFetch`/`FailDocumentFetch`.  The
+  synchronous `ReadBlobSync` reply channel is only for `FileReaderSync`, whose
+  dedicated worker thread is blocked inside the synchronous API.
 
 `window.open` returns the popup's WindowProxy, so its realm and document exist
 before the call returns; content creates them in the running script's engine and
